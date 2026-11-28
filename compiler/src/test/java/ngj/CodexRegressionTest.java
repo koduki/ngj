@@ -3690,4 +3690,249 @@ class CodexRegressionTest {
         String stdout = out.toString(StandardCharsets.UTF_8);
         assertEquals(0, code, "Single valid transition on aliased protocol token must resolve cleanly: " + stdout);
     }
+
+    @Test
+    void tupleComponentRefinementSnapshottedBeforeLaterElementMutation() throws Exception {
+        Path file = tempDir.resolve("ref_tuple_mutation_snapshot.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn bad() -> Int[1..10] effects() {
+                var x: Int = 0;
+                val t = (x, { x = 1; 0 });
+                val (a: Int[1..10], b: Int) = t;
+                return a;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Tuple element 0 captured 0 before element 1 mutated x=1; must fail with NGJ-REF-001: " + stdout);
+        assertTrue(stdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + stdout);
+
+        ByteArrayOutputStream smtOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream smtErr = new ByteArrayOutputStream();
+        int smtCode = Main.run(
+            new String[]{"check", "--verify=smt", "--smt-backend=jvm", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(smtOut, true, StandardCharsets.UTF_8),
+            new PrintStream(smtErr, true, StandardCharsets.UTF_8)
+        );
+        String smtStdout = smtOut.toString(StandardCharsets.UTF_8);
+        assertEquals(1, smtCode, "SMT check must also reject mutating tuple capturing 0: " + smtStdout);
+        assertTrue(smtStdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001 under SMT: " + smtStdout);
+    }
+
+    @Test
+    void binaryExprAndCallArgRefinementSnapshottedBeforeLaterMutation() throws Exception {
+        Path binFile = tempDir.resolve("ref_bin_mutation_snapshot.ngj");
+        Files.writeString(binFile, """
+            package test.codex;
+
+            public fn badBin() -> Int[1..10] effects() {
+                var x: Int = 0;
+                val a: Int[1..10] = x + { x = 1; 0 };
+                return a;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream binOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream binErr = new ByteArrayOutputStream();
+        int binCode = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", binFile.toString()},
+            new PrintStream(binOut, true, StandardCharsets.UTF_8),
+            new PrintStream(binErr, true, StandardCharsets.UTF_8)
+        );
+        String binStdout = binOut.toString(StandardCharsets.UTF_8);
+        assertEquals(1, binCode, "Binary LHS x=0 captured before RHS mutates x=1; must fail with NGJ-REF-001: " + binStdout);
+        assertTrue(binStdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + binStdout);
+
+        Path callFile = tempDir.resolve("ref_call_mutation_snapshot.ngj");
+        Files.writeString(callFile, """
+            package test.codex;
+
+            public fn requirePos(a: Int[1..10], b: Int) -> Int effects() {
+                return a + b;
+            }
+
+            public fn badCall() -> Int effects() {
+                var x: Int = 0;
+                return requirePos(x, { x = 1; 0 });
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream callOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream callErr = new ByteArrayOutputStream();
+        int callCode = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", callFile.toString()},
+            new PrintStream(callOut, true, StandardCharsets.UTF_8),
+            new PrintStream(callErr, true, StandardCharsets.UTF_8)
+        );
+        String callStdout = callOut.toString(StandardCharsets.UTF_8);
+        assertEquals(1, callCode, "Call arg 0 x=0 captured before arg 1 mutates x=1; must fail with NGJ-REF-001: " + callStdout);
+        assertTrue(callStdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + callStdout);
+    }
+
+    @Test
+    void tupleComponentMutationAfterEarlierValidElementStillPasses() throws Exception {
+        Path file = tempDir.resolve("ref_tuple_mutation_valid.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn ok() -> Int[1..10] effects() {
+                var x: Int = 5;
+                val t = (x, { x = 0; 0 });
+                val (a: Int[1..10], b: Int) = t;
+                return a;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "Tuple capturing x=5 before element 1 sets x=0 must satisfy Int[1..10]: " + stdout);
+    }
+
+    @Test
+    void blockValuedTupleAbandoningMustResolveProtocolIsRejected() throws Exception {
+        Path file = tempDir.resolve("proto_block_tuple_abandon.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn bad() -> Unit effects(PaymentWrite) {
+                val pair = { (PaymentFlow.start(), 0) };
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Unresolved @must_resolve token returned in block-valued tuple must fail with NGJ-PROTO-002: " + stdout);
+        assertTrue(stdout.contains("NGJ-PROTO-002"), "Expected NGJ-PROTO-002: " + stdout);
+    }
+
+    @Test
+    void discardedBlockTupleProtocolExprStmtIsRejected() throws Exception {
+        Path file = tempDir.resolve("proto_block_tuple_discard.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn bad() -> Unit effects(PaymentWrite) {
+                { (PaymentFlow.start(), 0) };
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Discarded block-valued tuple with unresolved @must_resolve token must fail with NGJ-PROTO-002: " + stdout);
+        assertTrue(stdout.contains("NGJ-PROTO-002"), "Expected NGJ-PROTO-002: " + stdout);
+    }
+
+    @Test
+    void blockValuedTupleDestructureAndSingleTransitionResolvesCleanly() throws Exception {
+        Path file = tempDir.resolve("proto_block_tuple_ok.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn ok() -> Unit effects(PaymentWrite) {
+                val pair = { (PaymentFlow.start(), 0) };
+                val (tok, n: Int) = pair;
+                val done = tok.charge();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "Resolving @must_resolve token destructured from block-valued tuple must pass: " + stdout);
+    }
+
+    @Test
+    void blockValuedTupleDoubleTransitionViaDestructuredAliasesIsRejected() throws Exception {
+        Path file = tempDir.resolve("proto_block_tuple_double_charge.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn bad() -> Unit effects(PaymentWrite) {
+                val pair = { (PaymentFlow.start(), 0) };
+                val (a, n1: Int) = pair;
+                val (b, n2: Int) = pair;
+                val c = a.charge();
+                val d = b.charge();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Double charge via aliases destructured from block-valued tuple must fail with NGJ-PROTO-004: " + stdout);
+        assertTrue(stdout.contains("NGJ-PROTO-004"), "Expected NGJ-PROTO-004: " + stdout);
+    }
 }

@@ -129,7 +129,7 @@ public final class ProtocolChecker {
         checkBlockWithResult(block, env);
     }
 
-    private TokenResult checkBlockWithResult(BlockExpr block, ProtoEnv env) {
+    private ProtoValue checkBlockWithResult(BlockExpr block, ProtoEnv env) {
         if (block == null) return null;
         for (var stmt : block.statements()) {
             checkStmt(stmt, env);
@@ -200,74 +200,61 @@ public final class ProtocolChecker {
             case LetStmt let -> bindInitializedVar(let.name(), let.explicitType(), let.initializer(), let.span(), env);
             case VarStmt varStmt -> bindInitializedVar(varStmt.name(), varStmt.explicitType(), varStmt.initializer(), varStmt.span(), env);
             case AssignStmt assign -> {
-                Expr unwrapped = unwrapParens(assign.value());
-                if (unwrapped instanceof TupleExpr te) {
-                    List<TupleTokenInfo> tupTokens = evalTupleTokenList(te, env);
-                    checkOverwriteAbandon(env, assign.name(), -1, assign.span());
-                    env.bindTuple(assign.name(), hasAnyProtocolToken(tupTokens) ? tupTokens : null);
-                } else if (unwrapped instanceof IdentExpr id && env.tupleTokens.containsKey(id.name())) {
-                    checkOverwriteAbandon(env, assign.name(), -1, assign.span());
-                    env.bindTuple(assign.name(), env.tupleTokens.get(id.name()));
-                } else {
-                    TokenResult res = checkExpr(assign.value(), env);
-                    if (res != null) {
-                        checkOverwriteAbandon(env, assign.name(), res.instanceId, assign.span());
-                        env.bind(assign.name(), res.protoName, env.stateOfInstance(res.instanceId, res.state),
-                            res.instanceId, res.generation);
-                    }
-                }
+                ProtoValue val = checkExpr(assign.value(), env);
+                Set<Integer> newIds = new LinkedHashSet<>();
+                if (val != null) val.collectInstanceIds(newIds);
+                checkOverwriteAbandon(env, assign.name(), newIds, assign.span());
+                bindProtoValue(assign.name(), val, env);
             }
             case TupleDestructureStmt td -> {
                 int count = td.names().size();
                 Expr init = unwrapParens(td.initializer());
-                TupleTokenInfo[] extracted = new TupleTokenInfo[count];
+                ProtoValue[] extracted = new ProtoValue[count];
                 if (init instanceof TupleExpr te) {
                     for (int i = 0; i < te.elements().size(); i++) {
-                        Expr elem = te.elements().get(i);
-                        TupleTokenInfo elemInfo = checkTupleElement(elem, env);
+                        ProtoValue elemVal = checkExpr(te.elements().get(i), env);
                         if (i < count) {
-                            extracted[i] = elemInfo;
-                        } else if (elemInfo != null && elemInfo.token() != null) {
-                            checkDiscardedToken(elemInfo.token(), env, td.span());
+                            extracted[i] = elemVal;
+                        } else if (elemVal != null) {
+                            checkDiscardedValue(elemVal, env, td.span());
                         }
                     }
-                } else if (init instanceof IdentExpr id && env.tupleTokens.containsKey(id.name())) {
-                    List<TupleTokenInfo> existing = env.tupleTokens.get(id.name());
-                    for (int i = 0; i < count && existing != null && i < existing.size(); i++) {
-                        extracted[i] = existing.get(i);
-                    }
                 } else {
-                    checkExpr(td.initializer(), env);
+                    ProtoValue initVal = checkExpr(td.initializer(), env);
+                    if (initVal != null && initVal.isTuple()) {
+                        List<ProtoValue> elems = initVal.tupleElements();
+                        for (int i = 0; i < elems.size(); i++) {
+                            if (i < count) {
+                                extracted[i] = elems.get(i);
+                            } else if (elems.get(i) != null) {
+                                checkDiscardedValue(elems.get(i), env, td.span());
+                            }
+                        }
+                    }
                 }
 
                 for (int i = 0; i < count; i++) {
                     String name = td.names().get(i);
-                    TupleTokenInfo info = extracted[i];
-                    if (info != null && info.token() != null) {
-                        TokenResult res = info.token();
-                        if (env.isStaleResult(res)) {
-                            checkOverwriteAbandon(env, name, -1, td.span());
-                            env.bindConsumed(name, res.protoName, res.instanceId, res.generation);
-                        } else {
-                            checkOverwriteAbandon(env, name, res.instanceId, td.span());
-                            env.bind(name, res.protoName, env.stateOfInstance(res.instanceId, res.state),
-                                res.instanceId, res.generation);
-                        }
-                    } else if (info != null && info.nested() != null) {
-                        checkOverwriteAbandon(env, name, -1, td.span());
-                        env.bindTuple(name, info.nested());
+                    ProtoValue elemVal = extracted[i];
+                    if (elemVal != null) {
+                        Set<Integer> newIds = new LinkedHashSet<>();
+                        elemVal.collectInstanceIds(newIds);
+                        checkOverwriteAbandon(env, name, newIds, td.span());
+                        bindProtoValue(name, elemVal, env);
                     } else if (i < td.explicitTypes().size()) {
                         String protoName = protocolNameOf(td.explicitTypes().get(i));
                         if (protoName != null && automata.containsKey(protoName)) {
                             int id = nextInstanceId(env);
                             String state = initialStateOf(td.explicitTypes().get(i), automata.get(protoName));
-                            checkOverwriteAbandon(env, name, id, td.span());
+                            checkOverwriteAbandon(env, name, Set.of(id), td.span());
                             env.registerInstance(id, protoName, state);
                             env.bind(name, protoName, state, id, 0);
                         } else {
+                            checkOverwriteAbandon(env, name, Set.of(), td.span());
                             env.unbind(name);
                         }
                     } else {
+                        checkOverwriteAbandon(env, name, Set.of(), td.span());
                         env.unbind(name);
                     }
                 }
@@ -275,14 +262,17 @@ public final class ProtocolChecker {
             case ReturnStmt ret -> {
                 Set<Integer> returnedIds = new LinkedHashSet<>();
                 if (ret.value() != null) {
-                    collectReturnedInstanceIds(ret.value(), env, returnedIds);
+                    ProtoValue retVal = checkExpr(ret.value(), env);
+                    if (retVal != null) {
+                        retVal.collectInstanceIds(returnedIds);
+                    }
                 }
                 checkMustResolveOnExit(env, returnedIds, ret.span(), "return");
             }
             case ExprStmt es -> {
-                TokenResult discarded = checkExpr(es.expr(), env);
+                ProtoValue discarded = checkExpr(es.expr(), env);
                 if (discarded != null) {
-                    checkDiscardedToken(discarded, env, es.span());
+                    checkDiscardedValue(discarded, env, es.span());
                 }
             }
             case InvariantStmt inv -> checkExpr(inv.condition(), env);
@@ -297,116 +287,91 @@ public final class ProtocolChecker {
         return cur;
     }
 
+    private void bindProtoValue(String name, ProtoValue val, ProtoEnv env) {
+        if (val == null) {
+            env.unbind(name);
+            return;
+        }
+        if (val.isToken()) {
+            TokenResult res = val.token();
+            if (env.isStaleResult(res)) {
+                env.bindConsumed(name, res.protoName, res.instanceId, res.generation);
+            } else {
+                env.bind(name, res.protoName, env.stateOfInstance(res.instanceId, res.state),
+                    res.instanceId, res.generation);
+            }
+        } else if (val.isTuple()) {
+            env.bindTuple(name, val.tupleElements());
+        } else {
+            env.unbind(name);
+        }
+    }
+
     private void bindInitializedVar(String name, TypeExpr explicitType, Expr initializer, SourceSpan span, ProtoEnv env) {
-        Expr unwrapped = unwrapParens(initializer);
-        if (unwrapped instanceof TupleExpr te) {
-            List<TupleTokenInfo> tupTokens = evalTupleTokenList(te, env);
-            checkOverwriteAbandon(env, name, -1, span);
-            env.bindTuple(name, hasAnyProtocolToken(tupTokens) ? tupTokens : null);
-            return;
-        }
-        if (unwrapped instanceof IdentExpr id && env.tupleTokens.containsKey(id.name())) {
-            checkOverwriteAbandon(env, name, -1, span);
-            env.bindTuple(name, env.tupleTokens.get(id.name()));
-            return;
-        }
-        TokenResult res = checkExpr(initializer, env);
+        ProtoValue res = checkExpr(initializer, env);
         if (res != null) {
-            checkOverwriteAbandon(env, name, res.instanceId, span);
-            env.bind(name, res.protoName, env.stateOfInstance(res.instanceId, res.state),
-                res.instanceId, res.generation);
+            Set<Integer> newIds = new LinkedHashSet<>();
+            res.collectInstanceIds(newIds);
+            checkOverwriteAbandon(env, name, newIds, span);
+            bindProtoValue(name, res, env);
         } else {
             String protoName = protocolNameOf(explicitType);
             if (protoName != null && automata.containsKey(protoName)) {
                 int id = nextInstanceId(env);
                 String state = initialStateOf(explicitType, automata.get(protoName));
-                checkOverwriteAbandon(env, name, id, span);
+                checkOverwriteAbandon(env, name, Set.of(id), span);
                 env.registerInstance(id, protoName, state);
                 env.bind(name, protoName, state, id, 0);
             } else {
+                checkOverwriteAbandon(env, name, Set.of(), span);
                 env.unbind(name);
             }
         }
     }
 
-    private List<TupleTokenInfo> evalTupleTokenList(TupleExpr te, ProtoEnv env) {
-        List<TupleTokenInfo> elems = new ArrayList<>(te.elements().size());
-        for (Expr e : te.elements()) {
-            elems.add(checkTupleElement(e, env));
-        }
-        return elems;
-    }
-
-    private boolean hasAnyProtocolToken(List<TupleTokenInfo> list) {
-        if (list == null) return false;
-        for (TupleTokenInfo ti : list) {
-            if (ti == null) continue;
-            if (ti.token() != null) return true;
-            if (ti.nested() != null && hasAnyProtocolToken(ti.nested())) return true;
-        }
-        return false;
-    }
-
-    private TupleTokenInfo checkTupleElement(Expr elem, ProtoEnv env) {
-        Expr unwrapped = unwrapParens(elem);
-        if (unwrapped instanceof TupleExpr te) {
-            List<TupleTokenInfo> nested = evalTupleTokenList(te, env);
-            return hasAnyProtocolToken(nested) ? new TupleTokenInfo(null, nested) : null;
-        }
-        if (unwrapped instanceof IdentExpr id && env.tupleTokens.containsKey(id.name())) {
-            return new TupleTokenInfo(null, env.tupleTokens.get(id.name()));
-        }
-        TokenResult tok = checkExpr(elem, env);
-        return tok != null ? new TupleTokenInfo(tok, null) : null;
-    }
-
-    private void collectReturnedInstanceIds(Expr expr, ProtoEnv env, Set<Integer> out) {
-        if (expr == null) return;
-        Expr unwrapped = expr;
-        while (unwrapped instanceof ParenExpr p) unwrapped = p.inner();
-        if (unwrapped instanceof TupleExpr te) {
-            for (Expr e : te.elements()) {
-                collectReturnedInstanceIds(e, env, out);
-            }
-            return;
-        }
-        if (unwrapped instanceof IdentExpr id && env.tupleTokens.containsKey(id.name())) {
-            collectTupleInstanceIds(env.tupleTokens.get(id.name()), env, out);
-            return;
-        }
-        TokenResult tok = checkExpr(expr, env);
-        if (tok != null) {
-            out.add(tok.instanceId);
-        }
-    }
-
-    private void collectTupleInstanceIds(List<TupleTokenInfo> list, ProtoEnv env, Set<Integer> out) {
-        if (list == null) return;
-        for (TupleTokenInfo ti : list) {
-            if (ti == null) continue;
-            if (ti.token() != null && !env.isStaleResult(ti.token())) {
-                out.add(ti.token().instanceId);
-            }
-            if (ti.nested() != null) {
-                collectTupleInstanceIds(ti.nested(), env, out);
-            }
-        }
-    }
-
-    private void checkOverwriteAbandon(ProtoEnv env, String varName, int newInstanceId, SourceSpan span) {
+    private void checkOverwriteAbandon(ProtoEnv env, String varName, Set<Integer> newInstanceIds, SourceSpan span) {
         TokenState old = env.tokens.get(varName);
-        if (old == null || env.isConsumed(old) || old.instanceId == newInstanceId) return;
-        if (!mustResolveProtocols.contains(old.protoName)) return;
-        if (env.hasActiveHandle(old.instanceId, varName)) return;
-        String curState = env.stateOf(old);
-        ProtocolAutomaton aut = automata.get(old.protoName);
-        if (aut != null && !aut.finalStates().contains(curState)) {
+        if (old != null && !env.isConsumed(old) && !newInstanceIds.contains(old.instanceId)) {
+            reportAbandonIfUnresolved(env, old.instanceId, varName, span);
+        }
+        List<ProtoValue> oldTuple = env.tupleTokens.get(varName);
+        if (oldTuple != null) {
+            Set<Integer> oldIds = new LinkedHashSet<>();
+            for (ProtoValue elem : oldTuple) {
+                if (elem != null) elem.collectActiveInstanceIds(env, oldIds);
+            }
+            for (Integer oldId : oldIds) {
+                if (!newInstanceIds.contains(oldId)) {
+                    reportAbandonIfUnresolved(env, oldId, varName, span);
+                }
+            }
+        }
+    }
+
+    private void reportAbandonIfUnresolved(ProtoEnv env, int instanceId, String varName, SourceSpan span) {
+        InstanceState inst = env.instances.get(instanceId);
+        if (inst == null || !mustResolveProtocols.contains(inst.protoName)) return;
+        if (env.hasActiveHandle(instanceId, varName)) return;
+        ProtocolAutomaton aut = automata.get(inst.protoName);
+        if (aut != null && !aut.finalStates().contains(inst.state)) {
             diagnostics.add(Diagnostic.error(
                 "NGJ-PROTO-002",
-                "@must_resolve protocol '" + old.protoName + "' token '" + varName
-                    + "' in non-final state '" + curState + "' abandoned by rebinding",
+                "@must_resolve protocol '" + inst.protoName + "' token '" + varName
+                    + "' in non-final state '" + inst.state + "' abandoned by rebinding",
                 span
             ));
+        }
+    }
+
+    private void checkDiscardedValue(ProtoValue val, ProtoEnv env, SourceSpan span) {
+        if (val == null) return;
+        List<TokenResult> toks = new ArrayList<>();
+        val.collectAllTokens(toks);
+        Set<Integer> checkedIds = new HashSet<>();
+        for (TokenResult tok : toks) {
+            if (tok != null && checkedIds.add(tok.instanceId)) {
+                checkDiscardedToken(tok, env, span);
+            }
         }
     }
 
@@ -426,15 +391,10 @@ public final class ProtocolChecker {
         ));
     }
 
-    private Set<Integer> returnedIdsFromTail(TokenResult tailTok, Expr tailExpr, ProtoEnv env) {
+    private Set<Integer> instanceIdsOf(ProtoValue val) {
         Set<Integer> ids = new LinkedHashSet<>();
-        if (tailTok != null) {
-            ids.add(tailTok.instanceId);
-        }
-        Expr unwrapped = tailExpr;
-        while (unwrapped instanceof ParenExpr p) unwrapped = p.inner();
-        if (unwrapped instanceof IdentExpr id && env.tupleTokens.containsKey(id.name())) {
-            collectTupleInstanceIds(env.tupleTokens.get(id.name()), env, ids);
+        if (val != null) {
+            val.collectInstanceIds(ids);
         }
         return ids;
     }
@@ -469,15 +429,17 @@ public final class ProtocolChecker {
         ProtoEnv inner,
         Set<String> outerKeys,
         Set<Integer> outerInstances,
-        TokenResult returnedTok
+        Set<Integer> returnedInstanceIds
     ) {
         for (Integer id : outerInstances) {
             if (inner.instances.containsKey(id)) {
                 target.instances.put(id, inner.instances.get(id).copy());
             }
         }
-        if (returnedTok != null && inner.instances.containsKey(returnedTok.instanceId)) {
-            target.instances.put(returnedTok.instanceId, inner.instances.get(returnedTok.instanceId).copy());
+        for (Integer id : returnedInstanceIds) {
+            if (inner.instances.containsKey(id)) {
+                target.instances.put(id, inner.instances.get(id).copy());
+            }
         }
         for (String key : outerKeys) {
             if (inner.tokens.containsKey(key)) {
@@ -490,6 +452,65 @@ public final class ProtocolChecker {
             }
         }
         target.nextId = Math.max(target.nextId, inner.nextId);
+    }
+
+    private ProtoValue refreshProtoValue(ProtoValue val, ProtoEnv env, ProtoEnv sourceEnv) {
+        if (val == null) return null;
+        if (val.isToken()) {
+            return ProtoValue.ofToken(refreshTokenResult(val.token(), env, sourceEnv));
+        }
+        if (val.isTuple()) {
+            List<ProtoValue> refreshed = new ArrayList<>(val.tupleElements().size());
+            for (ProtoValue elem : val.tupleElements()) {
+                refreshed.add(refreshProtoValue(elem, env, sourceEnv));
+            }
+            return ProtoValue.ofTuple(refreshed);
+        }
+        return null;
+    }
+
+    private ProtoValue mergeProtoValues(
+        ProtoValue a,
+        ProtoValue b,
+        ProtoEnv env,
+        ProtoEnv sourceA,
+        ProtoEnv sourceB,
+        SourceSpan span
+    ) {
+        if (a == null && b == null) return null;
+        if (a != null && b == null) {
+            return refreshProtoValue(a, env, sourceA);
+        }
+        if (a == null) {
+            return refreshProtoValue(b, env, sourceB);
+        }
+        if (a.isToken() && b.isToken()) {
+            if (a.token().instanceId() != b.token().instanceId()) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-PROTO-004",
+                    "Cannot merge distinct protocol instances (#" + a.token().instanceId()
+                        + " vs #" + b.token().instanceId() + ") of '" + a.token().protoName() + "'",
+                    span
+                ));
+            }
+            return refreshProtoValue(a, env, sourceA);
+        }
+        if (a.isTuple() && b.isTuple()) {
+            int maxLen = Math.max(a.tupleElements().size(), b.tupleElements().size());
+            List<ProtoValue> merged = new ArrayList<>(maxLen);
+            for (int i = 0; i < maxLen; i++) {
+                ProtoValue ea = i < a.tupleElements().size() ? a.tupleElements().get(i) : null;
+                ProtoValue eb = i < b.tupleElements().size() ? b.tupleElements().get(i) : null;
+                merged.add(mergeProtoValues(ea, eb, env, sourceA, sourceB, span));
+            }
+            return ProtoValue.ofTuple(merged);
+        }
+        diagnostics.add(Diagnostic.error(
+            "NGJ-PROTO-004",
+            "Cannot merge incompatible protocol values across branches",
+            span
+        ));
+        return refreshProtoValue(a, env, sourceA);
     }
 
     private TokenResult refreshTokenResult(TokenResult tok, ProtoEnv env, ProtoEnv sourceEnv) {
@@ -505,20 +526,24 @@ public final class ProtocolChecker {
             : tok;
     }
 
-    private TokenResult checkExpr(Expr expr, ProtoEnv env) {
+    private ProtoValue checkExpr(Expr expr, ProtoEnv env) {
         if (expr == null) return null;
         return switch (expr) {
             case IdentExpr id -> {
                 TokenState st = env.tokens.get(id.name());
-                if (st != null && env.isConsumed(st)) {
-                    diagnostics.add(Diagnostic.error(
-                        "NGJ-PROTO-004",
-                        "Use of consumed protocol token '" + id.name() + "' (instance #" + st.instanceId + ")",
-                        id.span()
-                    ));
-                    yield null;
+                if (st != null) {
+                    if (env.isConsumed(st)) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-PROTO-004",
+                            "Use of consumed protocol token '" + id.name() + "' (instance #" + st.instanceId + ")",
+                            id.span()
+                        ));
+                        yield null;
+                    }
+                    yield ProtoValue.ofToken(new TokenResult(st.protoName, env.stateOf(st), st.instanceId, st.generation));
                 }
-                yield st != null ? new TokenResult(st.protoName, env.stateOf(st), st.instanceId, st.generation) : null;
+                List<ProtoValue> tup = env.tupleTokens.get(id.name());
+                yield tup != null ? ProtoValue.ofTuple(tup) : null;
             }
             case ConsumeExpr c -> {
                 Expr target = unwrapParens(c.target());
@@ -535,14 +560,14 @@ public final class ProtocolChecker {
                         }
                         String curState = env.stateOf(st);
                         int newGen = env.consumeAllAliases(st.instanceId);
-                        yield new TokenResult(st.protoName, curState, st.instanceId, newGen);
+                        yield ProtoValue.ofToken(new TokenResult(st.protoName, curState, st.instanceId, newGen));
                     }
                 }
                 yield checkExpr(c.target(), env);
             }
             case CallExpr call -> checkCall(call, env);
             case PropagateExpr prop -> {
-                TokenResult r = checkExpr(prop.inner(), env);
+                ProtoValue r = checkExpr(prop.inner(), env);
                 // '?' can early-return; all active @must_resolve tokens must already be resolved
                 checkMustResolveOnExit(env, Set.of(), prop.span(), "'?' early return");
                 yield r;
@@ -551,50 +576,51 @@ public final class ProtocolChecker {
                 checkExpr(ifExpr.condition(), env);
                 Set<String> outerKeys = new LinkedHashSet<>(env.tokens.keySet());
                 Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
+                boolean hasElse = ifExpr.elseBranch() != null;
+
                 ProtoEnv thenEnv = env.copy();
-                TokenResult thenTok = checkBlockWithResult(ifExpr.thenBranch(), thenEnv);
+                ProtoValue thenVal = checkBlockWithResult(ifExpr.thenBranch(), thenEnv);
                 boolean thenRet = blockAlwaysReturns(ifExpr.thenBranch());
+                Set<Integer> thenRetIds = hasElse ? instanceIdsOf(thenVal) : Set.of();
                 if (!thenRet) {
                     checkScopedLocalTokensOnExit(
-                        thenEnv, outerInstances, returnedIdsFromTail(thenTok, ifExpr.thenBranch().tailExpr(), thenEnv),
+                        thenEnv, outerInstances, thenRetIds,
                         ifExpr.thenBranch().span(), "branch exit");
+                    if (!hasElse && thenVal != null) {
+                        checkDiscardedValue(thenVal, thenEnv, ifExpr.thenBranch().span());
+                    }
                 }
+
                 ProtoEnv elseEnv = env.copy();
                 elseEnv.nextId = Math.max(elseEnv.nextId, thenEnv.nextId);
-                TokenResult elseTok = null;
-                boolean elseRet = ifExpr.elseBranch() != null && exprAlwaysReturns(ifExpr.elseBranch());
-                if (ifExpr.elseBranch() != null) {
+                ProtoValue elseVal = null;
+                boolean elseRet = hasElse && exprAlwaysReturns(ifExpr.elseBranch());
+                Set<Integer> elseRetIds = Set.of();
+                if (hasElse) {
                     if (ifExpr.elseBranch() instanceof BlockExpr eb) {
-                        elseTok = checkBlockWithResult(eb, elseEnv);
+                        elseVal = checkBlockWithResult(eb, elseEnv);
+                        elseRetIds = instanceIdsOf(elseVal);
                         if (!elseRet) {
                             checkScopedLocalTokensOnExit(
-                                elseEnv, outerInstances, returnedIdsFromTail(elseTok, eb.tailExpr(), elseEnv),
+                                elseEnv, outerInstances, elseRetIds,
                                 eb.span(), "branch exit");
                         }
                     } else {
-                        elseTok = checkExpr(ifExpr.elseBranch(), elseEnv);
+                        elseVal = checkExpr(ifExpr.elseBranch(), elseEnv);
+                        elseRetIds = instanceIdsOf(elseVal);
                     }
                 }
+
                 env.nextId = Math.max(env.nextId, elseEnv.nextId);
                 if (thenRet && !elseRet) {
-                    copyOuterStatesFrom(env, elseEnv, outerKeys, outerInstances, elseTok);
-                    yield refreshTokenResult(elseTok, env, elseEnv);
+                    copyOuterStatesFrom(env, elseEnv, outerKeys, outerInstances, elseRetIds);
+                    yield hasElse ? refreshProtoValue(elseVal, env, elseEnv) : null;
                 } else if (!thenRet && elseRet) {
-                    copyOuterStatesFrom(env, thenEnv, outerKeys, outerInstances, thenTok);
-                    yield refreshTokenResult(thenTok, env, thenEnv);
+                    copyOuterStatesFrom(env, thenEnv, outerKeys, outerInstances, thenRetIds);
+                    yield hasElse ? refreshProtoValue(thenVal, env, thenEnv) : null;
                 } else if (!thenRet && !elseRet) {
                     env.mergeFrom(thenEnv, elseEnv, diagnostics, ifExpr.span());
-                    if (thenTok != null && elseTok != null && thenTok.instanceId() != elseTok.instanceId()) {
-                        diagnostics.add(Diagnostic.error(
-                            "NGJ-PROTO-004",
-                            "Cannot merge distinct protocol instances (#" + thenTok.instanceId()
-                                + " vs #" + elseTok.instanceId() + ") of '" + thenTok.protoName() + "'",
-                            ifExpr.span()
-                        ));
-                    }
-                    yield thenTok != null
-                        ? refreshTokenResult(thenTok, env, thenEnv)
-                        : refreshTokenResult(elseTok, env, elseEnv);
+                    yield hasElse ? mergeProtoValues(thenVal, elseVal, env, thenEnv, elseEnv, ifExpr.span()) : null;
                 }
                 yield null;
             }
@@ -603,52 +629,46 @@ public final class ProtocolChecker {
                 Set<String> outerKeys = new LinkedHashSet<>(env.tokens.keySet());
                 Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 ProtoEnv merged = null;
-                TokenResult firstTok = null;
-                ProtoEnv firstTokSource = null;
+                ProtoValue mergedVal = null;
+                ProtoEnv mergedValSource = null;
                 int nextId = env.nextId;
                 for (var arm : matchExpr.arms()) {
                     ProtoEnv armEnv = env.copy();
                     armEnv.nextId = nextId;
-                    TokenResult armTok;
+                    ProtoValue armVal;
                     boolean armRet = exprAlwaysReturns(arm.body());
+                    Set<Integer> armRetIds;
                     if (arm.body() instanceof BlockExpr eb) {
-                        armTok = checkBlockWithResult(eb, armEnv);
+                        armVal = checkBlockWithResult(eb, armEnv);
+                        armRetIds = instanceIdsOf(armVal);
                         if (!armRet) {
                             checkScopedLocalTokensOnExit(
-                                armEnv, outerInstances, returnedIdsFromTail(armTok, eb.tailExpr(), armEnv),
+                                armEnv, outerInstances, armRetIds,
                                 eb.span(), "match arm exit");
                         }
                     } else {
-                        armTok = checkExpr(arm.body(), armEnv);
+                        armVal = checkExpr(arm.body(), armEnv);
+                        armRetIds = instanceIdsOf(armVal);
                     }
                     nextId = Math.max(nextId, armEnv.nextId);
                     if (!armRet) {
                         if (merged == null) {
                             merged = env.copy();
-                            copyOuterStatesFrom(merged, armEnv, outerKeys, outerInstances, armTok);
-                            firstTok = armTok;
-                            firstTokSource = armEnv;
+                            copyOuterStatesFrom(merged, armEnv, outerKeys, outerInstances, armRetIds);
+                            mergedVal = armVal;
+                            mergedValSource = armEnv;
                         } else {
                             merged.mergeFrom(merged.copy(), armEnv, diagnostics, arm.span());
-                            if (firstTok != null && armTok != null && firstTok.instanceId() != armTok.instanceId()) {
-                                diagnostics.add(Diagnostic.error(
-                                    "NGJ-PROTO-004",
-                                    "Cannot merge distinct protocol instances (#" + firstTok.instanceId()
-                                        + " vs #" + armTok.instanceId() + ") of '" + firstTok.protoName() + "'",
-                                    arm.span()
-                                ));
-                            } else if (firstTok == null && armTok != null) {
-                                firstTok = armTok;
-                                firstTokSource = armEnv;
-                            }
+                            mergedVal = mergeProtoValues(mergedVal, armVal, merged, mergedValSource, armEnv, arm.span());
+                            mergedValSource = merged;
                         }
                     }
                 }
                 env.nextId = nextId;
                 if (merged != null) {
-                    copyOuterStatesFrom(env, merged, outerKeys, outerInstances, firstTok);
+                    copyOuterStatesFrom(env, merged, outerKeys, outerInstances, instanceIdsOf(mergedVal));
                 }
-                yield refreshTokenResult(firstTok, env, firstTokSource);
+                yield refreshProtoValue(mergedVal, env, mergedValSource);
             }
             case WhileExpr whileExpr -> {
                 checkExpr(whileExpr.condition(), env);
@@ -657,10 +677,13 @@ public final class ProtocolChecker {
                 }
                 Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 ProtoEnv bodyEnv = env.copy();
-                checkBlockWithResult(whileExpr.body(), bodyEnv);
+                ProtoValue bodyVal = checkBlockWithResult(whileExpr.body(), bodyEnv);
                 env.nextId = Math.max(env.nextId, bodyEnv.nextId);
                 if (!blockAlwaysReturns(whileExpr.body())) {
                     checkScopedLocalTokensOnExit(bodyEnv, outerInstances, Set.of(), whileExpr.body().span(), "loop iteration exit");
+                    if (bodyVal != null) {
+                        checkDiscardedValue(bodyVal, bodyEnv, whileExpr.body().span());
+                    }
                     env.mergeFrom(env.copy(), bodyEnv, diagnostics, whileExpr.span());
                 }
                 yield null;
@@ -669,10 +692,13 @@ public final class ProtocolChecker {
                 checkExpr(forExpr.iterable(), env);
                 Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 ProtoEnv bodyEnv = env.copy();
-                checkBlockWithResult(forExpr.body(), bodyEnv);
+                ProtoValue bodyVal = checkBlockWithResult(forExpr.body(), bodyEnv);
                 env.nextId = Math.max(env.nextId, bodyEnv.nextId);
                 if (!blockAlwaysReturns(forExpr.body())) {
                     checkScopedLocalTokensOnExit(bodyEnv, outerInstances, Set.of(), forExpr.body().span(), "loop iteration exit");
+                    if (bodyVal != null) {
+                        checkDiscardedValue(bodyVal, bodyEnv, forExpr.body().span());
+                    }
                     env.mergeFrom(env.copy(), bodyEnv, diagnostics, forExpr.span());
                 }
                 yield null;
@@ -681,39 +707,41 @@ public final class ProtocolChecker {
                 Set<String> outerKeys = new LinkedHashSet<>(env.tokens.keySet());
                 Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 ProtoEnv blockEnv = env.copy();
-                TokenResult tok = checkBlockWithResult(b, blockEnv);
+                ProtoValue val = checkBlockWithResult(b, blockEnv);
+                Set<Integer> retIds = instanceIdsOf(val);
                 if (!blockAlwaysReturns(b)) {
-                    checkScopedLocalTokensOnExit(
-                        blockEnv, outerInstances, returnedIdsFromTail(tok, b.tailExpr(), blockEnv), b.span(), "block exit");
-                    copyOuterStatesFrom(env, blockEnv, outerKeys, outerInstances, tok);
+                    checkScopedLocalTokensOnExit(blockEnv, outerInstances, retIds, b.span(), "block exit");
+                    copyOuterStatesFrom(env, blockEnv, outerKeys, outerInstances, retIds);
                 } else {
                     env.nextId = Math.max(env.nextId, blockEnv.nextId);
                 }
-                yield refreshTokenResult(tok, env, blockEnv);
+                yield refreshProtoValue(val, env, blockEnv);
             }
             case ScopeExpr s -> {
                 Set<String> outerKeys = new LinkedHashSet<>(env.tokens.keySet());
                 Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 ProtoEnv scopeEnv = env.copy();
-                TokenResult tok = checkBlockWithResult(s.body(), scopeEnv);
+                ProtoValue val = checkBlockWithResult(s.body(), scopeEnv);
+                Set<Integer> retIds = instanceIdsOf(val);
                 if (!blockAlwaysReturns(s.body())) {
-                    checkScopedLocalTokensOnExit(
-                        scopeEnv, outerInstances, returnedIdsFromTail(tok, s.body().tailExpr(), scopeEnv), s.span(), "scope exit");
-                    copyOuterStatesFrom(env, scopeEnv, outerKeys, outerInstances, tok);
+                    checkScopedLocalTokensOnExit(scopeEnv, outerInstances, retIds, s.span(), "scope exit");
+                    copyOuterStatesFrom(env, scopeEnv, outerKeys, outerInstances, retIds);
                 } else {
                     env.nextId = Math.max(env.nextId, scopeEnv.nextId);
                 }
-                yield refreshTokenResult(tok, env, scopeEnv);
+                yield refreshProtoValue(val, env, scopeEnv);
             }
             case ForkExpr f -> {
                 Set<String> outerKeys = new LinkedHashSet<>(env.tokens.keySet());
                 Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 ProtoEnv forkEnv = env.copy();
-                TokenResult tok = checkBlockWithResult(f.body(), forkEnv);
+                ProtoValue val = checkBlockWithResult(f.body(), forkEnv);
                 if (!blockAlwaysReturns(f.body())) {
-                    checkScopedLocalTokensOnExit(
-                        forkEnv, outerInstances, returnedIdsFromTail(tok, f.body().tailExpr(), forkEnv), f.span(), "fork exit");
-                    copyOuterStatesFrom(env, forkEnv, outerKeys, outerInstances, null);
+                    checkScopedLocalTokensOnExit(forkEnv, outerInstances, Set.of(), f.span(), "fork exit");
+                    if (val != null) {
+                        checkDiscardedValue(val, forkEnv, f.span());
+                    }
+                    copyOuterStatesFrom(env, forkEnv, outerKeys, outerInstances, Set.of());
                 } else {
                     env.nextId = Math.max(env.nextId, forkEnv.nextId);
                 }
@@ -732,14 +760,9 @@ public final class ProtocolChecker {
                     }
                 }
                 if (l.body() != null) {
-                    TokenResult tok = checkBlockWithResult(l.body(), lambdaEnv);
+                    ProtoValue val = checkBlockWithResult(l.body(), lambdaEnv);
                     if (!blockAlwaysReturns(l.body())) {
-                        checkMustResolveOnExit(
-                            lambdaEnv,
-                            returnedIdsFromTail(tok, l.body().tailExpr(), lambdaEnv),
-                            l.body().span(),
-                            "lambda exit"
-                        );
+                        checkMustResolveOnExit(lambdaEnv, instanceIdsOf(val), l.body().span(), "lambda exit");
                     }
                 }
                 env.nextId = Math.max(env.nextId, lambdaEnv.nextId);
@@ -760,8 +783,11 @@ public final class ProtocolChecker {
                 yield null;
             }
             case TupleExpr t -> {
-                for (var e : t.elements()) checkExpr(e, env);
-                yield null;
+                List<ProtoValue> elems = new ArrayList<>(t.elements().size());
+                for (var e : t.elements()) {
+                    elems.add(checkExpr(e, env));
+                }
+                yield ProtoValue.ofTuple(elems);
             }
             case ConstructorExpr c -> {
                 for (var f : c.fields()) checkExpr(f.value(), env);
@@ -771,7 +797,7 @@ public final class ProtocolChecker {
         };
     }
 
-    private TokenResult checkCall(CallExpr call, ProtoEnv env) {
+    private ProtoValue checkCall(CallExpr call, ProtoEnv env) {
         if (call.callee() instanceof FieldAccessExpr fa) {
             String method = fa.fieldName();
             if (fa.object() instanceof IdentExpr objId && automata.containsKey(objId.name())) {
@@ -781,12 +807,13 @@ public final class ProtocolChecker {
                     for (var arg : call.args()) checkExpr(arg, env);
                     int id = nextInstanceId(env);
                     env.registerInstance(id, objName, aut.initialState());
-                    return new TokenResult(objName, aut.initialState(), id, 0);
+                    return ProtoValue.ofToken(new TokenResult(objName, aut.initialState(), id, 0));
                 }
                 // Transition with first arg as token
                 if (!call.args().isEmpty()) {
                     Expr firstArg = call.args().get(0);
-                    TokenResult tok = checkExpr(firstArg, env);
+                    ProtoValue firstVal = checkExpr(firstArg, env);
+                    TokenResult tok = firstVal != null ? firstVal.token() : null;
                     for (int i = 1; i < call.args().size(); i++) checkExpr(call.args().get(i), env);
                     if (tok != null) {
                         if (env.isStaleResult(tok)) {
@@ -802,7 +829,7 @@ public final class ProtocolChecker {
                         TokenResult next = applyTransition(aut, objName, currentTok, method, call.span());
                         if (next != null) {
                             int newGen = env.transitionInstance(next.instanceId, next.state);
-                            return new TokenResult(next.protoName, next.state, next.instanceId, newGen);
+                            return ProtoValue.ofToken(new TokenResult(next.protoName, next.state, next.instanceId, newGen));
                         }
                     }
                     return null;
@@ -837,13 +864,14 @@ public final class ProtocolChecker {
                         method, call.span());
                     if (next != null) {
                         int newGen = env.transitionInstance(next.instanceId, next.state);
-                        return new TokenResult(next.protoName, next.state, next.instanceId, newGen);
+                        return ProtoValue.ofToken(new TokenResult(next.protoName, next.state, next.instanceId, newGen));
                     }
                     return null;
                 }
             }
             // Chained / expression receiver: e.g. PaymentFlow.start().charge() or (if (...) { a } else { a }).charge()
-            TokenResult recvTok = checkExpr(fa.object(), env);
+            ProtoValue recvVal = checkExpr(fa.object(), env);
+            TokenResult recvTok = recvVal != null ? recvVal.token() : null;
             for (var arg : call.args()) checkExpr(arg, env);
             if (recvTok != null && automata.containsKey(recvTok.protoName)) {
                 if (env.isStaleResult(recvTok)) {
@@ -861,7 +889,7 @@ public final class ProtocolChecker {
                     method, call.span());
                 if (next != null) {
                     int newGen = env.transitionInstance(next.instanceId, next.state);
-                    return new TokenResult(next.protoName, next.state, next.instanceId, newGen);
+                    return ProtoValue.ofToken(new TokenResult(next.protoName, next.state, next.instanceId, newGen));
                 }
                 return null;
             }
@@ -1011,7 +1039,66 @@ public final class ProtocolChecker {
 
     private record TokenResult(String protoName, String state, int instanceId, int generation) {}
 
-    private record TupleTokenInfo(TokenResult token, List<TupleTokenInfo> nested) {}
+    private record ProtoValue(TokenResult token, List<ProtoValue> tupleElements) {
+        static ProtoValue ofToken(TokenResult tok) {
+            return tok != null ? new ProtoValue(tok, null) : null;
+        }
+
+        static ProtoValue ofTuple(List<ProtoValue> elems) {
+            if (elems == null || !hasAnyToken(elems)) return null;
+            return new ProtoValue(null, elems);
+        }
+
+        boolean isToken() {
+            return token != null;
+        }
+
+        boolean isTuple() {
+            return tupleElements != null;
+        }
+
+        static boolean hasAnyToken(List<ProtoValue> elems) {
+            if (elems == null) return false;
+            for (ProtoValue v : elems) {
+                if (v == null) continue;
+                if (v.token != null || hasAnyToken(v.tupleElements)) return true;
+            }
+            return false;
+        }
+
+        void collectInstanceIds(Set<Integer> out) {
+            if (token != null) {
+                out.add(token.instanceId);
+            }
+            if (tupleElements != null) {
+                for (ProtoValue elem : tupleElements) {
+                    if (elem != null) elem.collectInstanceIds(out);
+                }
+            }
+        }
+
+        void collectActiveInstanceIds(ProtoEnv env, Set<Integer> out) {
+            if (token != null && !env.isStaleResult(token)) {
+                out.add(token.instanceId);
+            }
+            if (tupleElements != null) {
+                for (ProtoValue elem : tupleElements) {
+                    if (elem != null) elem.collectActiveInstanceIds(env, out);
+                }
+            }
+        }
+
+        void collectAllTokens(List<TokenResult> out) {
+            if (token != null) {
+                out.add(token);
+            }
+            if (tupleElements != null) {
+                for (ProtoValue elem : tupleElements) {
+                    if (elem != null) elem.collectAllTokens(out);
+                }
+            }
+        }
+    }
 
     private static final class InstanceState {
         final String protoName;
@@ -1052,7 +1139,7 @@ public final class ProtocolChecker {
     private static final class ProtoEnv {
         final Map<Integer, InstanceState> instances = new LinkedHashMap<>();
         final Map<String, TokenState> tokens = new LinkedHashMap<>();
-        final Map<String, List<TupleTokenInfo>> tupleTokens = new LinkedHashMap<>();
+        final Map<String, List<ProtoValue>> tupleTokens = new LinkedHashMap<>();
         int nextId = 0;
 
         InstanceState registerInstance(int instanceId, String protoName, String state) {
@@ -1072,9 +1159,9 @@ public final class ProtocolChecker {
             tupleTokens.remove(varName);
         }
 
-        void bindTuple(String varName, List<TupleTokenInfo> elems) {
+        void bindTuple(String varName, List<ProtoValue> elems) {
             tokens.remove(varName);
-            if (elems != null) {
+            if (elems != null && ProtoValue.hasAnyToken(elems)) {
                 tupleTokens.put(varName, elems);
             } else {
                 tupleTokens.remove(varName);
@@ -1154,14 +1241,14 @@ public final class ProtocolChecker {
             return false;
         }
 
-        private boolean tupleHasActiveInstance(List<TupleTokenInfo> list, int instanceId) {
+        private boolean tupleHasActiveInstance(List<ProtoValue> list, int instanceId) {
             if (list == null) return false;
-            for (TupleTokenInfo ti : list) {
-                if (ti == null) continue;
-                if (ti.token() != null && ti.token().instanceId == instanceId && !isStaleResult(ti.token())) {
+            for (ProtoValue pv : list) {
+                if (pv == null) continue;
+                if (pv.token() != null && pv.token().instanceId == instanceId && !isStaleResult(pv.token())) {
                     return true;
                 }
-                if (ti.nested() != null && tupleHasActiveInstance(ti.nested(), instanceId)) {
+                if (pv.tupleElements() != null && tupleHasActiveInstance(pv.tupleElements(), instanceId)) {
                     return true;
                 }
             }
@@ -1182,15 +1269,15 @@ public final class ProtocolChecker {
             return held;
         }
 
-        private void collectActiveTupleInstances(String varName, List<TupleTokenInfo> list, Map<Integer, String> out) {
+        private void collectActiveTupleInstances(String varName, List<ProtoValue> list, Map<Integer, String> out) {
             if (list == null) return;
-            for (TupleTokenInfo ti : list) {
-                if (ti == null) continue;
-                if (ti.token() != null && !isStaleResult(ti.token())) {
-                    out.putIfAbsent(ti.token().instanceId, varName);
+            for (ProtoValue pv : list) {
+                if (pv == null) continue;
+                if (pv.token() != null && !isStaleResult(pv.token())) {
+                    out.putIfAbsent(pv.token().instanceId, varName);
                 }
-                if (ti.nested() != null) {
-                    collectActiveTupleInstances(varName, ti.nested(), out);
+                if (pv.tupleElements() != null) {
+                    collectActiveTupleInstances(varName, pv.tupleElements(), out);
                 }
             }
         }
