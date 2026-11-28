@@ -171,7 +171,11 @@ public final class VcGenerator {
                 yield new SmtExpr.Ite(cond, thenSmt, elseSmt);
             }
             case CallExpr call -> {
-                if (call.callee() instanceof IdentExpr id && specFns.containsKey(id.name())) {
+                Expr rawCallee = call.callee();
+                while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
+                if (rawCallee instanceof IdentExpr id
+                    && !isLocalBinding(id.name(), varSorts, ssaEnv, varTypes)
+                    && specFns.containsKey(id.name())) {
                     SpecFnDecl spec = specFns.get(id.name());
                     Sort retSort = sortOf(spec.returnType());
                     if (!inliningSpecFns.contains(id.name())
@@ -198,11 +202,58 @@ public final class VcGenerator {
                 }
                 List<SmtExpr> args = call.args().stream()
                     .map(a -> translateExpr(a, varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, false)).toList();
-                String fnName = call.callee() instanceof IdentExpr id ? id.name() : call.callee().toString();
-                Sort retSort = call.callee() instanceof IdentExpr id && fnDecls.containsKey(id.name())
-                    ? sortOf(fnDecls.get(id.name()).returnType())
-                    : Sort.INT;
-                yield new SmtExpr.UfApp(fnName, args, retSort);
+                if (rawCallee instanceof IdentExpr id && !isLocalBinding(id.name(), varSorts, ssaEnv, varTypes)) {
+                    FnDecl decl = fnDecls.get(id.name());
+                    if (decl != null) {
+                        if (!decl.effects().isEmpty()) {
+                            yield new SmtExpr.UnsupportedExpr("impure_fn_call:" + id.name());
+                        }
+                        yield new SmtExpr.UfApp(id.name(), args, sortOf(decl.returnType()));
+                    }
+                    if (typeDecls.containsKey(id.name())) {
+                        yield new SmtExpr.UfApp(id.name(), args, Sort.INT);
+                    }
+                    if (isKnownPureBuiltin(id.name())) {
+                        yield new SmtExpr.UfApp(id.name(), args, builtinReturnSort(id.name()));
+                    }
+                    yield new SmtExpr.UnsupportedExpr("unknown_call:" + id.name());
+                }
+                if (rawCallee instanceof FieldAccessExpr fa) {
+                    TypeExpr fieldType = resolveAliasType(inferExprType(rawCallee, varTypes, ssaEnv));
+                    if (fieldType instanceof FunctionTypeExpr fnType) {
+                        if (!fnType.effects().isEmpty()) {
+                            yield new SmtExpr.UnsupportedExpr("impure_callback_call");
+                        }
+                        SmtExpr calleeSmt = translateExpr(rawCallee, varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, false);
+                        List<SmtExpr> allArgs = new ArrayList<>(args.size() + 1);
+                        allArgs.add(calleeSmt);
+                        allArgs.addAll(args);
+                        Sort retSort = sortOf(fnType.returnType());
+                        yield new SmtExpr.UfApp(indirectCallSymbol(retSort, allArgs), allArgs, retSort);
+                    }
+                    if (fa.object() instanceof IdentExpr objId
+                        && !isLocalBinding(objId.name(), varSorts, ssaEnv, varTypes)
+                        && typeDecls.get(objId.name()) instanceof EnumDecl) {
+                        yield new SmtExpr.UfApp(objId.name() + "." + fa.fieldName(), args, Sort.INT);
+                    }
+                    SmtExpr objSmt = translateExpr(fa.object(), varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, false);
+                    List<SmtExpr> methodArgs = new ArrayList<>(args.size() + 1);
+                    methodArgs.add(objSmt);
+                    methodArgs.addAll(args);
+                    Sort retSort = fieldType != null ? sortOf(fieldType) : Sort.INT;
+                    yield new SmtExpr.UfApp(methodCallSymbol(fa.fieldName(), retSort, methodArgs), methodArgs, retSort);
+                }
+                // Local callback variable or arbitrary expression callee
+                TypeExpr calleeType = resolveAliasType(inferExprType(rawCallee, varTypes, ssaEnv));
+                if (calleeType instanceof FunctionTypeExpr fnType && !fnType.effects().isEmpty()) {
+                    yield new SmtExpr.UnsupportedExpr("impure_callback_call");
+                }
+                SmtExpr calleeSmt = translateExpr(rawCallee, varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, false);
+                List<SmtExpr> allArgs = new ArrayList<>(args.size() + 1);
+                allArgs.add(calleeSmt);
+                allArgs.addAll(args);
+                Sort retSort = calleeType instanceof FunctionTypeExpr fnType ? sortOf(fnType.returnType()) : Sort.INT;
+                yield new SmtExpr.UfApp(indirectCallSymbol(retSort, allArgs), allArgs, retSort);
             }
             case FieldAccessExpr fa -> {
                 TypeExpr fieldType = resolveFieldType(inferExprType(fa.object(), varTypes, ssaEnv), fa.fieldName());
@@ -795,6 +846,52 @@ public final class VcGenerator {
         return type;
     }
 
+    static boolean isLocalBinding(
+        String name,
+        Map<String, Sort> varSorts,
+        Map<String, String> ssaEnv,
+        Map<String, TypeExpr> varTypes
+    ) {
+        if (name == null) return false;
+        if (ssaEnv != null && ssaEnv.containsKey(name)) return true;
+        if (varTypes != null && varTypes.containsKey(name)) return true;
+        return !name.equals("result") && varSorts != null && varSorts.containsKey(name);
+    }
+
+    static boolean isKnownPureBuiltin(String name) {
+        return switch (name) {
+            case "Ok", "Err", "Some", "None", "Validated", "Untrusted",
+                 "isSome", "isNone", "isOk", "isErr", "isEmpty", "length",
+                 "head", "get", "getOrElse", "toOption", "toResult",
+                 "listOf", "Cons", "Nil",
+                 "checkedAdd", "checkedSub", "checkedMul", "refine" -> true;
+            default -> false;
+        };
+    }
+
+    static Sort builtinReturnSort(String name) {
+        return switch (name) {
+            case "isSome", "isNone", "isOk", "isErr", "isEmpty" -> Sort.BOOL;
+            default -> Sort.INT;
+        };
+    }
+
+    static String indirectCallSymbol(Sort retSort, List<SmtExpr> allArgs) {
+        StringBuilder sb = new StringBuilder("$call_").append(retSort.name());
+        for (SmtExpr arg : allArgs) {
+            sb.append('_').append(inferSort(arg).name());
+        }
+        return sb.toString();
+    }
+
+    static String methodCallSymbol(String methodName, Sort retSort, List<SmtExpr> allArgs) {
+        StringBuilder sb = new StringBuilder("method_").append(methodName).append('_').append(retSort.name());
+        for (SmtExpr arg : allArgs) {
+            sb.append('_').append(inferSort(arg).name());
+        }
+        return sb.toString();
+    }
+
     private TypeExpr substituteTypeParams(TypeExpr type, Map<String, TypeExpr> subst) {
         if (type == null || subst.isEmpty()) return type;
         return switch (type) {
@@ -808,6 +905,13 @@ public final class VcGenerator {
             case RefinedTypeExpr r -> new RefinedTypeExpr(r.binderName(), substituteTypeParams(r.baseType(), subst), r.predicate(), r.span());
             case RangeTypeExpr r -> new RangeTypeExpr(substituteTypeParams(r.baseType(), subst), r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
             case TupleTypeExpr t -> new TupleTypeExpr(t.elements().stream().map(e -> substituteTypeParams(e, subst)).toList(), t.span());
+            case FunctionTypeExpr f -> new FunctionTypeExpr(
+                f.paramTypes().stream().map(p -> substituteTypeParams(p, subst)).toList(),
+                substituteTypeParams(f.returnType(), subst),
+                f.effects(),
+                f.captureBounds(),
+                f.span()
+            );
             default -> type;
         };
     }
@@ -898,6 +1002,13 @@ public final class VcGenerator {
                 Expr rawCallee = c.callee();
                 while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
                 if (rawCallee instanceof IdentExpr id) {
+                    if (isLocalBinding(id.name(), null, ssaEnv, varTypes)) {
+                        TypeExpr localCallee = resolveAliasType(inferExprType(rawCallee, varTypes, ssaEnv));
+                        if (localCallee instanceof FunctionTypeExpr fnType) {
+                            yield resolveAliasType(fnType.returnType());
+                        }
+                        yield null;
+                    }
                     if (specFns.containsKey(id.name())) {
                         yield resolveAliasType(specFns.get(id.name()).returnType());
                     }
@@ -909,6 +1020,10 @@ public final class VcGenerator {
                             ? new SimpleTypeExpr(id.name(), c.span())
                             : new GenericTypeExpr(id.name(), c.typeArgs(), c.span());
                     }
+                }
+                TypeExpr calleeType = resolveAliasType(inferExprType(rawCallee, varTypes, ssaEnv));
+                if (calleeType instanceof FunctionTypeExpr fnType) {
+                    yield resolveAliasType(fnType.returnType());
                 }
                 yield null;
             }

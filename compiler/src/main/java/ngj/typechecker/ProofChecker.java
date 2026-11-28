@@ -115,6 +115,13 @@ public final class ProofChecker {
             case RefinedTypeExpr r -> new RefinedTypeExpr(r.binderName(), substituteTypeParams(r.baseType(), subst), r.predicate(), r.span());
             case RangeTypeExpr r -> new RangeTypeExpr(substituteTypeParams(r.baseType(), subst), r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
             case TupleTypeExpr t -> new TupleTypeExpr(t.elements().stream().map(e -> substituteTypeParams(e, subst)).toList(), t.span());
+            case FunctionTypeExpr f -> new FunctionTypeExpr(
+                f.paramTypes().stream().map(p -> substituteTypeParams(p, subst)).toList(),
+                substituteTypeParams(f.returnType(), subst),
+                f.effects(),
+                f.captureBounds(),
+                f.span()
+            );
             default -> type;
         };
     }
@@ -337,7 +344,9 @@ public final class ProofChecker {
             case CallExpr call -> {
                 Expr rawCallee = call.callee();
                 while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
-                if (!inProofContext && rawCallee instanceof IdentExpr id) {
+                boolean localIdentCallee = rawCallee instanceof IdentExpr id
+                    && ctx != null && ctx.isLocalBinding(id.name());
+                if (!inProofContext && rawCallee instanceof IdentExpr id && !localIdentCallee) {
                     if (specFns.containsKey(id.name()) || lemmas.containsKey(id.name())) {
                         diagnostics.add(Diagnostic.error(
                             "NGJ-PROOF-002",
@@ -351,16 +360,19 @@ public final class ProofChecker {
                 for (var arg : call.args()) {
                     evaluatedArgs.add(checkAndEvalExpr(arg, inProofContext, ctx).smt());
                 }
-                if (!inProofContext && ctx != null && rawCallee instanceof IdentExpr id) {
+                if (!inProofContext && ctx != null && rawCallee instanceof IdentExpr id && !localIdentCallee) {
                     verifyCalleePreconditions(call, id.name(), evaluatedArgs, ctx);
                 }
                 if (inProofContext || ctx == null) {
                     yield EvalResult.unsupported("no_ctx");
                 }
-                if (rawCallee instanceof IdentExpr id) {
+                if (rawCallee instanceof IdentExpr id && !localIdentCallee) {
                     FnDecl decl = fnDecls.get(id.name());
                     if (decl != null) {
                         TypeExpr retType = ctx.vcGen.resolveAliasType(decl.returnType());
+                        if (!decl.effects().isEmpty()) {
+                            yield EvalResult.unsupported("impure_fn_call:" + id.name(), retType);
+                        }
                         boolean isLong = ctx.vcGen.isLong(retType);
                         SmtExpr.Sort retSort = ctx.vcGen.sortOf(retType);
                         yield EvalResult.of(new SmtExpr.UfApp(id.name(), evaluatedArgs, retSort), isLong, retType);
@@ -371,17 +383,77 @@ public final class ProofChecker {
                             : new GenericTypeExpr(id.name(), call.typeArgs(), call.span());
                         yield EvalResult.of(new SmtExpr.UfApp(id.name(), evaluatedArgs, SmtExpr.Sort.INT), false, ctorType);
                     }
-                    yield EvalResult.of(new SmtExpr.UfApp(id.name(), evaluatedArgs, SmtExpr.Sort.INT), false, null);
+                    if (VcGenerator.isKnownPureBuiltin(id.name())) {
+                        yield EvalResult.of(
+                            new SmtExpr.UfApp(id.name(), evaluatedArgs, VcGenerator.builtinReturnSort(id.name())),
+                            false,
+                            null
+                        );
+                    }
+                    yield EvalResult.unsupported("unknown_call:" + id.name());
                 }
                 if (rawCallee instanceof FieldAccessExpr fa) {
+                    TypeExpr resolvedFieldType = ctx.vcGen.resolveAliasType(calleeRes.type());
+                    if (resolvedFieldType instanceof FunctionTypeExpr fnType) {
+                        TypeExpr retType = ctx.vcGen.resolveAliasType(fnType.returnType());
+                        if (!fnType.effects().isEmpty()) {
+                            yield EvalResult.unsupported("impure_callback_call", retType);
+                        }
+                        List<SmtExpr> allArgs = new ArrayList<>(evaluatedArgs.size() + 1);
+                        allArgs.add(calleeRes.smt());
+                        allArgs.addAll(evaluatedArgs);
+                        SmtExpr.Sort retSort = ctx.vcGen.sortOf(retType);
+                        yield EvalResult.of(
+                            new SmtExpr.UfApp(VcGenerator.indirectCallSymbol(retSort, allArgs), allArgs, retSort),
+                            ctx.vcGen.isLong(retType),
+                            retType
+                        );
+                    }
+                    if (fa.object() instanceof IdentExpr objId
+                        && !ctx.isLocalBinding(objId.name())
+                        && typeDecls.get(objId.name()) instanceof EnumDecl) {
+                        yield EvalResult.of(
+                            new SmtExpr.UfApp(objId.name() + "." + fa.fieldName(), evaluatedArgs, SmtExpr.Sort.INT),
+                            false,
+                            new SimpleTypeExpr(objId.name(), call.span())
+                        );
+                    }
                     boolean isLong = fa.fieldName().equals("toLong");
                     TypeExpr methodType = isLong ? new SimpleTypeExpr("Long", call.span()) : null;
                     List<SmtExpr> methodArgs = new ArrayList<>(evaluatedArgs.size() + 1);
                     methodArgs.add(calleeRes.smt());
                     methodArgs.addAll(evaluatedArgs);
-                    yield EvalResult.of(new SmtExpr.UfApp("method_" + fa.fieldName(), methodArgs, SmtExpr.Sort.INT), isLong, methodType);
+                    yield EvalResult.of(
+                        new SmtExpr.UfApp(VcGenerator.methodCallSymbol(fa.fieldName(), SmtExpr.Sort.INT, methodArgs), methodArgs, SmtExpr.Sort.INT),
+                        isLong,
+                        methodType
+                    );
                 }
-                yield EvalResult.unsupported("call_expr");
+                // Local callback binding or arbitrary expression callee
+                TypeExpr resolvedCalleeType = ctx.vcGen.resolveAliasType(calleeRes.type());
+                if (resolvedCalleeType instanceof FunctionTypeExpr fnType) {
+                    TypeExpr retType = ctx.vcGen.resolveAliasType(fnType.returnType());
+                    if (!fnType.effects().isEmpty()) {
+                        yield EvalResult.unsupported("impure_callback_call", retType);
+                    }
+                    List<SmtExpr> allArgs = new ArrayList<>(evaluatedArgs.size() + 1);
+                    allArgs.add(calleeRes.smt());
+                    allArgs.addAll(evaluatedArgs);
+                    SmtExpr.Sort retSort = ctx.vcGen.sortOf(retType);
+                    yield EvalResult.of(
+                        new SmtExpr.UfApp(VcGenerator.indirectCallSymbol(retSort, allArgs), allArgs, retSort),
+                        ctx.vcGen.isLong(retType),
+                        retType
+                    );
+                }
+                List<SmtExpr> allArgs = new ArrayList<>(evaluatedArgs.size() + 1);
+                allArgs.add(calleeRes.smt());
+                allArgs.addAll(evaluatedArgs);
+                yield EvalResult.of(
+                    new SmtExpr.UfApp(VcGenerator.indirectCallSymbol(SmtExpr.Sort.INT, allArgs), allArgs, SmtExpr.Sort.INT),
+                    false,
+                    null
+                );
             }
             case BlockExpr b -> {
                 if (!inProofContext && ctx != null) {
@@ -899,6 +971,10 @@ public final class ProofChecker {
 
         int nextCallId() {
             return ++callCounter[0];
+        }
+
+        boolean isLocalBinding(String name) {
+            return VcGenerator.isLocalBinding(name, sorts, ssaEnv, varTypes);
         }
 
         String freshSsa(String name, SmtExpr.Sort sort) {

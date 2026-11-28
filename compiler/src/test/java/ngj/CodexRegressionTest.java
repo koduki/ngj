@@ -3055,4 +3055,179 @@ class CodexRegressionTest {
         assertEquals(99, earlyFn.getMethod("invoke", boolean.class).invoke(null, true));
         assertEquals(0, earlyFn.getMethod("invoke", boolean.class).invoke(null, false));
     }
+
+    @Test
+    void shadowedCallbackInPostconditionIsNotEquatedWithOriginalCallback() throws Exception {
+        Path file = tempDir.resolve("shadowed_callback_postcond.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn bad(a: () -> Int effects(), b: () -> Int effects()) -> Int effects()
+                ensures (result == 0)
+            {
+                val x: Int = a();
+                val a = b;
+                return x - a();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", "--verify=smt", "--smt-backend=jvm", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Shadowed callback 'val a = b' must NOT be equated with original 'a()': " + stdout);
+        assertTrue(stdout.contains("NGJ-VERIFY-001"), "Expected NGJ-VERIFY-001: " + stdout);
+    }
+
+    @Test
+    void reassignedCallbackInPostconditionIsNotEquatedWithPreviousCallback() throws Exception {
+        Path file = tempDir.resolve("reassigned_callback_postcond.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn bad(a: () -> Int effects(), b: () -> Int effects()) -> Int effects()
+                ensures (result == 0)
+            {
+                var f: () -> Int effects() = a;
+                val x: Int = f();
+                f = b;
+                return x - f();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", "--verify=smt", "--smt-backend=jvm", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Reassigned callback 'f = b' must NOT be equated with previous 'f()': " + stdout);
+        assertTrue(stdout.contains("NGJ-VERIFY-001"), "Expected NGJ-VERIFY-001: " + stdout);
+    }
+
+    @Test
+    void shadowedCallbackAtCallSitePreconditionIsNotEquatedWithOriginalCallback() throws Exception {
+        Path file = tempDir.resolve("shadowed_callback_callsite.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn requireZero(v: Int) -> Int effects()
+                requires (v == 0)
+            {
+                return v;
+            }
+
+            public fn bad(a: () -> Int effects(), b: () -> Int effects()) -> Int effects() {
+                val x: Int = a();
+                val a = b;
+                return requireZero(x - a());
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", "--verify=smt", "--smt-backend=jvm", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Call-site precondition check must NOT equate shadowed callback 'a()' with original 'a()': " + stdout);
+        assertTrue(stdout.contains("NGJ-VERIFY-001"), "Expected NGJ-VERIFY-001: " + stdout);
+    }
+
+    @Test
+    void shadowedRecordCallbackFieldIsNotEquatedAcrossReceivers() throws Exception {
+        Path file = tempDir.resolve("shadowed_record_callback.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public record Box(get: () -> Int effects());
+
+            public fn bad(d: Box, d2: Box) -> Int effects()
+                ensures (result == 0)
+            {
+                val x: Int = d.get();
+                val d = d2;
+                return x - d.get();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", "--verify=smt", "--smt-backend=jvm", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Shadowed record receiver 'val d = d2' must NOT equate d.get() across different receivers: " + stdout);
+        assertTrue(stdout.contains("NGJ-VERIFY-001"), "Expected NGJ-VERIFY-001: " + stdout);
+    }
+
+    @Test
+    void aliasedPureCallbackProvesEqualityInPostconditionAndCallSite() throws Exception {
+        Path file = tempDir.resolve("aliased_pure_callback_ok.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn requireZero(v: Int) -> Int effects()
+                requires (v == 0)
+                ensures (result == 0)
+            {
+                return v;
+            }
+
+            public fn good(a: () -> Int effects()) -> Int effects()
+                ensures (result == 0)
+            {
+                val x: Int = a();
+                val c = a;
+                val diff: Int = x - c();
+                val checked: Int = requireZero(diff);
+                return diff;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", "--verify=smt", "--smt-backend=jvm", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "Aliased pure callback 'val c = a' must prove a() - c() == 0: " + stdout);
+    }
+
+    @Test
+    void impureCallbackCallsAreNotEquatedAsPureInPostcondition() throws Exception {
+        Path file = tempDir.resolve("impure_callback_postcond.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn bad(a: () -> Int effects(Io)) -> Int effects(Io)
+                ensures (result == 0)
+            {
+                return a() - a();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", "--verify=smt", "--smt-backend=jvm", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Impure callback calls a() - a() must NOT be certified as equal: " + stdout);
+        assertTrue(stdout.contains("NGJ-VERIFY-001"), "Expected NGJ-VERIFY-001: " + stdout);
+    }
 }
