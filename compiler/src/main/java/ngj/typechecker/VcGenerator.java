@@ -662,7 +662,7 @@ public final class VcGenerator {
                 yield false;
             }
             case ScopeExpr s -> containsReturn(s.body());
-            case ForkExpr f -> containsReturn(f.body());
+            case ForkExpr _ -> false;
             case ParenExpr p -> containsReturn(p.inner());
             case PropagateExpr p -> containsReturn(p.inner());
             case ConsumeExpr c -> containsReturn(c.target());

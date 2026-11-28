@@ -187,6 +187,7 @@ public final class IfcPcChecker {
     private void checkFn(FnDecl fn) {
         Set<String> untrustedVars = new LinkedHashSet<>();
         Map<String, TypeExpr> varTypes = new LinkedHashMap<>();
+        Set<String> validatedResultVars = new LinkedHashSet<>();
         for (var p : fn.params()) {
             TypeExpr resolved = resolveAlias(p.type());
             if (resolved != null) {
@@ -194,10 +195,12 @@ public final class IfcPcChecker {
             }
             if (isUntrustedType(resolved)) {
                 untrustedVars.add(p.name());
+            } else if (isValidationResultType(resolved)) {
+                validatedResultVars.add(p.name());
             }
         }
         if (fn.body() != null) {
-            checkBlock(fn.body(), untrustedVars, varTypes, false, new LinkedHashSet<>());
+            checkBlock(fn.body(), untrustedVars, varTypes, false, new LinkedHashSet<>(), validatedResultVars);
         }
     }
 
@@ -206,19 +209,20 @@ public final class IfcPcChecker {
         Set<String> untrustedVars,
         Map<String, TypeExpr> varTypes,
         boolean inUntrustedPc,
-        Set<String> localDeclared
+        Set<String> localDeclared,
+        Set<String> validatedResultVars
     ) {
         if (block == null) return false;
         boolean curPc = inUntrustedPc;
         boolean exited = false;
         for (var stmt : block.statements()) {
-            if (checkStmt(stmt, untrustedVars, varTypes, curPc, localDeclared)) {
+            if (checkStmt(stmt, untrustedVars, varTypes, curPc, localDeclared, validatedResultVars)) {
                 curPc = true;
                 exited = true;
             }
         }
         if (block.tailExpr() != null) {
-            if (checkExpr(block.tailExpr(), untrustedVars, varTypes, curPc)) {
+            if (checkExpr(block.tailExpr(), untrustedVars, varTypes, curPc, validatedResultVars)) {
                 exited = true;
             }
         }
@@ -230,85 +234,130 @@ public final class IfcPcChecker {
         Set<String> untrustedVars,
         Map<String, TypeExpr> varTypes,
         boolean inUntrustedPc,
-        Set<String> localDeclared
+        Set<String> localDeclared,
+        Set<String> validatedResultVars
     ) {
         return switch (stmt) {
             case ValStmt val -> {
-                boolean exited = checkExpr(val.initializer(), untrustedVars, varTypes, inUntrustedPc);
+                boolean exited = checkExpr(val.initializer(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+                boolean curPc = inUntrustedPc || exited;
                 TypeExpr effectiveType = val.explicitType() != null
                     ? resolveAlias(val.explicitType())
                     : inferExprType(val.initializer(), varTypes);
-                boolean initUntrusted = isExprUntrusted(val.initializer(), untrustedVars, varTypes);
+                boolean validatedSuccess = !curPc && isValidatedSuccessExpr(val.initializer(), untrustedVars, varTypes, validatedResultVars);
+                boolean validatedResult = !curPc && isValidationResultExpr(val.initializer(), untrustedVars, varTypes, validatedResultVars);
+                boolean initUntrusted = !validatedSuccess && isExprUntrusted(val.initializer(), untrustedVars, varTypes, validatedResultVars);
                 localDeclared.add(val.name());
                 if (effectiveType != null) {
                     varTypes.put(val.name(), effectiveType);
                 } else {
                     varTypes.remove(val.name());
                 }
-                if (isValidatedType(val.explicitType()) || isValidatedExpr(val.initializer())) {
+                if (validatedSuccess) {
                     untrustedVars.remove(val.name());
-                } else if (isUntrustedType(effectiveType) || initUntrusted) {
-                    untrustedVars.add(val.name());
+                    validatedResultVars.remove(val.name());
                 } else {
-                    untrustedVars.remove(val.name());
+                    if (isUntrustedType(effectiveType) || initUntrusted) {
+                        untrustedVars.add(val.name());
+                    } else {
+                        untrustedVars.remove(val.name());
+                    }
+                    if (validatedResult) {
+                        validatedResultVars.add(val.name());
+                    } else {
+                        validatedResultVars.remove(val.name());
+                    }
                 }
                 yield exited;
             }
             case LetStmt let -> {
-                boolean exited = checkExpr(let.initializer(), untrustedVars, varTypes, inUntrustedPc);
+                boolean exited = checkExpr(let.initializer(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+                boolean curPc = inUntrustedPc || exited;
                 TypeExpr effectiveType = let.explicitType() != null
                     ? resolveAlias(let.explicitType())
                     : inferExprType(let.initializer(), varTypes);
-                boolean initUntrusted = isExprUntrusted(let.initializer(), untrustedVars, varTypes);
+                boolean validatedSuccess = !curPc && isValidatedSuccessExpr(let.initializer(), untrustedVars, varTypes, validatedResultVars);
+                boolean validatedResult = !curPc && isValidationResultExpr(let.initializer(), untrustedVars, varTypes, validatedResultVars);
+                boolean initUntrusted = !validatedSuccess && isExprUntrusted(let.initializer(), untrustedVars, varTypes, validatedResultVars);
                 localDeclared.add(let.name());
                 if (effectiveType != null) {
                     varTypes.put(let.name(), effectiveType);
                 } else {
                     varTypes.remove(let.name());
                 }
-                if (isValidatedType(let.explicitType()) || isValidatedExpr(let.initializer())) {
+                if (validatedSuccess) {
                     untrustedVars.remove(let.name());
-                } else if (isUntrustedType(effectiveType) || initUntrusted) {
-                    untrustedVars.add(let.name());
+                    validatedResultVars.remove(let.name());
                 } else {
-                    untrustedVars.remove(let.name());
+                    if (isUntrustedType(effectiveType) || initUntrusted) {
+                        untrustedVars.add(let.name());
+                    } else {
+                        untrustedVars.remove(let.name());
+                    }
+                    if (validatedResult) {
+                        validatedResultVars.add(let.name());
+                    } else {
+                        validatedResultVars.remove(let.name());
+                    }
                 }
                 yield exited;
             }
             case VarStmt varStmt -> {
-                boolean exited = checkExpr(varStmt.initializer(), untrustedVars, varTypes, inUntrustedPc);
+                boolean exited = checkExpr(varStmt.initializer(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+                boolean curPc = inUntrustedPc || exited;
                 TypeExpr effectiveType = varStmt.explicitType() != null
                     ? resolveAlias(varStmt.explicitType())
                     : inferExprType(varStmt.initializer(), varTypes);
-                boolean initUntrusted = isExprUntrusted(varStmt.initializer(), untrustedVars, varTypes);
+                boolean validatedSuccess = !curPc && isValidatedSuccessExpr(varStmt.initializer(), untrustedVars, varTypes, validatedResultVars);
+                boolean validatedResult = !curPc && isValidationResultExpr(varStmt.initializer(), untrustedVars, varTypes, validatedResultVars);
+                boolean initUntrusted = !validatedSuccess && isExprUntrusted(varStmt.initializer(), untrustedVars, varTypes, validatedResultVars);
                 localDeclared.add(varStmt.name());
                 if (effectiveType != null) {
                     varTypes.put(varStmt.name(), effectiveType);
                 } else {
                     varTypes.remove(varStmt.name());
                 }
-                if (isUntrustedType(effectiveType) || initUntrusted) {
-                    untrustedVars.add(varStmt.name());
-                } else {
+                if (validatedSuccess) {
                     untrustedVars.remove(varStmt.name());
+                    validatedResultVars.remove(varStmt.name());
+                } else {
+                    if (isUntrustedType(effectiveType) || initUntrusted) {
+                        untrustedVars.add(varStmt.name());
+                    } else {
+                        untrustedVars.remove(varStmt.name());
+                    }
+                    if (validatedResult) {
+                        validatedResultVars.add(varStmt.name());
+                    } else {
+                        validatedResultVars.remove(varStmt.name());
+                    }
                 }
                 yield exited;
             }
             case AssignStmt assign -> {
-                boolean exited = checkExpr(assign.value(), untrustedVars, varTypes, inUntrustedPc);
-                if (inUntrustedPc || exited || isExprUntrusted(assign.value(), untrustedVars, varTypes)) {
+                boolean exited = checkExpr(assign.value(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+                boolean curPc = inUntrustedPc || exited;
+                boolean validatedSuccess = !curPc && isValidatedSuccessExpr(assign.value(), untrustedVars, varTypes, validatedResultVars);
+                boolean validatedResult = !curPc && isValidationResultExpr(assign.value(), untrustedVars, varTypes, validatedResultVars);
+                if (curPc || (!validatedSuccess && isExprUntrusted(assign.value(), untrustedVars, varTypes, validatedResultVars))) {
                     untrustedVars.add(assign.name());
+                }
+                if (validatedResult) {
+                    validatedResultVars.add(assign.name());
+                } else {
+                    validatedResultVars.remove(assign.name());
                 }
                 yield exited;
             }
             case TupleDestructureStmt td -> {
-                boolean exited = checkExpr(td.initializer(), untrustedVars, varTypes, inUntrustedPc);
+                boolean exited = checkExpr(td.initializer(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
                 boolean curPc = inUntrustedPc || exited;
                 TypeExpr initType = resolveAlias(inferExprType(td.initializer(), varTypes));
                 TupleTypeExpr tupleType = initType instanceof TupleTypeExpr tt ? tt : null;
                 TupleExpr te = td.initializer() instanceof TupleExpr t ? t : null;
                 List<TypeExpr> inferredElems = new ArrayList<>(td.names().size());
                 List<Boolean> untrustedFlags = new ArrayList<>(td.names().size());
+                List<Boolean> validatedResFlags = new ArrayList<>(td.names().size());
                 for (int i = 0; i < td.names().size(); i++) {
                     TypeExpr explicitType = i < td.explicitTypes().size() ? resolveAlias(td.explicitTypes().get(i)) : null;
                     TypeExpr inferredElem = explicitType != null
@@ -318,12 +367,17 @@ public final class IfcPcChecker {
                             : (tupleType != null && i < tupleType.elements().size()
                                 ? resolveAlias(tupleType.elements().get(i))
                                 : null));
+                    boolean elemValidatedSuccess = !curPc && te != null && i < te.elements().size()
+                        && isValidatedSuccessExpr(te.elements().get(i), untrustedVars, varTypes, validatedResultVars);
+                    boolean elemValidatedRes = !curPc && te != null && i < te.elements().size()
+                        && isValidationResultExpr(te.elements().get(i), untrustedVars, varTypes, validatedResultVars);
                     boolean compUntrusted = curPc
-                        || isUntrustedType(inferredElem)
-                        || (te != null && i < te.elements().size() && isExprUntrusted(te.elements().get(i), untrustedVars, varTypes))
-                        || (te == null && isExprUntrusted(td.initializer(), untrustedVars, varTypes));
+                        || (!elemValidatedSuccess && (isUntrustedType(inferredElem)
+                            || (te != null && i < te.elements().size() && isExprUntrusted(te.elements().get(i), untrustedVars, varTypes, validatedResultVars))
+                            || (te == null && isExprUntrusted(td.initializer(), untrustedVars, varTypes, validatedResultVars))));
                     inferredElems.add(inferredElem);
                     untrustedFlags.add(compUntrusted);
+                    validatedResFlags.add(elemValidatedRes);
                 }
                 for (int i = 0; i < td.names().size(); i++) {
                     String name = td.names().get(i);
@@ -339,80 +393,116 @@ public final class IfcPcChecker {
                     } else {
                         untrustedVars.remove(name);
                     }
+                    if (Boolean.TRUE.equals(validatedResFlags.get(i))) {
+                        validatedResultVars.add(name);
+                    } else {
+                        validatedResultVars.remove(name);
+                    }
                 }
                 yield exited;
             }
             case ReturnStmt ret -> {
-                boolean valExited = ret.value() != null && checkExpr(ret.value(), untrustedVars, varTypes, inUntrustedPc);
+                boolean valExited = ret.value() != null && checkExpr(ret.value(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
                 yield inUntrustedPc || valExited;
             }
-            case ExprStmt es -> checkExpr(es.expr(), untrustedVars, varTypes, inUntrustedPc);
+            case ExprStmt es -> checkExpr(es.expr(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
             default -> false;
         };
     }
 
-    private boolean checkExpr(Expr expr, Set<String> untrustedVars, Map<String, TypeExpr> varTypes, boolean inUntrustedPc) {
+    private void retainValidatedOuterVars(Set<String> outerValidated, Set<String> branchValidated, Set<String> branchDeclared) {
+        for (String name : List.copyOf(outerValidated)) {
+            if (!branchDeclared.contains(name) && !branchValidated.contains(name)) {
+                outerValidated.remove(name);
+            }
+        }
+    }
+
+    private boolean checkExpr(
+        Expr expr,
+        Set<String> untrustedVars,
+        Map<String, TypeExpr> varTypes,
+        boolean inUntrustedPc,
+        Set<String> validatedResultVars
+    ) {
         if (expr == null) return false;
         return switch (expr) {
             case IfExpr ifExpr -> {
-                boolean condExited = checkExpr(ifExpr.condition(), untrustedVars, varTypes, inUntrustedPc);
-                boolean pc = inUntrustedPc || condExited || isExprUntrusted(ifExpr.condition(), untrustedVars, varTypes);
+                boolean condExited = checkExpr(ifExpr.condition(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+                boolean pc = inUntrustedPc || condExited || isExprUntrusted(ifExpr.condition(), untrustedVars, varTypes, validatedResultVars);
                 Set<String> thenUntrusted = new LinkedHashSet<>(untrustedVars);
+                Set<String> thenValidated = new LinkedHashSet<>(validatedResultVars);
                 Set<String> thenDeclared = new LinkedHashSet<>();
-                boolean thenExited = checkBlock(ifExpr.thenBranch(), thenUntrusted, new LinkedHashMap<>(varTypes), pc, thenDeclared);
+                boolean thenExited = checkBlock(ifExpr.thenBranch(), thenUntrusted, new LinkedHashMap<>(varTypes), pc, thenDeclared, thenValidated);
                 thenUntrusted.removeAll(thenDeclared);
 
                 Set<String> elseUntrusted = new LinkedHashSet<>();
+                Set<String> elseValidated = new LinkedHashSet<>(validatedResultVars);
+                Set<String> elseDeclared = new LinkedHashSet<>();
                 boolean elseExited = false;
                 if (ifExpr.elseBranch() != null) {
                     Set<String> elseBranchUntrusted = new LinkedHashSet<>(untrustedVars);
                     Map<String, TypeExpr> elseVarTypes = new LinkedHashMap<>(varTypes);
                     if (ifExpr.elseBranch() instanceof BlockExpr eb) {
-                        Set<String> elseDeclared = new LinkedHashSet<>();
-                        elseExited = checkBlock(eb, elseBranchUntrusted, elseVarTypes, pc, elseDeclared);
+                        elseExited = checkBlock(eb, elseBranchUntrusted, elseVarTypes, pc, elseDeclared, elseValidated);
                         elseBranchUntrusted.removeAll(elseDeclared);
                     } else {
-                        elseExited = checkExpr(ifExpr.elseBranch(), elseBranchUntrusted, elseVarTypes, pc);
+                        elseExited = checkExpr(ifExpr.elseBranch(), elseBranchUntrusted, elseVarTypes, pc, elseValidated);
                     }
                     elseUntrusted.addAll(elseBranchUntrusted);
                 }
 
                 untrustedVars.addAll(thenUntrusted);
                 untrustedVars.addAll(elseUntrusted);
+                retainValidatedOuterVars(validatedResultVars, thenValidated, thenDeclared);
+                if (ifExpr.elseBranch() != null) {
+                    retainValidatedOuterVars(validatedResultVars, elseValidated, elseDeclared);
+                }
                 yield condExited || thenExited || elseExited;
             }
             case MatchExpr matchExpr -> {
-                boolean scrutExited = checkExpr(matchExpr.scrutinee(), untrustedVars, varTypes, inUntrustedPc);
-                boolean validatedScrutinee = isValidatedExpr(matchExpr.scrutinee());
-                boolean scrutineeUntrusted = !validatedScrutinee && isExprUntrusted(matchExpr.scrutinee(), untrustedVars, varTypes);
+                boolean scrutExited = checkExpr(matchExpr.scrutinee(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+                boolean validatedResult = isValidationResultExpr(matchExpr.scrutinee(), untrustedVars, varTypes, validatedResultVars);
+                boolean scrutineeUntrusted = isExprUntrusted(matchExpr.scrutinee(), untrustedVars, varTypes, validatedResultVars);
                 TypeExpr scrutineeType = resolveAlias(inferExprType(matchExpr.scrutinee(), varTypes));
-                boolean pc = inUntrustedPc || scrutExited || scrutineeUntrusted;
                 Set<String> mergedArms = new LinkedHashSet<>();
                 boolean anyArmExited = false;
                 for (var arm : matchExpr.arms()) {
                     Set<String> armUntrusted = new LinkedHashSet<>(untrustedVars);
+                    Set<String> armValidated = new LinkedHashSet<>(validatedResultVars);
                     Map<String, TypeExpr> armVarTypes = new LinkedHashMap<>(varTypes);
                     Set<String> armDeclared = new LinkedHashSet<>();
-                    boolean validatedOk = validatedScrutinee && arm.pattern() instanceof ConstructorPattern cp
-                        && (cp.typePath().equals("Ok") || cp.typePath().endsWith(".Ok"));
-                    bindPatternTypes(arm.pattern(), scrutineeType, scrutineeUntrusted, validatedOk, armUntrusted, armVarTypes, armDeclared);
+                    boolean validatedOk = validatedResult && isOkConstructorPattern(arm.pattern());
+                    boolean armPc = validatedOk
+                        ? (inUntrustedPc || scrutExited)
+                        : (inUntrustedPc || scrutExited || scrutineeUntrusted);
+                    bindPatternTypes(arm.pattern(), scrutineeType, scrutineeUntrusted && !validatedOk, validatedOk && !armPc, armUntrusted, armVarTypes, armDeclared);
+                    armValidated.removeAll(armDeclared);
                     boolean armExited;
                     if (arm.body() instanceof BlockExpr eb) {
-                        armExited = checkBlock(eb, armUntrusted, armVarTypes, pc, armDeclared);
+                        armExited = checkBlock(eb, armUntrusted, armVarTypes, armPc, armDeclared, armValidated);
                     } else {
-                        armExited = checkExpr(arm.body(), armUntrusted, armVarTypes, pc);
+                        armExited = checkExpr(arm.body(), armUntrusted, armVarTypes, armPc, armValidated);
                     }
-                    if (armExited) {
+                    boolean rejectOnlyFailureArm = validatedResult && !validatedOk && !inUntrustedPc && !scrutExited
+                        && exprAlwaysReturns(arm.body());
+                    if (armExited && !rejectOnlyFailureArm) {
+                        anyArmExited = true;
+                    }
+                    if (validatedResult && validatedOk && scrutineeUntrusted && exprContainsReturn(arm.body())) {
+                        // Exiting early on Ok means code after match executes on the untrusted Err path
                         anyArmExited = true;
                     }
                     armUntrusted.removeAll(armDeclared);
                     mergedArms.addAll(armUntrusted);
+                    retainValidatedOuterVars(validatedResultVars, armValidated, armDeclared);
                 }
                 untrustedVars.addAll(mergedArms);
                 yield scrutExited || anyArmExited;
             }
             case WhileExpr whileExpr -> {
                 Set<String> loopUntrusted = new LinkedHashSet<>(untrustedVars);
+                Set<String> loopValidated = new LinkedHashSet<>(validatedResultVars);
                 boolean loopPc = inUntrustedPc;
                 boolean loopExited = false;
                 int diagBaseline = diagnostics.size();
@@ -421,34 +511,38 @@ public final class IfcPcChecker {
                         diagnostics.remove(diagnostics.size() - 1);
                     }
                     Set<String> prev = new LinkedHashSet<>(loopUntrusted);
+                    Set<String> prevValidated = new LinkedHashSet<>(loopValidated);
                     boolean prevLoopPc = loopPc;
-                    boolean condExited = checkExpr(whileExpr.condition(), loopUntrusted, varTypes, loopPc);
-                    boolean pc = loopPc || condExited || isExprUntrusted(whileExpr.condition(), loopUntrusted, varTypes);
+                    boolean condExited = checkExpr(whileExpr.condition(), loopUntrusted, varTypes, loopPc, loopValidated);
+                    boolean pc = loopPc || condExited || isExprUntrusted(whileExpr.condition(), loopUntrusted, varTypes, loopValidated);
                     Set<String> bodyUntrusted = new LinkedHashSet<>(loopUntrusted);
+                    Set<String> bodyValidated = new LinkedHashSet<>(loopValidated);
                     Set<String> bodyDeclared = new LinkedHashSet<>();
-                    boolean bodyExited = checkBlock(whileExpr.body(), bodyUntrusted, new LinkedHashMap<>(varTypes), pc, bodyDeclared);
+                    boolean bodyExited = checkBlock(whileExpr.body(), bodyUntrusted, new LinkedHashMap<>(varTypes), pc, bodyDeclared, bodyValidated);
                     bodyUntrusted.removeAll(bodyDeclared);
                     loopUntrusted.addAll(bodyUntrusted);
+                    retainValidatedOuterVars(loopValidated, bodyValidated, bodyDeclared);
                     if (condExited || bodyExited) {
                         loopExited = true;
                         loopPc = true;
                     }
-                    if (loopUntrusted.equals(prev) && loopPc == prevLoopPc) {
+                    if (loopUntrusted.equals(prev) && loopValidated.equals(prevValidated) && loopPc == prevLoopPc) {
                         break;
                     }
                 }
                 untrustedVars.addAll(loopUntrusted);
+                validatedResultVars.retainAll(loopValidated);
                 yield loopExited;
             }
             case CallExpr call -> {
                 boolean curPc = inUntrustedPc;
                 boolean exited = false;
-                if (checkExpr(call.callee(), untrustedVars, varTypes, curPc)) {
+                if (checkExpr(call.callee(), untrustedVars, varTypes, curPc, validatedResultVars)) {
                     curPc = true;
                     exited = true;
                 }
                 for (var arg : call.args()) {
-                    if (checkExpr(arg, untrustedVars, varTypes, curPc)) {
+                    if (checkExpr(arg, untrustedVars, varTypes, curPc, validatedResultVars)) {
                         curPc = true;
                         exited = true;
                     }
@@ -460,42 +554,50 @@ public final class IfcPcChecker {
             }
             case BlockExpr b -> {
                 Set<String> blockUntrusted = new LinkedHashSet<>(untrustedVars);
+                Set<String> blockValidated = new LinkedHashSet<>(validatedResultVars);
                 Set<String> blockDeclared = new LinkedHashSet<>();
-                boolean exited = checkBlock(b, blockUntrusted, new LinkedHashMap<>(varTypes), inUntrustedPc, blockDeclared);
+                boolean exited = checkBlock(b, blockUntrusted, new LinkedHashMap<>(varTypes), inUntrustedPc, blockDeclared, blockValidated);
                 blockUntrusted.removeAll(blockDeclared);
                 untrustedVars.addAll(blockUntrusted);
+                retainValidatedOuterVars(validatedResultVars, blockValidated, blockDeclared);
                 yield exited;
             }
             case ScopeExpr s -> {
                 Set<String> scopeUntrusted = new LinkedHashSet<>(untrustedVars);
+                Set<String> scopeValidated = new LinkedHashSet<>(validatedResultVars);
                 Set<String> scopeDeclared = new LinkedHashSet<>();
-                boolean exited = checkBlock(s.body(), scopeUntrusted, new LinkedHashMap<>(varTypes), inUntrustedPc, scopeDeclared);
+                boolean exited = checkBlock(s.body(), scopeUntrusted, new LinkedHashMap<>(varTypes), inUntrustedPc, scopeDeclared, scopeValidated);
                 scopeUntrusted.removeAll(scopeDeclared);
                 untrustedVars.addAll(scopeUntrusted);
+                retainValidatedOuterVars(validatedResultVars, scopeValidated, scopeDeclared);
                 yield exited;
             }
             case ForkExpr f -> {
                 Set<String> forkUntrusted = new LinkedHashSet<>(untrustedVars);
+                Set<String> forkValidated = new LinkedHashSet<>(validatedResultVars);
                 Set<String> forkDeclared = new LinkedHashSet<>();
-                checkBlock(f.body(), forkUntrusted, new LinkedHashMap<>(varTypes), inUntrustedPc, forkDeclared);
+                checkBlock(f.body(), forkUntrusted, new LinkedHashMap<>(varTypes), inUntrustedPc, forkDeclared, forkValidated);
                 forkUntrusted.removeAll(forkDeclared);
                 untrustedVars.addAll(forkUntrusted);
+                retainValidatedOuterVars(validatedResultVars, forkValidated, forkDeclared);
                 yield false;
             }
             case ForExpr f -> {
-                boolean iterExited = checkExpr(f.iterable(), untrustedVars, varTypes, inUntrustedPc);
-                boolean iterUntrusted = isExprUntrusted(f.iterable(), untrustedVars, varTypes);
+                boolean iterExited = checkExpr(f.iterable(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+                boolean iterUntrusted = isExprUntrusted(f.iterable(), untrustedVars, varTypes, validatedResultVars);
                 TypeExpr iterType = resolveAlias(inferExprType(f.iterable(), varTypes));
                 TypeExpr elemType = extractCollectionElementType(iterType);
                 boolean elemUntrusted = iterUntrusted || isUntrustedType(elemType);
                 boolean loopPc = inUntrustedPc || iterExited || iterUntrusted;
                 boolean loopExited = iterExited;
                 Set<String> loopUntrusted = new LinkedHashSet<>(untrustedVars);
+                Set<String> loopValidated = new LinkedHashSet<>(validatedResultVars);
                 if (elemUntrusted) {
                     loopUntrusted.add(f.varName());
                 } else {
                     loopUntrusted.remove(f.varName());
                 }
+                loopValidated.remove(f.varName());
                 Map<String, TypeExpr> loopVarTypes = new LinkedHashMap<>(varTypes);
                 if (elemType != null) {
                     loopVarTypes.put(f.varName(), elemType);
@@ -508,52 +610,57 @@ public final class IfcPcChecker {
                         diagnostics.remove(diagnostics.size() - 1);
                     }
                     Set<String> prev = new LinkedHashSet<>(loopUntrusted);
+                    Set<String> prevValidated = new LinkedHashSet<>(loopValidated);
                     boolean prevLoopPc = loopPc;
                     Set<String> bodyUntrusted = new LinkedHashSet<>(loopUntrusted);
+                    Set<String> bodyValidated = new LinkedHashSet<>(loopValidated);
                     Set<String> bodyDeclared = new LinkedHashSet<>();
                     bodyDeclared.add(f.varName());
-                    boolean bodyExited = checkBlock(f.body(), bodyUntrusted, new LinkedHashMap<>(loopVarTypes), loopPc, bodyDeclared);
+                    boolean bodyExited = checkBlock(f.body(), bodyUntrusted, new LinkedHashMap<>(loopVarTypes), loopPc, bodyDeclared, bodyValidated);
                     bodyUntrusted.removeAll(bodyDeclared);
                     loopUntrusted.addAll(bodyUntrusted);
+                    retainValidatedOuterVars(loopValidated, bodyValidated, bodyDeclared);
                     if (bodyExited) {
                         loopExited = true;
                         loopPc = true;
                     }
-                    if (loopUntrusted.equals(prev) && loopPc == prevLoopPc) {
+                    if (loopUntrusted.equals(prev) && loopValidated.equals(prevValidated) && loopPc == prevLoopPc) {
                         break;
                     }
                 }
                 loopUntrusted.remove(f.varName());
                 untrustedVars.addAll(loopUntrusted);
+                validatedResultVars.retainAll(loopValidated);
                 yield loopExited;
             }
             case BinaryExpr b -> {
                 boolean curPc = inUntrustedPc;
-                boolean leftExited = checkExpr(b.left(), untrustedVars, varTypes, curPc);
+                boolean leftExited = checkExpr(b.left(), untrustedVars, varTypes, curPc, validatedResultVars);
                 if (leftExited) {
                     curPc = true;
                 }
                 boolean rightPc = curPc;
                 if (b.op() == BinaryExpr.BinaryOp.AND || b.op() == BinaryExpr.BinaryOp.OR) {
-                    rightPc = curPc || isExprUntrusted(b.left(), untrustedVars, varTypes);
+                    rightPc = curPc || isExprUntrusted(b.left(), untrustedVars, varTypes, validatedResultVars);
                 }
-                boolean rightExited = checkExpr(b.right(), untrustedVars, varTypes, rightPc);
+                boolean rightExited = checkExpr(b.right(), untrustedVars, varTypes, rightPc, validatedResultVars);
                 yield leftExited || rightExited;
             }
-            case UnaryExpr u -> checkExpr(u.operand(), untrustedVars, varTypes, inUntrustedPc);
-            case ParenExpr p -> checkExpr(p.inner(), untrustedVars, varTypes, inUntrustedPc);
+            case UnaryExpr u -> checkExpr(u.operand(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+            case ParenExpr p -> checkExpr(p.inner(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
             case PropagateExpr p -> {
-                boolean innerExited = checkExpr(p.inner(), untrustedVars, varTypes, inUntrustedPc);
-                boolean untrustedInner = !isValidatedExpr(p.inner()) && isExprUntrusted(p.inner(), untrustedVars, varTypes);
+                boolean innerExited = checkExpr(p.inner(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+                boolean untrustedInner = !isValidationResultExpr(p.inner(), untrustedVars, varTypes, validatedResultVars)
+                    && isExprUntrusted(p.inner(), untrustedVars, varTypes, validatedResultVars);
                 yield inUntrustedPc || innerExited || untrustedInner;
             }
-            case FieldAccessExpr fa -> checkExpr(fa.object(), untrustedVars, varTypes, inUntrustedPc);
-            case ConsumeExpr c -> checkExpr(c.target(), untrustedVars, varTypes, inUntrustedPc);
+            case FieldAccessExpr fa -> checkExpr(fa.object(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+            case ConsumeExpr c -> checkExpr(c.target(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
             case TupleExpr t -> {
                 boolean curPc = inUntrustedPc;
                 boolean exited = false;
                 for (var elem : t.elements()) {
-                    if (checkExpr(elem, untrustedVars, varTypes, curPc)) {
+                    if (checkExpr(elem, untrustedVars, varTypes, curPc, validatedResultVars)) {
                         curPc = true;
                         exited = true;
                     }
@@ -564,7 +671,7 @@ public final class IfcPcChecker {
                 boolean curPc = inUntrustedPc;
                 boolean exited = false;
                 for (var field : c.fields()) {
-                    if (checkExpr(field.value(), untrustedVars, varTypes, curPc)) {
+                    if (checkExpr(field.value(), untrustedVars, varTypes, curPc, validatedResultVars)) {
                         curPc = true;
                         exited = true;
                     }
@@ -573,6 +680,7 @@ public final class IfcPcChecker {
             }
             case LambdaExpr l -> {
                 Set<String> lambdaUntrusted = new LinkedHashSet<>(untrustedVars);
+                Set<String> lambdaValidated = new LinkedHashSet<>(validatedResultVars);
                 Map<String, TypeExpr> lambdaVarTypes = new LinkedHashMap<>(varTypes);
                 Set<String> lambdaDeclared = new LinkedHashSet<>();
                 for (var p : l.params()) {
@@ -585,11 +693,17 @@ public final class IfcPcChecker {
                     }
                     if (isUntrustedType(resolved)) {
                         lambdaUntrusted.add(p.name());
+                        lambdaValidated.remove(p.name());
                     } else {
                         lambdaUntrusted.remove(p.name());
+                        if (isValidationResultType(resolved)) {
+                            lambdaValidated.add(p.name());
+                        } else {
+                            lambdaValidated.remove(p.name());
+                        }
                     }
                 }
-                checkBlock(l.body(), lambdaUntrusted, lambdaVarTypes, inUntrustedPc, lambdaDeclared);
+                checkBlock(l.body(), lambdaUntrusted, lambdaVarTypes, inUntrustedPc, lambdaDeclared, lambdaValidated);
                 yield false;
             }
             default -> false;
@@ -810,9 +924,40 @@ public final class IfcPcChecker {
             case FieldAccessExpr fa -> resolveFieldType(inferExprType(fa.object(), varTypes), fa.fieldName());
             case CallExpr c -> {
                 if (c.callee() instanceof IdentExpr id) {
+                    if (varTypes.containsKey(id.name())) {
+                        TypeExpr localCallee = unwrapTypeWrappers(varTypes.get(id.name()));
+                        if (localCallee instanceof FunctionTypeExpr fnType) {
+                            yield resolveAlias(fnType.returnType());
+                        }
+                    }
                     FnDecl fn = fnDecls.get(id.name());
                     if (fn != null) {
                         yield resolveAlias(fn.returnType());
+                    }
+                    if (id.name().equals("validate")) {
+                        TypeExpr argType = !c.args().isEmpty()
+                            ? unwrapTypeWrappers(inferExprType(c.args().get(0), varTypes))
+                            : null;
+                        TypeExpr inner = argType instanceof GenericTypeExpr g
+                            && g.name().equals("Untrusted") && !g.typeArgs().isEmpty()
+                            ? resolveAlias(g.typeArgs().get(0))
+                            : new SimpleTypeExpr("_", c.span());
+                        yield new GenericTypeExpr(
+                            "Result",
+                            List.of(
+                                new GenericTypeExpr("Validated", List.of(inner), c.span()),
+                                new SimpleTypeExpr("ValidationError", c.span())
+                            ),
+                            c.span()
+                        );
+                    }
+                    if (id.name().equals("Validated")) {
+                        TypeExpr argType = !c.args().isEmpty() ? inferExprType(c.args().get(0), varTypes) : null;
+                        yield new GenericTypeExpr(
+                            "Validated",
+                            List.of(argType != null ? argType : new SimpleTypeExpr("_", c.span())),
+                            c.span()
+                        );
                     }
                     if (typeDecls.containsKey(id.name())) {
                         yield c.typeArgs().isEmpty()
@@ -1155,6 +1300,13 @@ public final class IfcPcChecker {
             case RefinedTypeExpr r -> new RefinedTypeExpr(r.binderName(), substituteTypeParams(r.baseType(), subst), r.predicate(), r.span());
             case RangeTypeExpr r -> new RangeTypeExpr(substituteTypeParams(r.baseType(), subst), r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
             case TupleTypeExpr t -> new TupleTypeExpr(t.elements().stream().map(e -> substituteTypeParams(e, subst)).toList(), t.span());
+            case FunctionTypeExpr f -> new FunctionTypeExpr(
+                f.paramTypes().stream().map(p -> substituteTypeParams(p, subst)).toList(),
+                substituteTypeParams(f.returnType(), subst),
+                f.effects(),
+                f.captureBounds(),
+                f.span()
+            );
             default -> type;
         };
     }
@@ -1167,153 +1319,349 @@ public final class IfcPcChecker {
             case SimpleTypeExpr s -> s.name().equals("Untrusted");
             case CapabilityTypeExpr c -> isUntrustedType(c.inner());
             case RefinedTypeExpr r -> isUntrustedType(r.baseType());
+            case RangeTypeExpr r -> isUntrustedType(r.baseType());
             default -> false;
         };
     }
 
-    private boolean isValidatedType(TypeExpr type) {
+    private boolean isValidatedValueType(TypeExpr type) {
         TypeExpr resolved = resolveAlias(type);
         if (resolved == null) return false;
         return switch (resolved) {
             case GenericTypeExpr g -> g.name().equals("Validated")
-                || (g.name().equals("Result") && !g.typeArgs().isEmpty() && isValidatedType(g.typeArgs().get(0)));
+                && (g.typeArgs().isEmpty() || !isUntrustedType(g.typeArgs().get(0)));
             case SimpleTypeExpr s -> s.name().equals("Validated");
-            case CapabilityTypeExpr c -> isValidatedType(c.inner());
-            case RefinedTypeExpr r -> isValidatedType(r.baseType());
+            case CapabilityTypeExpr c -> isValidatedValueType(c.inner());
+            case RefinedTypeExpr r -> isValidatedValueType(r.baseType());
+            case RangeTypeExpr r -> isValidatedValueType(r.baseType());
             default -> false;
         };
     }
 
-    private boolean isValidatedExpr(Expr expr) {
+    private boolean isValidationResultType(TypeExpr type) {
+        TypeExpr resolved = resolveAlias(type);
+        if (resolved == null) return false;
+        return switch (resolved) {
+            case GenericTypeExpr g -> g.name().equals("Result")
+                && !g.typeArgs().isEmpty()
+                && isValidatedValueType(g.typeArgs().get(0));
+            case CapabilityTypeExpr c -> isValidationResultType(c.inner());
+            case RefinedTypeExpr r -> isValidationResultType(r.baseType());
+            case RangeTypeExpr r -> isValidationResultType(r.baseType());
+            default -> false;
+        };
+    }
+
+    private boolean isOkConstructorPattern(Pattern pattern) {
+        return pattern instanceof ConstructorPattern cp
+            && (cp.typePath().equals("Ok") || cp.typePath().endsWith(".Ok"));
+    }
+
+    private boolean isDirectResultOrValidatedConstructor(CallExpr c) {
+        if (c.callee() instanceof IdentExpr id) {
+            String n = id.name();
+            return n.equals("Ok") || n.equals("Err") || n.equals("Some") || n.equals("None") || n.equals("Validated");
+        }
+        if (c.callee() instanceof FieldAccessExpr fa && fa.object() instanceof IdentExpr objId) {
+            return (objId.name().equals("Result") && (fa.fieldName().equals("Ok") || fa.fieldName().equals("Err")))
+                || (objId.name().equals("Option") && (fa.fieldName().equals("Some") || fa.fieldName().equals("None")));
+        }
+        return false;
+    }
+
+    private boolean isValidationResultCall(
+        CallExpr c,
+        Set<String> untrustedVars,
+        Map<String, TypeExpr> varTypes,
+        Set<String> validatedResultVars
+    ) {
+        if (isDirectResultOrValidatedConstructor(c)) {
+            return false;
+        }
+        if (isExprUntrusted(c.callee(), untrustedVars, varTypes, validatedResultVars)) {
+            return false;
+        }
+        TypeExpr returnType = inferExprType(c, varTypes);
+        return isValidationResultType(returnType);
+    }
+
+    private boolean isValidationResultExpr(
+        Expr expr,
+        Set<String> untrustedVars,
+        Map<String, TypeExpr> varTypes,
+        Set<String> validatedResultVars
+    ) {
         if (expr == null) return false;
         return switch (expr) {
-            case PropagateExpr p -> isValidatedExpr(p.inner());
-            case CallExpr c -> {
-                if (c.callee() instanceof IdentExpr id) {
-                    if (id.name().equals("validate")) yield true;
-                    FnDecl fn = fnDecls.get(id.name());
-                    if (fn != null && isValidatedType(fn.returnType())) yield true;
-                }
-                if (c.callee() instanceof FieldAccessExpr fa
-                    && (fa.fieldName().equals("validate") || fa.fieldName().equals("parse"))) yield true;
-                yield false;
-            }
-            case ParenExpr p -> isValidatedExpr(p.inner());
+            case ParenExpr p -> isValidationResultExpr(p.inner(), untrustedVars, varTypes, validatedResultVars);
+            case ConsumeExpr c -> isValidationResultExpr(c.target(), untrustedVars, varTypes, validatedResultVars);
+            case CallExpr c -> isValidationResultCall(c, untrustedVars, varTypes, validatedResultVars);
+            case IdentExpr id -> validatedResultVars.contains(id.name())
+                || (!untrustedVars.contains(id.name()) && isValidationResultType(inferExprType(id, varTypes)));
             default -> false;
         };
     }
 
-    private boolean isExprUntrusted(Expr expr, Set<String> untrustedVars, Map<String, TypeExpr> varTypes) {
-        if (expr == null || isValidatedExpr(expr)) return false;
+    private boolean isValidatedSuccessExpr(
+        Expr expr,
+        Set<String> untrustedVars,
+        Map<String, TypeExpr> varTypes,
+        Set<String> validatedResultVars
+    ) {
+        if (expr == null) return false;
+        return switch (expr) {
+            case ParenExpr p -> isValidatedSuccessExpr(p.inner(), untrustedVars, varTypes, validatedResultVars);
+            case ConsumeExpr c -> isValidatedSuccessExpr(c.target(), untrustedVars, varTypes, validatedResultVars);
+            case PropagateExpr p -> isValidationResultExpr(p.inner(), untrustedVars, varTypes, validatedResultVars);
+            case IdentExpr id -> !untrustedVars.contains(id.name()) && isValidatedValueType(inferExprType(id, varTypes));
+            default -> false;
+        };
+    }
+
+    private boolean blockAlwaysReturns(BlockExpr block) {
+        if (block == null) return false;
+        for (var stmt : block.statements()) {
+            if (stmt instanceof ReturnStmt) return true;
+            if (stmt instanceof ExprStmt es && exprAlwaysReturns(es.expr())) return true;
+        }
+        return block.tailExpr() != null && exprAlwaysReturns(block.tailExpr());
+    }
+
+    private boolean exprAlwaysReturns(Expr expr) {
+        if (expr == null) return false;
+        return switch (expr) {
+            case BlockExpr b -> blockAlwaysReturns(b);
+            case ScopeExpr s -> blockAlwaysReturns(s.body());
+            case IfExpr i -> i.elseBranch() != null
+                && blockAlwaysReturns(i.thenBranch())
+                && exprAlwaysReturns(i.elseBranch());
+            case MatchExpr m -> !m.arms().isEmpty()
+                && m.arms().stream().allMatch(arm -> exprAlwaysReturns(arm.body()));
+            case ParenExpr p -> exprAlwaysReturns(p.inner());
+            default -> false;
+        };
+    }
+
+    private boolean blockContainsReturn(BlockExpr block) {
+        if (block == null) return false;
+        for (var stmt : block.statements()) {
+            if (stmt instanceof ReturnStmt) return true;
+            boolean inner = switch (stmt) {
+                case ValStmt v -> exprContainsReturn(v.initializer());
+                case LetStmt l -> exprContainsReturn(l.initializer());
+                case VarStmt v -> exprContainsReturn(v.initializer());
+                case AssignStmt a -> exprContainsReturn(a.value());
+                case TupleDestructureStmt td -> exprContainsReturn(td.initializer());
+                case ExprStmt es -> exprContainsReturn(es.expr());
+                default -> false;
+            };
+            if (inner) return true;
+        }
+        return exprContainsReturn(block.tailExpr());
+    }
+
+    private boolean exprContainsReturn(Expr expr) {
+        if (expr == null) return false;
+        return switch (expr) {
+            case BlockExpr b -> blockContainsReturn(b);
+            case ScopeExpr s -> blockContainsReturn(s.body());
+            case IfExpr i -> exprContainsReturn(i.condition())
+                || blockContainsReturn(i.thenBranch())
+                || exprContainsReturn(i.elseBranch());
+            case MatchExpr m -> exprContainsReturn(m.scrutinee())
+                || m.arms().stream().anyMatch(arm -> exprContainsReturn(arm.body()));
+            case WhileExpr w -> exprContainsReturn(w.condition()) || blockContainsReturn(w.body());
+            case ForExpr f -> exprContainsReturn(f.iterable()) || blockContainsReturn(f.body());
+            case CallExpr c -> exprContainsReturn(c.callee()) || c.args().stream().anyMatch(this::exprContainsReturn);
+            case BinaryExpr b -> exprContainsReturn(b.left()) || exprContainsReturn(b.right());
+            case UnaryExpr u -> exprContainsReturn(u.operand());
+            case ParenExpr p -> exprContainsReturn(p.inner());
+            case PropagateExpr p -> exprContainsReturn(p.inner());
+            case FieldAccessExpr fa -> exprContainsReturn(fa.object());
+            case ConsumeExpr c -> exprContainsReturn(c.target());
+            case TupleExpr t -> t.elements().stream().anyMatch(this::exprContainsReturn);
+            case ConstructorExpr c -> c.fields().stream().anyMatch(f -> exprContainsReturn(f.value()));
+            default -> false;
+        };
+    }
+
+    private boolean isExprUntrusted(
+        Expr expr,
+        Set<String> untrustedVars,
+        Map<String, TypeExpr> varTypes,
+        Set<String> validatedResultVars
+    ) {
+        if (expr == null || isValidatedSuccessExpr(expr, untrustedVars, varTypes, validatedResultVars)) return false;
         if (isUntrustedType(inferExprType(expr, varTypes))) return true;
         return switch (expr) {
             case IdentExpr id -> untrustedVars.contains(id.name());
-            case FieldAccessExpr fa -> isExprUntrusted(fa.object(), untrustedVars, varTypes);
+            case FieldAccessExpr fa -> isExprUntrusted(fa.object(), untrustedVars, varTypes, validatedResultVars);
             case CallExpr c -> {
-                if (c.callee() instanceof FieldAccessExpr fa && isExprUntrusted(fa.object(), untrustedVars, varTypes)) {
+                if (isExprUntrusted(c.callee(), untrustedVars, varTypes, validatedResultVars)) {
                     yield true;
                 }
                 for (var arg : c.args()) {
-                    if (isExprUntrusted(arg, untrustedVars, varTypes)) yield true;
+                    if (isExprUntrusted(arg, untrustedVars, varTypes, validatedResultVars)) yield true;
                 }
                 yield false;
             }
-            case BinaryExpr b -> isExprUntrusted(b.left(), untrustedVars, varTypes) || isExprUntrusted(b.right(), untrustedVars, varTypes);
-            case UnaryExpr u -> isExprUntrusted(u.operand(), untrustedVars, varTypes);
-            case ParenExpr p -> isExprUntrusted(p.inner(), untrustedVars, varTypes);
-            case PropagateExpr p -> isExprUntrusted(p.inner(), untrustedVars, varTypes);
-            case IfExpr i -> isExprUntrusted(i.condition(), untrustedVars, varTypes)
-                || isBlockUntrusted(i.thenBranch(), untrustedVars, varTypes)
-                || (i.elseBranch() != null && isExprUntrusted(i.elseBranch(), untrustedVars, varTypes));
+            case BinaryExpr b -> isExprUntrusted(b.left(), untrustedVars, varTypes, validatedResultVars)
+                || isExprUntrusted(b.right(), untrustedVars, varTypes, validatedResultVars);
+            case UnaryExpr u -> isExprUntrusted(u.operand(), untrustedVars, varTypes, validatedResultVars);
+            case ParenExpr p -> isExprUntrusted(p.inner(), untrustedVars, varTypes, validatedResultVars);
+            case PropagateExpr p -> isExprUntrusted(p.inner(), untrustedVars, varTypes, validatedResultVars);
+            case IfExpr i -> isExprUntrusted(i.condition(), untrustedVars, varTypes, validatedResultVars)
+                || isBlockUntrusted(i.thenBranch(), untrustedVars, varTypes, validatedResultVars)
+                || (i.elseBranch() != null && isExprUntrusted(i.elseBranch(), untrustedVars, varTypes, validatedResultVars));
             case MatchExpr m -> {
-                if (!isValidatedExpr(m.scrutinee()) && isExprUntrusted(m.scrutinee(), untrustedVars, varTypes)) {
+                boolean validatedResult = isValidationResultExpr(m.scrutinee(), untrustedVars, varTypes, validatedResultVars);
+                boolean scrutUntrusted = isExprUntrusted(m.scrutinee(), untrustedVars, varTypes, validatedResultVars);
+                if (!validatedResult && scrutUntrusted) {
                     yield true;
                 }
                 TypeExpr scrutType = resolveAlias(inferExprType(m.scrutinee(), varTypes));
                 for (var arm : m.arms()) {
+                    boolean validatedOk = validatedResult && isOkConstructorPattern(arm.pattern());
+                    if (validatedResult && !validatedOk && scrutUntrusted) {
+                        if (!exprAlwaysReturns(arm.body())) {
+                            yield true;
+                        }
+                        continue;
+                    }
                     Set<String> armUntrusted = new LinkedHashSet<>(untrustedVars);
+                    Set<String> armValidated = new LinkedHashSet<>(validatedResultVars);
                     Map<String, TypeExpr> armVarTypes = new LinkedHashMap<>(varTypes);
-                    bindPatternTypes(arm.pattern(), scrutType, false, false, armUntrusted, armVarTypes, new LinkedHashSet<>());
-                    if (isExprUntrusted(arm.body(), armUntrusted, armVarTypes)) {
+                    Set<String> armDeclared = new LinkedHashSet<>();
+                    bindPatternTypes(arm.pattern(), scrutType, scrutUntrusted && !validatedOk, validatedOk, armUntrusted, armVarTypes, armDeclared);
+                    armValidated.removeAll(armDeclared);
+                    if (isExprUntrusted(arm.body(), armUntrusted, armVarTypes, armValidated)) {
                         yield true;
                     }
                 }
                 yield false;
             }
-            case BlockExpr b -> isBlockUntrusted(b, untrustedVars, varTypes);
-            case ScopeExpr s -> isBlockUntrusted(s.body(), untrustedVars, varTypes);
-            case ForkExpr f -> isBlockUntrusted(f.body(), untrustedVars, varTypes);
+            case BlockExpr b -> isBlockUntrusted(b, untrustedVars, varTypes, validatedResultVars);
+            case ScopeExpr s -> isBlockUntrusted(s.body(), untrustedVars, varTypes, validatedResultVars);
+            case ForkExpr f -> isBlockUntrusted(f.body(), untrustedVars, varTypes, validatedResultVars);
             case TupleExpr t -> {
                 for (var elem : t.elements()) {
-                    if (isExprUntrusted(elem, untrustedVars, varTypes)) yield true;
+                    if (isExprUntrusted(elem, untrustedVars, varTypes, validatedResultVars)) yield true;
                 }
                 yield false;
             }
             case ConstructorExpr c -> {
                 for (var field : c.fields()) {
-                    if (isExprUntrusted(field.value(), untrustedVars, varTypes)) yield true;
+                    if (isExprUntrusted(field.value(), untrustedVars, varTypes, validatedResultVars)) yield true;
                 }
                 yield false;
             }
             case ForExpr f -> {
-                if (isExprUntrusted(f.iterable(), untrustedVars, varTypes)) yield true;
-                yield isBlockUntrusted(f.body(), untrustedVars, varTypes);
+                if (isExprUntrusted(f.iterable(), untrustedVars, varTypes, validatedResultVars)) yield true;
+                yield isBlockUntrusted(f.body(), untrustedVars, varTypes, validatedResultVars);
             }
-            case ConsumeExpr c -> isExprUntrusted(c.target(), untrustedVars, varTypes);
+            case ConsumeExpr c -> isExprUntrusted(c.target(), untrustedVars, varTypes, validatedResultVars);
             default -> false;
         };
     }
 
-    private boolean isBlockUntrusted(BlockExpr block, Set<String> untrustedVars, Map<String, TypeExpr> varTypes) {
+    private boolean isBlockUntrusted(
+        BlockExpr block,
+        Set<String> untrustedVars,
+        Map<String, TypeExpr> varTypes,
+        Set<String> validatedResultVars
+    ) {
         if (block == null) return false;
         Set<String> localUntrusted = new LinkedHashSet<>(untrustedVars);
+        Set<String> localValidated = new LinkedHashSet<>(validatedResultVars);
         Map<String, TypeExpr> localTypes = new LinkedHashMap<>(varTypes);
         for (var stmt : block.statements()) {
             switch (stmt) {
                 case ValStmt val -> {
                     TypeExpr t = val.explicitType() != null ? resolveAlias(val.explicitType()) : inferExprType(val.initializer(), localTypes);
+                    boolean validatedSuccess = isValidatedSuccessExpr(val.initializer(), localUntrusted, localTypes, localValidated);
+                    boolean validatedResult = isValidationResultExpr(val.initializer(), localUntrusted, localTypes, localValidated);
+                    boolean initUntrusted = !validatedSuccess && isExprUntrusted(val.initializer(), localUntrusted, localTypes, localValidated);
                     if (t != null) localTypes.put(val.name(), t);
-                    if (isValidatedType(val.explicitType()) || isValidatedExpr(val.initializer())) {
+                    if (validatedSuccess) {
                         localUntrusted.remove(val.name());
-                    } else if (isUntrustedType(t) || isExprUntrusted(val.initializer(), localUntrusted, localTypes)) {
-                        localUntrusted.add(val.name());
+                        localValidated.remove(val.name());
                     } else {
-                        localUntrusted.remove(val.name());
+                        if (isUntrustedType(t) || initUntrusted) {
+                            localUntrusted.add(val.name());
+                        } else {
+                            localUntrusted.remove(val.name());
+                        }
+                        if (validatedResult) {
+                            localValidated.add(val.name());
+                        } else {
+                            localValidated.remove(val.name());
+                        }
                     }
                 }
                 case LetStmt let -> {
                     TypeExpr t = let.explicitType() != null ? resolveAlias(let.explicitType()) : inferExprType(let.initializer(), localTypes);
+                    boolean validatedSuccess = isValidatedSuccessExpr(let.initializer(), localUntrusted, localTypes, localValidated);
+                    boolean validatedResult = isValidationResultExpr(let.initializer(), localUntrusted, localTypes, localValidated);
+                    boolean initUntrusted = !validatedSuccess && isExprUntrusted(let.initializer(), localUntrusted, localTypes, localValidated);
                     if (t != null) localTypes.put(let.name(), t);
-                    if (isValidatedType(let.explicitType()) || isValidatedExpr(let.initializer())) {
+                    if (validatedSuccess) {
                         localUntrusted.remove(let.name());
-                    } else if (isUntrustedType(t) || isExprUntrusted(let.initializer(), localUntrusted, localTypes)) {
-                        localUntrusted.add(let.name());
+                        localValidated.remove(let.name());
                     } else {
-                        localUntrusted.remove(let.name());
+                        if (isUntrustedType(t) || initUntrusted) {
+                            localUntrusted.add(let.name());
+                        } else {
+                            localUntrusted.remove(let.name());
+                        }
+                        if (validatedResult) {
+                            localValidated.add(let.name());
+                        } else {
+                            localValidated.remove(let.name());
+                        }
                     }
                 }
                 case VarStmt varStmt -> {
                     TypeExpr t = varStmt.explicitType() != null ? resolveAlias(varStmt.explicitType()) : inferExprType(varStmt.initializer(), localTypes);
+                    boolean validatedSuccess = isValidatedSuccessExpr(varStmt.initializer(), localUntrusted, localTypes, localValidated);
+                    boolean validatedResult = isValidationResultExpr(varStmt.initializer(), localUntrusted, localTypes, localValidated);
+                    boolean initUntrusted = !validatedSuccess && isExprUntrusted(varStmt.initializer(), localUntrusted, localTypes, localValidated);
                     if (t != null) localTypes.put(varStmt.name(), t);
-                    if (isUntrustedType(t) || isExprUntrusted(varStmt.initializer(), localUntrusted, localTypes)) {
-                        localUntrusted.add(varStmt.name());
-                    } else {
+                    if (validatedSuccess) {
                         localUntrusted.remove(varStmt.name());
+                        localValidated.remove(varStmt.name());
+                    } else {
+                        if (isUntrustedType(t) || initUntrusted) {
+                            localUntrusted.add(varStmt.name());
+                        } else {
+                            localUntrusted.remove(varStmt.name());
+                        }
+                        if (validatedResult) {
+                            localValidated.add(varStmt.name());
+                        } else {
+                            localValidated.remove(varStmt.name());
+                        }
                     }
                 }
                 case AssignStmt assign -> {
-                    if (isExprUntrusted(assign.value(), localUntrusted, localTypes)) {
+                    boolean validatedSuccess = isValidatedSuccessExpr(assign.value(), localUntrusted, localTypes, localValidated);
+                    boolean validatedResult = isValidationResultExpr(assign.value(), localUntrusted, localTypes, localValidated);
+                    if (!validatedSuccess && isExprUntrusted(assign.value(), localUntrusted, localTypes, localValidated)) {
                         localUntrusted.add(assign.name());
+                    }
+                    if (validatedResult) {
+                        localValidated.add(assign.name());
+                    } else {
+                        localValidated.remove(assign.name());
                     }
                 }
                 case ReturnStmt ret -> {
-                    if (ret.value() != null && isExprUntrusted(ret.value(), localUntrusted, localTypes)) {
+                    if (ret.value() != null && isExprUntrusted(ret.value(), localUntrusted, localTypes, localValidated)) {
                         return true;
                     }
                 }
                 case ExprStmt es -> {
                     if (es.expr() instanceof IfExpr || es.expr() instanceof MatchExpr || es.expr() instanceof BlockExpr) {
-                        if (isExprUntrusted(es.expr(), localUntrusted, localTypes)) {
+                        if (isExprUntrusted(es.expr(), localUntrusted, localTypes, localValidated)) {
                             return true;
                         }
                     }
@@ -1321,6 +1669,6 @@ public final class IfcPcChecker {
                 default -> {}
             }
         }
-        return block.tailExpr() != null && isExprUntrusted(block.tailExpr(), localUntrusted, localTypes);
+        return block.tailExpr() != null && isExprUntrusted(block.tailExpr(), localUntrusted, localTypes, localValidated);
     }
 }

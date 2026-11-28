@@ -37,6 +37,7 @@ public final class TypeChecker {
     private final Deque<Map<String, TypeExpr>> scopes = new ArrayDeque<>();
     private final Deque<Set<String>> mutableVars = new ArrayDeque<>();
     private TypeExpr currentReturnType;
+    private List<TypeExpr> currentTaskReturnTypes;
     private TypeExpr currentExpectedType;
     private List<String> currentEffects;
     private TypedIR typedIR = TypedIR.empty();
@@ -555,6 +556,9 @@ public final class TypeChecker {
             case ReturnStmt ret -> {
                 if (ret.value() != null) {
                     var valueType = checkExprWithExpected(ret.value(), currentReturnType);
+                    if (currentTaskReturnTypes != null && valueType != null) {
+                        currentTaskReturnTypes.add(valueType);
+                    }
                     if (currentReturnType != null && valueType != null && 
                         !isAssignable(currentReturnType, valueType)) {
                         diagnostics.add(Diagnostic.error(
@@ -565,14 +569,19 @@ public final class TypeChecker {
                             new ExpectedActual(valueType.toString())
                         ));
                     }
-                } else if (currentReturnType != null && !getTypeName(currentReturnType).equals("Unit")) {
-                    diagnostics.add(Diagnostic.error(
-                        "NGJ-TYPE-001",
-                        "Return type mismatch: bare 'return;' is only valid in Unit functions",
-                        ret.span(),
-                        new ExpectedActual(currentReturnType.toString()),
-                        new ExpectedActual("Unit")
-                    ));
+                } else {
+                    if (currentTaskReturnTypes != null) {
+                        currentTaskReturnTypes.add(new UnitTypeExpr(ret.span()));
+                    }
+                    if (currentReturnType != null && !getTypeName(currentReturnType).equals("Unit")) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-TYPE-001",
+                            "Return type mismatch: bare 'return;' is only valid in Unit functions",
+                            ret.span(),
+                            new ExpectedActual(currentReturnType.toString()),
+                            new ExpectedActual("Unit")
+                        ));
+                    }
                 }
             }
             case TupleDestructureStmt destruct -> {
@@ -938,7 +947,7 @@ public final class TypeChecker {
                         yield new GenericTypeExpr("Result",
                             List.of(target, new SimpleTypeExpr("RefinementError", call.span())),
                             call.span());
-                    } else if (name.equals("validate")) {
+                    } else if (name.equals("validate") && lookupLocal(name) == null && !fnEnv.containsKey(name)) {
                         var argType = !call.args().isEmpty() ? checkExpr(call.args().get(0)) : null;
                         TypeExpr inner = argType instanceof GenericTypeExpr g && g.name().equals("Untrusted") && !g.typeArgs().isEmpty()
                             ? g.typeArgs().get(0)
@@ -1081,9 +1090,13 @@ public final class TypeChecker {
                 if (calleeType != null) {
                     yield calleeType;
                 }
-                checkExpr(call.callee());
+                var resolvedCallee = checkExpr(call.callee());
                 for (var arg : call.args()) {
                     checkExpr(arg);
+                }
+                TypeExpr unwrappedCallee = unwrapAndExpand(resolvedCallee, new HashSet<>());
+                if (unwrappedCallee instanceof FunctionTypeExpr fnType) {
+                    yield fnType.returnType();
                 }
                 yield null;
             }
@@ -1156,9 +1169,25 @@ public final class TypeChecker {
             }
 
             case ForkExpr fork -> {
-                var bodyType = checkBlock(fork.body());
+                var savedReturn = currentReturnType;
+                var savedTaskReturns = currentTaskReturnTypes;
+                var forkReturns = new ArrayList<TypeExpr>();
+                currentReturnType = null;
+                currentTaskReturnTypes = forkReturns;
+                TypeExpr bodyType;
+                try {
+                    bodyType = checkBlock(fork.body());
+                } finally {
+                    currentReturnType = savedReturn;
+                    currentTaskReturnTypes = savedTaskReturns;
+                }
+                TypeExpr payloadType = bodyType;
+                if ((payloadType == null || (getTypeName(payloadType).equals("Unit") && fork.body().tailExpr() == null))
+                    && !forkReturns.isEmpty()) {
+                    payloadType = forkReturns.get(0);
+                }
                 yield new GenericTypeExpr("Task",
-                    List.of(bodyType != null ? bodyType : new UnitTypeExpr(fork.span())),
+                    List.of(payloadType != null ? payloadType : new UnitTypeExpr(fork.span())),
                     fork.span());
             }
 

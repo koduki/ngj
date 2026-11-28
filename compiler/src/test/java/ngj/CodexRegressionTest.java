@@ -2725,4 +2725,334 @@ class CodexRegressionTest {
         assertTrue(stdout.contains("Secret(****)"),
             "Diagnostic must mask aliased escaped-quote secret literal with Secret(****): " + stdout);
     }
+
+    @Test
+    void recordCallbackNamedParseReturningBoolDoesNotClearUntrustedTaint() throws Exception {
+        Path file = tempDir.resolve("decoder_parse_bool_taint.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public record Decoder(parse: (Untrusted<Option<Int>>) -> Bool effects());
+
+            public fn pay() -> Unit effects(PaymentWrite) {
+                return ();
+            }
+
+            public fn bad(d: Decoder, flag: Untrusted<Option<Int>>) -> Unit effects(PaymentWrite) {
+                if (d.parse(flag)) {
+                    pay();
+                }
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Callback field named 'parse' returning Bool must NOT clear untrusted taint: " + stdout);
+        assertTrue(stdout.contains("NGJ-IFC-PC-001"), "Expected NGJ-IFC-PC-001: " + stdout);
+    }
+
+    @Test
+    void callbackAndFnNamedValidateReturningBoolDoesNotClearUntrustedTaint() throws Exception {
+        Path file = tempDir.resolve("validate_bool_taint.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public record Checker(validate: (Untrusted<Option<Int>>) -> Bool effects());
+
+            public fn pay() -> Unit effects(PaymentWrite) {
+                return ();
+            }
+
+            public fn badField(c: Checker, flag: Untrusted<Option<Int>>) -> Unit effects(PaymentWrite) {
+                if (c.validate(flag)) {
+                    pay();
+                }
+                return ();
+            }
+
+            public fn badParam(validate: (Untrusted<Option<Int>>) -> Bool effects(), flag: Untrusted<Option<Int>>) -> Unit effects(PaymentWrite) {
+                if (validate(flag)) {
+                    pay();
+                }
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Callback named 'validate' returning Bool must NOT clear untrusted taint: " + stdout);
+        assertTrue(stdout.contains("NGJ-IFC-PC-001"), "Expected NGJ-IFC-PC-001: " + stdout);
+    }
+
+    @Test
+    void validationResultWithoutSuccessPathStillBlocksPrivilegedEffect() throws Exception {
+        Path file = tempDir.resolve("validate_err_path_taint.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public enum ValidationError {
+                InvalidInput()
+            }
+
+            public fn pay() -> Int effects(PaymentWrite) {
+                return 1;
+            }
+
+            public fn validateFlag(raw: Untrusted<Bool>) -> Result<Validated<Bool>, ValidationError> effects() {
+                return Ok(Validated(true));
+            }
+
+            public fn badIsOk(raw: Untrusted<Bool>) -> Int effects(PaymentWrite) {
+                if (isOk(validateFlag(raw))) {
+                    return pay();
+                }
+                return 0;
+            }
+
+            public fn badErrArm(raw: Untrusted<Bool>) -> Int effects(PaymentWrite) {
+                return match (validateFlag(raw)) {
+                    case Ok(_) => { 0 },
+                    case Err(_) => { pay() }
+                };
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Branching on isOk(validateFlag) or Err arm must still reject privileged effects: " + stdout);
+        assertTrue(stdout.contains("NGJ-IFC-PC-001"), "Expected NGJ-IFC-PC-001: " + stdout);
+    }
+
+    @Test
+    void recordCallbackReturningValidatedResultAllowsPrivilegedEffectAfterSuccessPath() throws Exception {
+        Path file = tempDir.resolve("validator_callback_success_ok.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public enum ValidationError {
+                InvalidInput()
+            }
+
+            public record Validator(parse: (Untrusted<Bool>) -> Result<Validated<Bool>, ValidationError> effects());
+
+            public fn pay() -> Int effects(PaymentWrite) {
+                return 1;
+            }
+
+            public fn okViaPropagate(vld: Validator, raw: Untrusted<Bool>) -> Result<Int, ValidationError> effects(PaymentWrite) {
+                val verified: Validated<Bool> = vld.parse(raw)?;
+                if (verified) {
+                    return Ok(pay());
+                } else {
+                    return Ok(0);
+                }
+            }
+
+            public fn okViaMatch(vld: Validator, raw: Untrusted<Bool>) -> Result<Int, ValidationError> effects(PaymentWrite) {
+                val res = vld.parse(raw);
+                return match (res) {
+                    case Ok(verified) => {
+                        if (verified) {
+                            Ok(pay())
+                        } else {
+                            Ok(0)
+                        }
+                    },
+                    case Err(e) => { Err(e) }
+                };
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "Resolved validator callback returning Result<Validated<Bool>, ValidationError> must allow privileged effect on Ok/? path: " + stdout);
+    }
+
+    @Test
+    void forkReturnDoesNotExitEnclosingFunctionAtRuntime() throws Exception {
+        String source = """
+            package test.codex.forkreturn;
+
+            public fn parentReturnsZero() -> Int effects() {
+                val s = scope {
+                    val t = fork {
+                        return 1;
+                    };
+                };
+                return 0;
+            }
+            """;
+
+        Path file = tempDir.resolve("fork_return_boundary.ngj");
+        Files.writeString(file, source, StandardCharsets.UTF_8);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int checkCode = Main.run(
+            new String[]{"check", "--format=json", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        assertEquals(0, checkCode, "scope/fork with child return must pass checking: " + out.toString(StandardCharsets.UTF_8));
+
+        var lexer = new ngj.parser.Lexer(source, "fork_return_boundary.ngj");
+        var parser = new ngj.parser.Parser(lexer, "fork_return_boundary.ngj");
+        var unit = parser.parse();
+        var resolver = new ngj.typechecker.NameResolver();
+        resolver.resolve(unit);
+        var tc = new ngj.typechecker.TypeChecker();
+        tc.check(unit);
+
+        var gen = new ngj.codegen.Java25CodeGenerator();
+        Path outDir = tempDir.resolve("fork_return_boundary_out");
+        Files.createDirectories(outDir);
+        gen.setOutputDir(outDir);
+        var outputs = gen.generate(unit);
+
+        java.util.Map<String, byte[]> classMap = new java.util.LinkedHashMap<>();
+        for (Path p : outputs) {
+            byte[] raw = Files.readAllBytes(p);
+            byte[] patched = raw.clone();
+            patched[4] = 0;
+            patched[5] = 0;
+            patched[6] = 0;
+            patched[7] = 69;
+            var cm = java.lang.classfile.ClassFile.of().parse(raw);
+            classMap.put(cm.thisClass().asInternalName().replace('/', '.'), patched);
+        }
+
+        ClassLoader loader = new ClassLoader(getClass().getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = classMap.get(name);
+                if (b != null) return defineClass(name, b, 0, b.length);
+                return super.findClass(name);
+            }
+        };
+
+        Class<?> fn = loader.loadClass("test.codex.forkreturn.parentReturnsZero$Fn");
+        Object result = fn.getMethod("invoke").invoke(null);
+        assertEquals(0, result, "return inside fork must only exit the child task, not parentReturnsZero()");
+    }
+
+    @Test
+    void forkTasksWithCaptureAndJoinReturnResultsAtRuntime() throws Exception {
+        String source = """
+            package test.codex.forkjoin;
+
+            public fn sumForked(x: Int) -> Result<Int, ScopeError> effects() {
+                return scope {
+                    val t1 = fork {
+                        return x + 10;
+                    };
+                    val t2 = fork {
+                        x * 2
+                    };
+                    val r1 = t1.join();
+                    val r2 = t2.join();
+                    match (r1) {
+                        case Ok(a) => {
+                            match (r2) {
+                                case Ok(b) => { a + b },
+                                case Err(_) => { 0 }
+                            }
+                        },
+                        case Err(_) => { 0 }
+                    }
+                };
+            }
+
+            public fn earlyExitFromScope(early: Bool) -> Int effects() {
+                val s = scope {
+                    val t = fork {
+                        return 1;
+                    };
+                    if (early) {
+                        return 99;
+                    }
+                };
+                return 0;
+            }
+            """;
+
+        Path file = tempDir.resolve("fork_join_exec.ngj");
+        Files.writeString(file, source, StandardCharsets.UTF_8);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int checkCode = Main.run(
+            new String[]{"check", "--format=json", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        assertEquals(0, checkCode, "scope/fork/join with captures must pass checking: " + out.toString(StandardCharsets.UTF_8));
+
+        var lexer = new ngj.parser.Lexer(source, "fork_join_exec.ngj");
+        var parser = new ngj.parser.Parser(lexer, "fork_join_exec.ngj");
+        var unit = parser.parse();
+        var resolver = new ngj.typechecker.NameResolver();
+        resolver.resolve(unit);
+        var tc = new ngj.typechecker.TypeChecker();
+        tc.check(unit);
+
+        var gen = new ngj.codegen.Java25CodeGenerator();
+        Path outDir = tempDir.resolve("fork_join_exec_out");
+        Files.createDirectories(outDir);
+        gen.setOutputDir(outDir);
+        var outputs = gen.generate(unit);
+
+        java.util.Map<String, byte[]> classMap = new java.util.LinkedHashMap<>();
+        for (Path p : outputs) {
+            byte[] raw = Files.readAllBytes(p);
+            byte[] patched = raw.clone();
+            patched[4] = 0;
+            patched[5] = 0;
+            patched[6] = 0;
+            patched[7] = 69;
+            var cm = java.lang.classfile.ClassFile.of().parse(raw);
+            classMap.put(cm.thisClass().asInternalName().replace('/', '.'), patched);
+        }
+
+        ClassLoader loader = new ClassLoader(getClass().getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = classMap.get(name);
+                if (b != null) return defineClass(name, b, 0, b.length);
+                return super.findClass(name);
+            }
+        };
+
+        Class<?> sumFn = loader.loadClass("test.codex.forkjoin.sumForked$Fn");
+        java.util.Map.Entry<?, ?> sumRes =
+            (java.util.Map.Entry<?, ?>) sumFn.getMethod("invoke", int.class).invoke(null, 15);
+        assertEquals("Ok", sumRes.getKey());
+        assertEquals(55, sumRes.getValue());
+
+        Class<?> earlyFn = loader.loadClass("test.codex.forkjoin.earlyExitFromScope$Fn");
+        assertEquals(99, earlyFn.getMethod("invoke", boolean.class).invoke(null, true));
+        assertEquals(0, earlyFn.getMethod("invoke", boolean.class).invoke(null, false));
+    }
 }

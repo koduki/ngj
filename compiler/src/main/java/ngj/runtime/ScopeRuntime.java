@@ -1,9 +1,12 @@
 package ngj.runtime;
 
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -11,6 +14,156 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public final class ScopeRuntime {
     private ScopeRuntime() {}
+
+    public static Scope openScope() {
+        return new Scope();
+    }
+
+    public static TaskHandle forkDetached(Callable<Object> body) {
+        Objects.requireNonNull(body, "body");
+        TaskHandle handle = new TaskHandle(body, null);
+        handle.start();
+        return handle;
+    }
+
+    public static final class Scope implements AutoCloseable {
+        private final List<TaskHandle> tasks = new ArrayList<>();
+        private final Object lock = new Object();
+
+        public TaskHandle fork(Callable<Object> body) {
+            Objects.requireNonNull(body, "body");
+            TaskHandle handle = new TaskHandle(body, this);
+            synchronized (lock) {
+                tasks.add(handle);
+            }
+            handle.start();
+            return handle;
+        }
+
+        void cancelSiblings(TaskHandle failed) {
+            List<TaskHandle> snapshot;
+            synchronized (lock) {
+                snapshot = new ArrayList<>(tasks);
+            }
+            for (TaskHandle task : snapshot) {
+                if (task != failed) {
+                    task.cancel();
+                }
+            }
+        }
+
+        /**
+         * Join all forked child tasks on normal scope exit.
+         * Unobserved task failures are reported as Err(ScopeError); otherwise returns Ok(bodyValue),
+         * or preserves an existing ScopeError Result if bodyAlreadyScopeResult is true.
+         */
+        public AbstractMap.SimpleImmutableEntry<Object, Object> complete(Object bodyValue, boolean bodyAlreadyScopeResult) {
+            List<TaskHandle> snapshot;
+            synchronized (lock) {
+                snapshot = new ArrayList<>(tasks);
+            }
+            Throwable firstUnobserved = null;
+            for (TaskHandle task : snapshot) {
+                task.awaitCompletion();
+                if (!task.isObserved() && task.getFailure() != null && firstUnobserved == null) {
+                    firstUnobserved = task.getFailure();
+                }
+            }
+            if (firstUnobserved != null) {
+                String msg = firstUnobserved.getMessage() != null
+                    ? firstUnobserved.getMessage()
+                    : firstUnobserved.getClass().getSimpleName();
+                return new AbstractMap.SimpleImmutableEntry<>("Err", "ScopeError:" + msg);
+            }
+            if (bodyAlreadyScopeResult && bodyValue instanceof Map.Entry<?, ?> existing) {
+                return new AbstractMap.SimpleImmutableEntry<>(existing.getKey(), existing.getValue());
+            }
+            return new AbstractMap.SimpleImmutableEntry<>("Ok", bodyValue);
+        }
+
+        /**
+         * Cancel unfinished child tasks and wait for all forked tasks to terminate before scope exit.
+         */
+        public void cancelAndClose() {
+            List<TaskHandle> snapshot;
+            synchronized (lock) {
+                snapshot = new ArrayList<>(tasks);
+            }
+            for (TaskHandle task : snapshot) {
+                task.cancel();
+            }
+            for (TaskHandle task : snapshot) {
+                task.awaitCompletion();
+            }
+        }
+
+        @Override
+        public void close() {
+            cancelAndClose();
+        }
+    }
+
+    public static final class TaskHandle {
+        private final Callable<Object> body;
+        private final Scope owner;
+        private final AtomicReference<Object> result = new AtomicReference<>();
+        private final AtomicReference<Throwable> failure = new AtomicReference<>();
+        private final AtomicBoolean observed = new AtomicBoolean(false);
+        private volatile Thread thread;
+
+        TaskHandle(Callable<Object> body, Scope owner) {
+            this.body = body;
+            this.owner = owner;
+        }
+
+        void start() {
+            Thread vt = Thread.ofVirtual().unstarted(() -> {
+                try {
+                    result.set(body.call());
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                    if (owner != null) {
+                        owner.cancelSiblings(this);
+                    }
+                }
+            });
+            this.thread = vt;
+            vt.start();
+        }
+
+        void cancel() {
+            Thread vt = this.thread;
+            if (vt != null) {
+                vt.interrupt();
+            }
+        }
+
+        void awaitCompletion() {
+            Thread vt = this.thread;
+            if (vt != null) {
+                joinUninterruptibly(vt);
+            }
+        }
+
+        boolean isObserved() {
+            return observed.get();
+        }
+
+        Throwable getFailure() {
+            return failure.get();
+        }
+
+        public AbstractMap.SimpleImmutableEntry<Object, Object> join() {
+            observed.set(true);
+            awaitCompletion();
+            Throwable err = failure.get();
+            if (err != null) {
+                String msg = err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName();
+                return new AbstractMap.SimpleImmutableEntry<>("Err", "TaskError:" + msg);
+            }
+            return new AbstractMap.SimpleImmutableEntry<>("Ok", result.get());
+        }
+    }
 
     public static <T> T runScoped(Callable<T> task) {
         Objects.requireNonNull(task, "task");
