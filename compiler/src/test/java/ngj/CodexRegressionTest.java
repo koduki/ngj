@@ -3427,4 +3427,267 @@ class CodexRegressionTest {
         assertEquals(1, code, "When x=100, while (i < 10) executes 0 times and returns 100 outside Int[0..10]: " + stdout);
         assertTrue(stdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + stdout);
     }
+
+    @Test
+    void tupleDestructureLiteralViolatingRefinementIsRejected() throws Exception {
+        Path file = tempDir.resolve("ref_tuple_destructure_lit.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn bad() -> Int[1..10] effects() {
+                val (x: Int[1..10], y: Int) = (0, 0);
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Destructuring (0, 0) into Int[1..10] must fail with NGJ-REF-001: " + stdout);
+        assertTrue(stdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + stdout);
+
+        ByteArrayOutputStream smtOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream smtErr = new ByteArrayOutputStream();
+        int smtCode = Main.run(
+            new String[]{"check", "--verify=smt", "--smt-backend=jvm", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(smtOut, true, StandardCharsets.UTF_8),
+            new PrintStream(smtErr, true, StandardCharsets.UTF_8)
+        );
+        String smtStdout = smtOut.toString(StandardCharsets.UTF_8);
+        assertEquals(1, smtCode, "SMT check must also reject destructuring (0, 0) into Int[1..10]: " + smtStdout);
+        assertTrue(smtStdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001 under SMT: " + smtStdout);
+    }
+
+    @Test
+    void tupleDestructureVariableViolatingRefinementIsRejected() throws Exception {
+        Path file = tempDir.resolve("ref_tuple_destructure_var.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn badParam(t: (Int, Int)) -> Int[1..10] effects() {
+                val (x: Int[1..10], y: Int) = t;
+                return x;
+            }
+
+            public fn badLocal() -> Int[1..10] effects() {
+                val t = (0, 0);
+                val (x: Int[1..10], y: Int) = t;
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Destructuring unrefined tuple variable into Int[1..10] must fail with NGJ-REF-001: " + stdout);
+        assertTrue(stdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + stdout);
+    }
+
+    @Test
+    void tupleVariableAnnotatedWithViolatingRefinementIsRejected() throws Exception {
+        Path file = tempDir.resolve("ref_tuple_var_annotation.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn bad() -> Int[1..10] effects() {
+                val t: (Int[1..10], Int) = (0, 0);
+                val (x: Int[1..10], y: Int) = t;
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Assigning (0, 0) to (Int[1..10], Int) must fail with NGJ-REF-001: " + stdout);
+        assertTrue(stdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + stdout);
+    }
+
+    @Test
+    void tupleDestructureSatisfyingRefinementPasses() throws Exception {
+        Path file = tempDir.resolve("ref_tuple_destructure_ok.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn okLit() -> Int[1..10] effects() {
+                val (x: Int[1..10], y: Int) = (5, 0);
+                return x;
+            }
+
+            public fn okParam(t: (Int[1..10], Int)) -> Int[1..10] effects() {
+                val (x: Int[1..10], y: Int) = t;
+                return x;
+            }
+
+            public fn okLocal() -> Int[1..10] effects() {
+                val t = (5, 0);
+                val (x: Int[1..10], y: Int) = t;
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "Valid tuple destructuring satisfying Int[1..10] must pass: " + stdout);
+    }
+
+    @Test
+    void aliasedProtocolInstanceTransitionRejectsRepeatCharge() throws Exception {
+        Path file = tempDir.resolve("proto_alias_instance_repeat.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn bad() -> Unit effects(PaymentWrite) {
+                val a = PaymentFlow.start();
+                val b = a;
+                val c = a.charge();
+                val d = b.charge();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Repeat charge via aliased protocol token must fail with NGJ-PROTO-004: " + stdout);
+        assertTrue(stdout.contains("NGJ-PROTO-004"), "Expected NGJ-PROTO-004: " + stdout);
+    }
+
+    @Test
+    void aliasedProtocolConsumeRejectsSecondConsumeViaAlias() throws Exception {
+        Path file = tempDir.resolve("proto_alias_consume_repeat.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn bad() -> Unit effects(PaymentWrite) {
+                val a = PaymentFlow.start();
+                val b = a;
+                val c = PaymentFlow.charge(consume a);
+                val d = PaymentFlow.charge(consume b);
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Second consume transition via aliased protocol token must fail with NGJ-PROTO-004: " + stdout);
+        assertTrue(stdout.contains("NGJ-PROTO-004"), "Expected NGJ-PROTO-004: " + stdout);
+    }
+
+    @Test
+    void tupleAliasedProtocolInstanceTransitionRejectsRepeatCharge() throws Exception {
+        Path file = tempDir.resolve("proto_tuple_alias_repeat.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn bad() -> Unit effects(PaymentWrite) {
+                val a = PaymentFlow.start();
+                val pair = (0, a);
+                val (n: Int, b) = pair;
+                val c = a.charge();
+                val d = b.charge();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Repeat charge via tuple-aliased protocol token must fail with NGJ-PROTO-004: " + stdout);
+        assertTrue(stdout.contains("NGJ-PROTO-004"), "Expected NGJ-PROTO-004: " + stdout);
+    }
+
+    @Test
+    void aliasedProtocolSingleTransitionResolvesCleanly() throws Exception {
+        Path file = tempDir.resolve("proto_alias_single_ok.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn ok() -> Unit effects(PaymentWrite) {
+                val a = PaymentFlow.start();
+                val b = a;
+                val c = a.charge();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "Single valid transition on aliased protocol token must resolve cleanly: " + stdout);
+    }
 }

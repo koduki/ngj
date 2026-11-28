@@ -143,6 +143,13 @@ public final class RefinementChecker {
             case RangeTypeExpr range -> new RangeTypeExpr(
                 expandType(range.baseType(), visiting, reportSpan),
                 range.lowerBound(), range.upperBound(), range.upperInclusive(), range.span());
+            case TupleTypeExpr tup -> new TupleTypeExpr(
+                tup.elements().stream().map(e -> expandType(e, visiting, reportSpan)).toList(),
+                tup.span());
+            case FunctionTypeExpr fn -> new FunctionTypeExpr(
+                fn.paramTypes().stream().map(p -> expandType(p, visiting, reportSpan)).toList(),
+                expandType(fn.returnType(), visiting, reportSpan),
+                fn.effects(), fn.captureBounds(), fn.span());
             default -> type;
         };
     }
@@ -162,6 +169,12 @@ public final class RefinementChecker {
                 substituteTypeParams(r.baseType(), subst), r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
             case CapabilityTypeExpr c -> new CapabilityTypeExpr(
                 c.mode(), substituteTypeParams(c.inner(), subst), c.span());
+            case TupleTypeExpr t -> new TupleTypeExpr(
+                t.elements().stream().map(e -> substituteTypeParams(e, subst)).toList(), t.span());
+            case FunctionTypeExpr f -> new FunctionTypeExpr(
+                f.paramTypes().stream().map(p -> substituteTypeParams(p, subst)).toList(),
+                substituteTypeParams(f.returnType(), subst),
+                f.effects(), f.captureBounds(), f.span());
             default -> type;
         };
     }
@@ -180,6 +193,9 @@ public final class RefinementChecker {
             TypeExpr expanded = expandType(param.type(), new LinkedHashSet<>(), param.span());
             recordSecretIfApplicable(param.name(), expanded);
             env.bind(param.name(), expanded, intervalForType(expanded, env), false);
+            if (expanded instanceof TupleTypeExpr tt) {
+                env.setTupleElements(param.name(), tupleElementsFromType(tt, env));
+            }
         }
         checkTypeRefinements(fn.returnType(), env.mutableVars);
         TypeExpr retExpanded = expandType(fn.returnType(), new LinkedHashSet<>(), fn.returnType().span());
@@ -218,6 +234,17 @@ public final class RefinementChecker {
                 for (var arg : gen.typeArgs()) {
                     checkTypeRefinements(arg, mutableVars);
                 }
+            }
+            case TupleTypeExpr tup -> {
+                for (var elem : tup.elements()) {
+                    checkTypeRefinements(elem, mutableVars);
+                }
+            }
+            case FunctionTypeExpr fn -> {
+                for (var p : fn.paramTypes()) {
+                    checkTypeRefinements(p, mutableVars);
+                }
+                checkTypeRefinements(fn.returnType(), mutableVars);
             }
             case CapabilityTypeExpr cap -> checkTypeRefinements(cap.inner(), mutableVars);
             default -> {}
@@ -328,9 +355,11 @@ public final class RefinementChecker {
                 if (target != null) {
                     initInterval = initInterval.meet(intervalForType(target, env));
                 }
+                List<TupleElementInfo> initElems = resolveBoundTupleElements(val.initializer(), target, env);
                 recordSecretIfApplicable(val.name(), target);
                 saveBeforeShadow(val.name(), env, declaredInBlock, preShadow);
                 env.bind(val.name(), target, initInterval, false);
+                env.setTupleElements(val.name(), initElems);
                 env.equate(val.name(), val.initializer());
             }
             case LetStmt let -> {
@@ -343,9 +372,14 @@ public final class RefinementChecker {
                     verifyRefinementAssignment(target, let.initializer(), env, let.span());
                 }
                 Interval initInterval = evalInterval(let.initializer(), env);
+                if (target != null) {
+                    initInterval = initInterval.meet(intervalForType(target, env));
+                }
+                List<TupleElementInfo> initElems = resolveBoundTupleElements(let.initializer(), target, env);
                 recordSecretIfApplicable(let.name(), target);
                 saveBeforeShadow(let.name(), env, declaredInBlock, preShadow);
                 env.bind(let.name(), target, initInterval, false);
+                env.setTupleElements(let.name(), initElems);
                 env.equate(let.name(), let.initializer());
             }
             case VarStmt varStmt -> {
@@ -358,9 +392,14 @@ public final class RefinementChecker {
                     verifyRefinementAssignment(target, varStmt.initializer(), env, varStmt.span());
                 }
                 Interval initInterval = evalInterval(varStmt.initializer(), env);
+                if (target != null) {
+                    initInterval = initInterval.meet(intervalForType(target, env));
+                }
+                List<TupleElementInfo> initElems = resolveBoundTupleElements(varStmt.initializer(), target, env);
                 recordSecretIfApplicable(varStmt.name(), target);
                 saveBeforeShadow(varStmt.name(), env, declaredInBlock, preShadow);
                 env.bind(varStmt.name(), target, initInterval, true);
+                env.setTupleElements(varStmt.name(), initElems);
             }
             case AssignStmt assign -> {
                 checkExpr(assign.value(), env);
@@ -372,9 +411,11 @@ public final class RefinementChecker {
                 if (targetType != null) {
                     valInterval = valInterval.meet(intervalForType(targetType, env));
                 }
+                List<TupleElementInfo> valElems = resolveBoundTupleElements(assign.value(), targetType, env);
                 env.intervals.put(assign.name(), valInterval);
                 env.diff.assignInterval(assign.name(), valInterval);
                 env.invalidateEClass(assign.name());
+                env.setTupleElements(assign.name(), valElems);
             }
             case ReturnStmt ret -> {
                 if (ret.value() != null) {
@@ -386,14 +427,101 @@ public final class RefinementChecker {
             }
             case ExprStmt es -> checkExpr(es.expr(), env, expectedReturnType);
             case TupleDestructureStmt td -> {
-                checkExpr(td.initializer(), env);
-                for (int i = 0; i < td.names().size(); i++) {
+                int count = td.names().size();
+                TypeExpr[] targets = new TypeExpr[count];
+                for (int i = 0; i < count; i++) {
+                    TypeExpr rawTarget = i < td.explicitTypes().size() ? td.explicitTypes().get(i) : null;
+                    if (rawTarget != null) {
+                        targets[i] = expandType(rawTarget, new LinkedHashSet<>(), td.span());
+                        checkTypeRefinements(targets[i], env.mutableVars);
+                    }
+                }
+                TupleElementInfo[] resolvedInfos = new TupleElementInfo[count];
+                Integer[] elemEClasses = new Integer[count];
+                String[] elemIdentSources = new String[count];
+
+                Expr unwrappedInit = td.initializer();
+                while (unwrappedInit instanceof ParenExpr p) {
+                    unwrappedInit = p.inner();
+                }
+                if (unwrappedInit instanceof TupleExpr te) {
+                    for (int i = 0; i < te.elements().size(); i++) {
+                        Expr elem = te.elements().get(i);
+                        checkExpr(elem, env);
+                        if (i < count) {
+                            if (targets[i] != null) {
+                                verifyRefinementAssignment(
+                                    targets[i],
+                                    elem,
+                                    env,
+                                    elem.span() != null ? elem.span() : td.span()
+                                );
+                            }
+                            resolvedInfos[i] = new TupleElementInfo(
+                                evalInterval(elem, env),
+                                inferExprType(elem, env),
+                                evalTupleElements(elem, env)
+                            );
+                            elemEClasses[i] = env.toEClass(elem);
+                            Expr uElem = elem;
+                            while (uElem instanceof ParenExpr p) {
+                                uElem = p.inner();
+                            }
+                            if (uElem instanceof IdentExpr id) {
+                                elemIdentSources[i] = id.name();
+                            }
+                        }
+                    }
+                    for (int i = te.elements().size(); i < count; i++) {
+                        if (targets[i] != null) {
+                            verifyRefinementAgainstInfo(
+                                targets[i], null, td.initializer() + "." + i, env, td.span());
+                        }
+                    }
+                } else {
+                    checkExpr(td.initializer(), env);
+                    List<TupleElementInfo> elems = evalTupleElements(td.initializer(), env);
+                    for (int i = 0; i < count; i++) {
+                        TupleElementInfo info = (elems != null && i < elems.size()) ? elems.get(i) : null;
+                        if (targets[i] != null) {
+                            verifyRefinementAgainstInfo(
+                                targets[i], info, td.initializer() + "." + i, env, td.span());
+                        }
+                        resolvedInfos[i] = info;
+                    }
+                }
+
+                Set<String> boundNames = new HashSet<>(td.names());
+                for (int i = 0; i < count; i++) {
                     String name = td.names().get(i);
-                    TypeExpr target = i < td.explicitTypes().size() && td.explicitTypes().get(i) != null
-                        ? expandType(td.explicitTypes().get(i), new LinkedHashSet<>(), td.span())
-                        : null;
+                    TypeExpr target = targets[i];
+                    TupleElementInfo info = resolvedInfos[i];
+                    TypeExpr boundType = target != null ? target : (info != null ? info.type() : null);
+                    Interval boundInterval = (info != null && info.interval() != null)
+                        ? info.interval()
+                        : Interval.top();
+                    if (target != null) {
+                        boundInterval = boundInterval.meet(intervalForType(target, env));
+                    }
+                    List<TupleElementInfo> nested = info != null ? info.nestedElements() : null;
+                    if (target instanceof TupleTypeExpr tt) {
+                        List<TupleElementInfo> targetElems = tupleElementsFromType(tt, env);
+                        nested = nested != null ? meetTupleElements(nested, targetElems) : targetElems;
+                    }
+                    recordSecretIfApplicable(name, boundType);
                     saveBeforeShadow(name, env, declaredInBlock, preShadow);
-                    env.bind(name, target, target != null ? intervalForType(target, env) : Interval.top(), false);
+                    env.bind(name, boundType, boundInterval, false);
+                    env.setTupleElements(name, nested);
+                    if (elemEClasses[i] != null) {
+                        Integer lhs = env.varClasses.get(name);
+                        if (lhs != null) {
+                            env.egraph.union(lhs, elemEClasses[i]);
+                        }
+                    }
+                    if (elemIdentSources[i] != null && !boundNames.contains(elemIdentSources[i])) {
+                        env.diff.addDifferenceBound(name, elemIdentSources[i], BigInteger.ZERO);
+                        env.diff.addDifferenceBound(elemIdentSources[i], name, BigInteger.ZERO);
+                    }
                 }
             }
             case InvariantStmt inv -> checkExpr(inv.condition(), env);
@@ -489,6 +617,7 @@ public final class RefinementChecker {
                     env.intervals.put(varName, widened);
                     env.diff.assignInterval(varName, widened);
                     env.invalidateEClass(varName);
+                    env.resetTupleElementsOnWidening(varName);
                 }
                 checkExpr(whileExpr.condition(), env);
                 RefinementEnv bodyEnv = env.copy();
@@ -552,6 +681,7 @@ public final class RefinementChecker {
                         env.intervals.put(varName, widened);
                         env.diff.assignInterval(varName, widened);
                         env.invalidateEClass(varName);
+                        env.resetTupleElementsOnWidening(varName);
                     }
                 }
                 RefinementEnv bodyEnv = env.copy();
@@ -687,7 +817,147 @@ public final class RefinementChecker {
                     emitRefinementFailure(expanded, valueExpr, actual, expected, env, span);
                 }
             }
+        } else if (expanded instanceof TupleTypeExpr targetTuple) {
+            Expr unwrapped = valueExpr;
+            while (unwrapped instanceof ParenExpr p) {
+                unwrapped = p.inner();
+            }
+            if (unwrapped instanceof TupleExpr te) {
+                for (int i = 0; i < targetTuple.elements().size(); i++) {
+                    if (i < te.elements().size()) {
+                        Expr elem = te.elements().get(i);
+                        verifyRefinementAssignment(
+                            targetTuple.elements().get(i),
+                            elem,
+                            env,
+                            elem.span() != null ? elem.span() : span
+                        );
+                    } else {
+                        verifyRefinementAgainstInfo(
+                            targetTuple.elements().get(i), null, valueExpr + "." + i, env, span);
+                    }
+                }
+            } else {
+                List<TupleElementInfo> actualElems = evalTupleElements(valueExpr, env);
+                for (int i = 0; i < targetTuple.elements().size(); i++) {
+                    TupleElementInfo child = (actualElems != null && i < actualElems.size())
+                        ? actualElems.get(i)
+                        : null;
+                    verifyRefinementAgainstInfo(
+                        targetTuple.elements().get(i), child, valueExpr + "." + i, env, span);
+                }
+            }
         }
+    }
+
+    private void verifyRefinementAgainstInfo(
+        TypeExpr targetType,
+        TupleElementInfo info,
+        String snippet,
+        RefinementEnv env,
+        SourceSpan span
+    ) {
+        if (targetType == null) {
+            return;
+        }
+        TypeExpr expanded = expandType(targetType, new LinkedHashSet<>(), span);
+        if (expanded instanceof RangeTypeExpr range) {
+            Interval actual = (info != null && info.interval() != null) ? info.interval() : Interval.top();
+            Interval expectedOuter = intervalForRange(range, env);
+            if (!expectedOuter.isEmpty() && !actual.isEmpty() && !actual.isSubsetOf(expectedOuter)) {
+                emitRefinementFailureForSnippet(expanded, snippet, null, actual, expectedOuter, env, span);
+                return;
+            }
+            if (!expectedOuter.isEmpty() && actual.isUnbounded()) {
+                emitRefinementFailureForSnippet(expanded, snippet, null, actual, expectedOuter, env, span);
+                return;
+            }
+            TypeExpr actualExpandedType = (info != null && info.type() != null)
+                ? expandType(info.type(), new LinkedHashSet<>(), span)
+                : null;
+            RangeTypeExpr actualRange = actualExpandedType instanceof RangeTypeExpr ar ? ar : null;
+            if (range.lowerBound() != null) {
+                boolean provedByType = actualRange != null
+                    && actualRange.lowerBound() != null
+                    && exprsEqualInEnv(actualRange.lowerBound(), range.lowerBound(), env);
+                if (!provedByType) {
+                    Interval loI = evalInterval(range.lowerBound(), env);
+                    BigInteger guaranteedLo = loI.upper();
+                    if (guaranteedLo == null || actual.lower() == null || actual.lower().compareTo(guaranteedLo) < 0) {
+                        emitRefinementFailureForSnippet(
+                            expanded, snippet, null, actual, strictIntervalForRange(range, env), env, span);
+                        return;
+                    }
+                }
+            }
+            if (range.upperBound() != null) {
+                boolean provedByType = actualRange != null
+                    && actualRange.upperBound() != null
+                    && exprsEqualInEnv(actualRange.upperBound(), range.upperBound(), env)
+                    && (!actualRange.upperInclusive() || range.upperInclusive());
+                if (!provedByType) {
+                    Interval hiI = evalInterval(range.upperBound(), env);
+                    BigInteger guaranteedHi = hiI.lower();
+                    if (guaranteedHi != null && !range.upperInclusive()) {
+                        guaranteedHi = guaranteedHi.subtract(BigInteger.ONE);
+                    }
+                    if (guaranteedHi == null || actual.upper() == null || actual.upper().compareTo(guaranteedHi) > 0) {
+                        emitRefinementFailureForSnippet(
+                            expanded, snippet, null, actual, strictIntervalForRange(range, env), env, span);
+                        return;
+                    }
+                }
+            }
+        } else if (expanded instanceof RefinedTypeExpr ref) {
+            Interval actual = (info != null && info.interval() != null) ? info.interval() : Interval.top();
+            Interval expected = intervalForRefined(ref, env);
+            if (!expected.isEmpty() && (actual.isUnbounded() || !actual.isSubsetOf(expected))) {
+                emitRefinementFailureForSnippet(expanded, snippet, null, actual, expected, env, span);
+                return;
+            }
+            if (ref.predicate() != null && !isIntervalRepresentable(ref.binderName(), ref.predicate())) {
+                if (info != null && hasMatchingRefinedType(info.type(), ref, span)) {
+                    return;
+                }
+                Boolean holds = null;
+                if (actual.isSingleton()) {
+                    LiteralExpr.LiteralKind kind = bitWidthOf(ref.baseType()) == BitWidth.LONG64
+                        ? LiteralExpr.LiteralKind.LONG
+                        : LiteralExpr.LiteralKind.INT;
+                    Object val = kind == LiteralExpr.LiteralKind.LONG
+                        ? actual.lower().longValue()
+                        : actual.lower().intValue();
+                    LiteralExpr lit = new LiteralExpr(kind, val, span);
+                    holds = evalPredicateHolds(ref.binderName(), lit, ref.predicate(), env);
+                }
+                if (!Boolean.TRUE.equals(holds)) {
+                    emitRefinementFailureForSnippet(expanded, snippet, null, actual, expected, env, span);
+                }
+            }
+        } else if (expanded instanceof TupleTypeExpr targetTuple) {
+            List<TupleElementInfo> actualElems = info != null ? info.nestedElements() : null;
+            if (actualElems == null && info != null && info.type() != null) {
+                TypeExpr expInfoType = expandType(info.type(), new LinkedHashSet<>(), span);
+                if (expInfoType instanceof TupleTypeExpr at) {
+                    actualElems = tupleElementsFromType(at, env);
+                }
+            }
+            for (int i = 0; i < targetTuple.elements().size(); i++) {
+                TupleElementInfo child = (actualElems != null && i < actualElems.size())
+                    ? actualElems.get(i)
+                    : null;
+                verifyRefinementAgainstInfo(
+                    targetTuple.elements().get(i), child, snippet + "." + i, env, span);
+            }
+        }
+    }
+
+    private boolean exprsEqualInEnv(Expr a, Expr b, RefinementEnv env) {
+        if (a == null || b == null) return false;
+        if (a.toString().equals(b.toString())) return true;
+        Integer ac = env.toEClass(a);
+        Integer bc = env.toEClass(b);
+        return ac != null && bc != null && env.egraph.areEqual(ac, bc);
     }
 
     private boolean isLowerBoundProved(Expr actualExpr, Expr boundExpr, RefinementEnv env) {
@@ -747,12 +1017,24 @@ public final class RefinementChecker {
         RefinementEnv env,
         SourceSpan span
     ) {
+        String varName = valueExpr instanceof IdentExpr id ? id.name() : null;
+        emitRefinementFailureForSnippet(targetType, valueExpr.toString(), varName, actual, expected, env, span);
+    }
+
+    private void emitRefinementFailureForSnippet(
+        TypeExpr targetType,
+        String snippet,
+        String valueVarName,
+        Interval actual,
+        Interval expected,
+        RefinementEnv env,
+        SourceSpan span
+    ) {
         obligationCounter++;
         String obId = "ob-ref-" + obligationCounter;
-        String snippet = valueExpr.toString();
         Map<String, String> ceState = new LinkedHashMap<>();
-        if (valueExpr instanceof IdentExpr id) {
-            ceState.put(id.name(), actual.toString());
+        if (valueVarName != null) {
+            ceState.put(valueVarName, actual.toString());
         } else {
             ceState.put("value", actual.toString());
         }
@@ -889,18 +1171,28 @@ public final class RefinementChecker {
             }
             case BlockExpr b -> {
                 if (b.tailExpr() != null) {
-                    yield evalInterval(b.tailExpr(), env);
+                    yield evalInterval(b.tailExpr(), blockSafeEnv(b, env));
+                }
+                yield Interval.top();
+            }
+            case ScopeExpr s -> {
+                if (s.body() != null && s.body().tailExpr() != null) {
+                    yield evalInterval(s.body().tailExpr(), blockSafeEnv(s.body(), env));
                 }
                 yield Interval.top();
             }
             case IfExpr i -> {
                 RefinementEnv thenEnv = env.copy();
                 thenEnv.narrow(i.condition(), true);
-                Interval thenI = evalInterval(i.thenBranch(), thenEnv);
+                boolean thenRet = blockAlwaysReturns(i.thenBranch());
+                Interval thenI = thenRet ? Interval.empty() : evalInterval(i.thenBranch(), thenEnv);
                 if (i.elseBranch() != null) {
                     RefinementEnv elseEnv = env.copy();
                     elseEnv.narrow(i.condition(), false);
-                    Interval elseI = evalInterval(i.elseBranch(), elseEnv);
+                    boolean elseRet = exprAlwaysReturns(i.elseBranch());
+                    Interval elseI = elseRet ? Interval.empty() : evalInterval(i.elseBranch(), elseEnv);
+                    if (thenRet && !elseRet) yield elseI;
+                    if (!thenRet && elseRet) yield thenI;
                     yield thenI.join(elseI);
                 }
                 yield thenI;
@@ -910,12 +1202,237 @@ public final class RefinementChecker {
                 TypeExpr scrutineeType = scrutineeVar != null ? env.types.get(scrutineeVar) : null;
                 Interval joined = Interval.empty();
                 for (var arm : m.arms()) {
+                    if (exprAlwaysReturns(arm.body())) continue;
                     RefinementEnv armEnv = bindMatchArm(arm.pattern(), scrutineeVar, scrutineeType, env);
                     joined = joined.join(evalInterval(arm.body(), armEnv));
                 }
                 yield m.arms().isEmpty() ? Interval.top() : joined;
             }
             default -> Interval.top();
+        };
+    }
+
+    private RefinementEnv blockSafeEnv(BlockExpr block, RefinementEnv env) {
+        if (block == null || block.statements().isEmpty()) {
+            return env;
+        }
+        RefinementEnv copy = env.copy();
+        for (var stmt : block.statements()) {
+            switch (stmt) {
+                case ValStmt v -> copy.removeLocalBinding(v.name());
+                case LetStmt l -> copy.removeLocalBinding(l.name());
+                case VarStmt v -> copy.removeLocalBinding(v.name());
+                case AssignStmt a -> copy.removeLocalBinding(a.name());
+                case TupleDestructureStmt td -> {
+                    for (String n : td.names()) {
+                        copy.removeLocalBinding(n);
+                    }
+                }
+                default -> {}
+            }
+        }
+        for (String mutated : analyzeLoopUpdates(block).keySet()) {
+            copy.removeLocalBinding(mutated);
+        }
+        return copy;
+    }
+
+    private List<TupleElementInfo> resolveBoundTupleElements(Expr initExpr, TypeExpr targetType, RefinementEnv env) {
+        List<TupleElementInfo> initElems = evalTupleElements(initExpr, env);
+        if (targetType instanceof TupleTypeExpr tt) {
+            List<TupleElementInfo> targetElems = tupleElementsFromType(tt, env);
+            return initElems != null ? meetTupleElements(initElems, targetElems) : targetElems;
+        }
+        return initElems;
+    }
+
+    private List<TupleElementInfo> evalTupleElements(Expr expr, RefinementEnv env) {
+        if (expr == null) return null;
+        return switch (expr) {
+            case ParenExpr p -> evalTupleElements(p.inner(), env);
+            case TupleExpr te -> {
+                List<TupleElementInfo> elems = new ArrayList<>(te.elements().size());
+                for (Expr elem : te.elements()) {
+                    elems.add(new TupleElementInfo(
+                        evalInterval(elem, env),
+                        inferExprType(elem, env),
+                        evalTupleElements(elem, env)
+                    ));
+                }
+                yield elems;
+            }
+            case IdentExpr id -> {
+                List<TupleElementInfo> tracked = env.tupleElements.get(id.name());
+                if (tracked != null) yield tracked;
+                TypeExpr t = env.types.get(id.name());
+                if (t != null) {
+                    TypeExpr exp = expandType(t, new LinkedHashSet<>(), id.span());
+                    if (exp instanceof TupleTypeExpr tt) {
+                        yield tupleElementsFromType(tt, env);
+                    }
+                }
+                yield null;
+            }
+            case CallExpr c -> {
+                Expr rawCallee = c.callee();
+                while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
+                if (rawCallee instanceof IdentExpr id) {
+                    if (env.types.containsKey(id.name())) {
+                        TypeExpr localType = expandType(env.types.get(id.name()), new LinkedHashSet<>(), c.span());
+                        if (localType instanceof FunctionTypeExpr fnType) {
+                            TypeExpr ret = expandType(fnType.returnType(), new LinkedHashSet<>(), c.span());
+                            if (ret instanceof TupleTypeExpr tt) {
+                                yield tupleElementsFromType(tt, env);
+                            }
+                        }
+                    }
+                    FnDecl fn = fnDecls.get(id.name());
+                    if (fn != null) {
+                        TypeExpr ret = expandType(fn.returnType(), new LinkedHashSet<>(), c.span());
+                        if (c.args().size() == fn.params().size()) {
+                            Map<String, Expr> paramSubst = new LinkedHashMap<>();
+                            for (int i = 0; i < fn.params().size(); i++) {
+                                paramSubst.put(fn.params().get(i).name(), c.args().get(i));
+                            }
+                            ret = substituteExprParams(ret, paramSubst);
+                        }
+                        if (ret instanceof TupleTypeExpr tt) {
+                            yield tupleElementsFromType(tt, env);
+                        }
+                    }
+                }
+                yield null;
+            }
+            case BlockExpr b -> b.tailExpr() != null ? evalTupleElements(b.tailExpr(), blockSafeEnv(b, env)) : null;
+            case ScopeExpr s -> (s.body() != null && s.body().tailExpr() != null)
+                ? evalTupleElements(s.body().tailExpr(), blockSafeEnv(s.body(), env))
+                : null;
+            case IfExpr i -> {
+                RefinementEnv thenEnv = env.copy();
+                thenEnv.narrow(i.condition(), true);
+                boolean thenRet = blockAlwaysReturns(i.thenBranch());
+                List<TupleElementInfo> thenElems = thenRet ? null : evalTupleElements(i.thenBranch(), thenEnv);
+                if (i.elseBranch() != null) {
+                    RefinementEnv elseEnv = env.copy();
+                    elseEnv.narrow(i.condition(), false);
+                    boolean elseRet = exprAlwaysReturns(i.elseBranch());
+                    List<TupleElementInfo> elseElems = elseRet ? null : evalTupleElements(i.elseBranch(), elseEnv);
+                    if (thenRet && !elseRet) yield elseElems;
+                    if (!thenRet && elseRet) yield thenElems;
+                    yield joinTupleElements(thenElems, elseElems);
+                }
+                yield thenElems;
+            }
+            case MatchExpr m -> {
+                if (m.arms().isEmpty()) yield null;
+                String scrutineeVar = m.scrutinee() instanceof IdentExpr id ? id.name() : null;
+                TypeExpr scrutineeType = scrutineeVar != null ? env.types.get(scrutineeVar) : null;
+                List<TupleElementInfo> joined = null;
+                boolean first = true;
+                for (var arm : m.arms()) {
+                    if (exprAlwaysReturns(arm.body())) continue;
+                    RefinementEnv armEnv = bindMatchArm(arm.pattern(), scrutineeVar, scrutineeType, env);
+                    List<TupleElementInfo> armElems = evalTupleElements(arm.body(), armEnv);
+                    if (first) {
+                        joined = armElems;
+                        first = false;
+                    } else {
+                        joined = joinTupleElements(joined, armElems);
+                    }
+                }
+                yield joined;
+            }
+            default -> null;
+        };
+    }
+
+    private List<TupleElementInfo> tupleElementsFromType(TupleTypeExpr tt, RefinementEnv env) {
+        List<TupleElementInfo> out = new ArrayList<>(tt.elements().size());
+        for (TypeExpr elemType : tt.elements()) {
+            TypeExpr exp = expandType(elemType, new LinkedHashSet<>(), tt.span());
+            Interval iv = intervalForType(exp, env);
+            List<TupleElementInfo> nested = exp instanceof TupleTypeExpr nt ? tupleElementsFromType(nt, env) : null;
+            out.add(new TupleElementInfo(iv, exp, nested));
+        }
+        return out;
+    }
+
+    private List<TupleElementInfo> meetTupleElements(List<TupleElementInfo> actual, List<TupleElementInfo> target) {
+        if (actual == null) return target;
+        if (target == null) return actual;
+        if (actual.size() != target.size()) return target;
+        List<TupleElementInfo> out = new ArrayList<>(target.size());
+        for (int i = 0; i < target.size(); i++) {
+            TupleElementInfo a = actual.get(i);
+            TupleElementInfo t = target.get(i);
+            Interval iv = (a.interval() != null ? a.interval() : Interval.top())
+                .meet(t.interval() != null ? t.interval() : Interval.top());
+            TypeExpr ty = t.type() != null ? t.type() : a.type();
+            List<TupleElementInfo> nested = meetTupleElements(a.nestedElements(), t.nestedElements());
+            out.add(new TupleElementInfo(iv, ty, nested));
+        }
+        return out;
+    }
+
+    private List<TupleElementInfo> joinTupleElements(List<TupleElementInfo> a, List<TupleElementInfo> b) {
+        if (a == null || b == null || a.size() != b.size()) return null;
+        List<TupleElementInfo> out = new ArrayList<>(a.size());
+        for (int i = 0; i < a.size(); i++) {
+            TupleElementInfo ea = a.get(i);
+            TupleElementInfo eb = b.get(i);
+            Interval ia = ea.interval() != null ? ea.interval() : Interval.top();
+            Interval ib = eb.interval() != null ? eb.interval() : Interval.top();
+            TypeExpr ty = (ea.type() != null && eb.type() != null && ea.type().toString().equals(eb.type().toString()))
+                ? ea.type()
+                : null;
+            List<TupleElementInfo> nested = joinTupleElements(ea.nestedElements(), eb.nestedElements());
+            out.add(new TupleElementInfo(ia.join(ib), ty, nested));
+        }
+        return out;
+    }
+
+    private TypeExpr inferExprType(Expr expr, RefinementEnv env) {
+        if (expr == null) return null;
+        return switch (expr) {
+            case LiteralExpr lit -> switch (lit.kind()) {
+                case INT -> new SimpleTypeExpr("Int", lit.span());
+                case LONG -> new SimpleTypeExpr("Long", lit.span());
+                case BOOL -> new SimpleTypeExpr("Bool", lit.span());
+                case STRING -> new SimpleTypeExpr("String", lit.span());
+                case UNIT -> new UnitTypeExpr(lit.span());
+            };
+            case IdentExpr id -> env.types.get(id.name());
+            case ParenExpr p -> inferExprType(p.inner(), env);
+            case CallExpr c -> {
+                Expr rawCallee = c.callee();
+                while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
+                if (rawCallee instanceof IdentExpr id) {
+                    if (env.types.containsKey(id.name())) {
+                        TypeExpr localType = expandType(env.types.get(id.name()), new LinkedHashSet<>(), c.span());
+                        if (localType instanceof FunctionTypeExpr fnType) {
+                            yield expandType(fnType.returnType(), new LinkedHashSet<>(), c.span());
+                        }
+                    }
+                    FnDecl fn = fnDecls.get(id.name());
+                    if (fn != null) {
+                        TypeExpr ret = expandType(fn.returnType(), new LinkedHashSet<>(), c.span());
+                        if (c.args().size() == fn.params().size()) {
+                            Map<String, Expr> paramSubst = new LinkedHashMap<>();
+                            for (int i = 0; i < fn.params().size(); i++) {
+                                paramSubst.put(fn.params().get(i).name(), c.args().get(i));
+                            }
+                            ret = substituteExprParams(ret, paramSubst);
+                        }
+                        yield ret;
+                    }
+                }
+                yield null;
+            }
+            case BlockExpr b -> b.tailExpr() != null ? inferExprType(b.tailExpr(), blockSafeEnv(b, env)) : null;
+            case ScopeExpr s -> (s.body() != null && s.body().tailExpr() != null)
+                ? inferExprType(s.body().tailExpr(), blockSafeEnv(s.body(), env))
+                : null;
+            default -> null;
         };
     }
 
@@ -989,9 +1506,12 @@ public final class RefinementChecker {
 
     private boolean hasMatchingRefinedType(Expr valueExpr, RefinedTypeExpr targetRef, RefinementEnv env) {
         if (!(valueExpr instanceof IdentExpr id)) return false;
-        TypeExpr actualType = env.types.get(id.name());
+        return hasMatchingRefinedType(env.types.get(id.name()), targetRef, valueExpr.span());
+    }
+
+    private boolean hasMatchingRefinedType(TypeExpr actualType, RefinedTypeExpr targetRef, SourceSpan span) {
         if (actualType == null) return false;
-        TypeExpr expandedActual = expandType(actualType, new LinkedHashSet<>(), valueExpr.span());
+        TypeExpr expandedActual = expandType(actualType, new LinkedHashSet<>(), span);
         if (!(expandedActual instanceof RefinedTypeExpr actualRef)) return false;
         if (actualRef.predicate() == null || targetRef.predicate() == null) return false;
         Expr actualNorm = substituteExpr(actualRef.predicate(),
@@ -1106,6 +1626,8 @@ public final class RefinementChecker {
             );
             case RefinedTypeExpr r -> new RefinedTypeExpr(
                 r.binderName(), r.baseType(), substituteExpr(r.predicate(), subst), r.span());
+            case TupleTypeExpr t -> new TupleTypeExpr(
+                t.elements().stream().map(e -> substituteExprParams(e, subst)).toList(), t.span());
             default -> type;
         };
     }
@@ -1493,11 +2015,18 @@ public final class RefinementChecker {
         };
     }
 
+    private record TupleElementInfo(
+        Interval interval,
+        TypeExpr type,
+        List<TupleElementInfo> nestedElements
+    ) {}
+
     private record SavedBinding(
         TypeExpr type,
         Interval interval,
         boolean mutable,
-        Integer varClass
+        Integer varClass,
+        List<TupleElementInfo> tupleElements
     ) {}
 
     private int egraphVersionCounter = 0;
@@ -1508,6 +2037,7 @@ public final class RefinementChecker {
         final Set<String> mutableVars = new LinkedHashSet<>();
         EGraph egraph = new EGraph();
         final Map<String, Integer> varClasses = new LinkedHashMap<>();
+        final Map<String, List<TupleElementInfo>> tupleElements = new LinkedHashMap<>();
         IntervalDomain diff = new IntervalDomain();
 
         RefinementEnv copy() {
@@ -1517,6 +2047,7 @@ public final class RefinementChecker {
             c.mutableVars.addAll(this.mutableVars);
             c.egraph = this.egraph.copy();
             c.varClasses.putAll(this.varClasses);
+            c.tupleElements.putAll(this.tupleElements);
             c.diff = this.diff.copy();
             return c;
         }
@@ -1531,11 +2062,16 @@ public final class RefinementChecker {
             this.egraph = other.egraph.copy();
             this.varClasses.clear();
             this.varClasses.putAll(other.varClasses);
+            this.tupleElements.clear();
+            this.tupleElements.putAll(other.tupleElements);
             this.diff = other.diff.copy();
         }
 
         boolean hasBinding(String name) {
-            return types.containsKey(name) || intervals.containsKey(name) || varClasses.containsKey(name);
+            return types.containsKey(name)
+                || intervals.containsKey(name)
+                || varClasses.containsKey(name)
+                || tupleElements.containsKey(name);
         }
 
         SavedBinding snapshotBinding(String name) {
@@ -1543,7 +2079,8 @@ public final class RefinementChecker {
                 types.get(name),
                 intervals.get(name),
                 mutableVars.contains(name),
-                varClasses.get(name)
+                varClasses.get(name),
+                tupleElements.get(name)
             );
         }
 
@@ -1569,6 +2106,11 @@ public final class RefinementChecker {
             } else {
                 varClasses.remove(name);
             }
+            if (saved.tupleElements() != null) {
+                tupleElements.put(name, saved.tupleElements());
+            } else {
+                tupleElements.remove(name);
+            }
         }
 
         void removeLocalBinding(String name) {
@@ -1576,6 +2118,27 @@ public final class RefinementChecker {
             intervals.remove(name);
             mutableVars.remove(name);
             varClasses.remove(name);
+            tupleElements.remove(name);
+        }
+
+        void setTupleElements(String name, List<TupleElementInfo> elems) {
+            if (elems != null) {
+                tupleElements.put(name, elems);
+            } else {
+                tupleElements.remove(name);
+            }
+        }
+
+        void resetTupleElementsOnWidening(String name) {
+            TypeExpr t = types.get(name);
+            if (t != null) {
+                TypeExpr exp = expandType(t, new LinkedHashSet<>(), t.span());
+                if (exp instanceof TupleTypeExpr tt) {
+                    tupleElements.put(name, tupleElementsFromType(tt, this));
+                    return;
+                }
+            }
+            tupleElements.remove(name);
         }
 
         void invalidateEClass(String name) {
@@ -1605,6 +2168,17 @@ public final class RefinementChecker {
                     invalidateEClass(key);
                 }
             }
+            for (var key : new LinkedHashSet<>(this.tupleElements.keySet())) {
+                List<TupleElementInfo> joinedTuple = branches.get(0).tupleElements.get(key);
+                for (int i = 1; i < branches.size(); i++) {
+                    joinedTuple = joinTupleElements(joinedTuple, branches.get(i).tupleElements.get(key));
+                }
+                if (joinedTuple != null) {
+                    this.tupleElements.put(key, joinedTuple);
+                } else {
+                    this.tupleElements.remove(key);
+                }
+            }
             IntervalDomain joinedDiff = branches.get(0).diff.copy();
             for (int i = 1; i < branches.size(); i++) {
                 joinedDiff = joinedDiff.join(branches.get(i).diff);
@@ -1620,6 +2194,7 @@ public final class RefinementChecker {
             if (isMutable) mutableVars.add(name);
             else mutableVars.remove(name);
             varClasses.put(name, egraph.addVar(name + "$b" + (++egraphVersionCounter)));
+            tupleElements.remove(name);
             diff.assignInterval(name, effective);
             if (type instanceof RangeTypeExpr range) {
                 if (range.lowerBound() instanceof IdentExpr loId) {
