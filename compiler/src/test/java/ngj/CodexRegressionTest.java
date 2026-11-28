@@ -3230,4 +3230,201 @@ class CodexRegressionTest {
         assertEquals(1, code, "Impure callback calls a() - a() must NOT be certified as equal: " + stdout);
         assertTrue(stdout.contains("NGJ-VERIFY-001"), "Expected NGJ-VERIFY-001: " + stdout);
     }
+
+    @Test
+    void nonReturningIfWithoutElseMergesMutatedRefinementState() throws Exception {
+        Path file = tempDir.resolve("ref_if_no_else_mutation.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn bad(flag: Bool) -> Int[1..10] effects() {
+                var x: Int = 1;
+                if (flag) {
+                    x = 0;
+                }
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Non-returning if without else mutating x=0 must fail Int[1..10] check: " + stdout);
+        assertTrue(stdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + stdout);
+    }
+
+    @Test
+    void nonReturningMatchArmAndBlockMergeMutatedRefinementState() throws Exception {
+        Path file = tempDir.resolve("ref_match_block_mutation.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn badMatch(opt: Option<Int>) -> Int[1..10] effects() {
+                var x: Int = 1;
+                match (opt) {
+                    case Some(_) => { x = 0; },
+                    case None() => { () }
+                };
+                return x;
+            }
+
+            public fn badBlock() -> Int[1..10] effects() {
+                var x: Int = 1;
+                {
+                    x = 0;
+                };
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Match arm and nested block mutating x=0 must fail Int[1..10] check: " + stdout);
+        assertTrue(stdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + stdout);
+    }
+
+    @Test
+    void ifWithoutElseShadowingDoesNotCorruptOuterRefinement() throws Exception {
+        Path file = tempDir.resolve("ref_if_shadow_ok.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn ok(flag: Bool) -> Int[1..10] effects() {
+                val x: Int[1..10] = 5;
+                if (flag) {
+                    val x: Int = 0;
+                }
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "Local shadowing inside if-branch must not corrupt outer x: " + stdout);
+    }
+
+    @Test
+    void monotonicWhileWithStepGreaterThanOneAccountsForOvershoot() throws Exception {
+        Path file = tempDir.resolve("ref_while_overshoot_step2.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn bad() -> Int[0..1] effects() {
+                var i: Int = 0;
+                while (i < 1) {
+                    i = i + 2;
+                };
+                return i;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "while (i < 1) { i = i + 2; } exits with i=2 and must fail Int[0..1]: " + stdout);
+        assertTrue(stdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + stdout);
+    }
+
+    @Test
+    void monotonicWhileWithMultipleIncrementsAccountsForOvershoot() throws Exception {
+        Path file = tempDir.resolve("ref_while_overshoot_two_inc.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn bad() -> Int[0..1] effects() {
+                var i: Int = 0;
+                while (i < 1) {
+                    i = i + 1;
+                    i = i + 1;
+                };
+                return i;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "while (i < 1) { i = i + 1; i = i + 1; } exits with i=2 and must fail Int[0..1]: " + stdout);
+        assertTrue(stdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + stdout);
+    }
+
+    @Test
+    void monotonicWhileWithStepTwoAllowsOvershootBound() throws Exception {
+        Path file = tempDir.resolve("ref_while_overshoot_step2_ok.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn ok() -> Int[0..2] effects() {
+                var i: Int = 0;
+                while (i < 1) {
+                    i = i + 2;
+                };
+                return i;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "while (i < 1) { i = i + 2; } must satisfy Int[0..2]: " + stdout);
+    }
+
+    @Test
+    void monotonicWhileWithPreLoopUpperAboveLimitDoesNotFalselyTighten() throws Exception {
+        Path file = tempDir.resolve("ref_while_zero_iter_upper.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn bad(x: Int[0..100]) -> Int[0..10] effects() {
+                var i: Int = x;
+                while (i < 10) {
+                    i = i + 1;
+                };
+                return i;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "When x=100, while (i < 10) executes 0 times and returns 100 outside Int[0..10]: " + stdout);
+        assertTrue(stdout.contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + stdout);
+    }
 }

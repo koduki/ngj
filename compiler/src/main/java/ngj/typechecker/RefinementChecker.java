@@ -289,15 +289,31 @@ public final class RefinementChecker {
 
     private void checkBlock(BlockExpr block, RefinementEnv env, TypeExpr expectedReturnType) {
         if (block == null) return;
+        Map<String, SavedBinding> preShadow = new LinkedHashMap<>();
+        Set<String> declaredInBlock = new LinkedHashSet<>();
         for (var stmt : block.statements()) {
-            checkStmt(stmt, env, expectedReturnType);
+            checkStmt(stmt, env, expectedReturnType, declaredInBlock, preShadow);
         }
         if (block.tailExpr() != null) {
-            checkExpr(block.tailExpr(), env);
+            checkExpr(block.tailExpr(), env, expectedReturnType);
+        }
+        for (String name : declaredInBlock) {
+            SavedBinding saved = preShadow.get(name);
+            if (saved != null) {
+                env.restoreBinding(name, saved);
+            } else {
+                env.removeLocalBinding(name);
+            }
         }
     }
 
-    private void checkStmt(Statement stmt, RefinementEnv env, TypeExpr expectedReturnType) {
+    private void checkStmt(
+        Statement stmt,
+        RefinementEnv env,
+        TypeExpr expectedReturnType,
+        Set<String> declaredInBlock,
+        Map<String, SavedBinding> preShadow
+    ) {
         switch (stmt) {
             case ValStmt val -> {
                 checkExpr(val.initializer(), env);
@@ -313,6 +329,7 @@ public final class RefinementChecker {
                     initInterval = initInterval.meet(intervalForType(target, env));
                 }
                 recordSecretIfApplicable(val.name(), target);
+                saveBeforeShadow(val.name(), env, declaredInBlock, preShadow);
                 env.bind(val.name(), target, initInterval, false);
                 env.equate(val.name(), val.initializer());
             }
@@ -327,6 +344,7 @@ public final class RefinementChecker {
                 }
                 Interval initInterval = evalInterval(let.initializer(), env);
                 recordSecretIfApplicable(let.name(), target);
+                saveBeforeShadow(let.name(), env, declaredInBlock, preShadow);
                 env.bind(let.name(), target, initInterval, false);
                 env.equate(let.name(), let.initializer());
             }
@@ -341,6 +359,7 @@ public final class RefinementChecker {
                 }
                 Interval initInterval = evalInterval(varStmt.initializer(), env);
                 recordSecretIfApplicable(varStmt.name(), target);
+                saveBeforeShadow(varStmt.name(), env, declaredInBlock, preShadow);
                 env.bind(varStmt.name(), target, initInterval, true);
             }
             case AssignStmt assign -> {
@@ -355,6 +374,7 @@ public final class RefinementChecker {
                 }
                 env.intervals.put(assign.name(), valInterval);
                 env.diff.assignInterval(assign.name(), valInterval);
+                env.invalidateEClass(assign.name());
             }
             case ReturnStmt ret -> {
                 if (ret.value() != null) {
@@ -365,13 +385,34 @@ public final class RefinementChecker {
                 }
             }
             case ExprStmt es -> checkExpr(es.expr(), env, expectedReturnType);
-            case TupleDestructureStmt td -> checkExpr(td.initializer(), env);
+            case TupleDestructureStmt td -> {
+                checkExpr(td.initializer(), env);
+                for (int i = 0; i < td.names().size(); i++) {
+                    String name = td.names().get(i);
+                    TypeExpr target = i < td.explicitTypes().size() && td.explicitTypes().get(i) != null
+                        ? expandType(td.explicitTypes().get(i), new LinkedHashSet<>(), td.span())
+                        : null;
+                    saveBeforeShadow(name, env, declaredInBlock, preShadow);
+                    env.bind(name, target, target != null ? intervalForType(target, env) : Interval.top(), false);
+                }
+            }
             case InvariantStmt inv -> checkExpr(inv.condition(), env);
             case ProofStmt proof -> checkBlock(proof.body(), env.copy(), null);
             case AssumeStmt assume -> {
                 checkExpr(assume.condition(), env);
                 env.narrow(assume.condition(), true);
             }
+        }
+    }
+
+    private void saveBeforeShadow(
+        String name,
+        RefinementEnv env,
+        Set<String> declaredInBlock,
+        Map<String, SavedBinding> preShadow
+    ) {
+        if (declaredInBlock.add(name) && env.hasBinding(name)) {
+            preShadow.put(name, env.snapshotBinding(name));
         }
     }
 
@@ -394,7 +435,7 @@ public final class RefinementChecker {
                     if (ifExpr.elseBranch() instanceof BlockExpr eb) {
                         checkBlock(eb, elseEnv, expectedReturnType);
                     } else {
-                        checkExpr(ifExpr.elseBranch(), elseEnv);
+                        checkExpr(ifExpr.elseBranch(), elseEnv, expectedReturnType);
                     }
                     boolean thenReturns = blockAlwaysReturns(ifExpr.thenBranch());
                     boolean elseReturns = exprAlwaysReturns(ifExpr.elseBranch());
@@ -406,49 +447,74 @@ public final class RefinementChecker {
                         env.joinFrom(thenEnv, elseEnv);
                     }
                 } else if (blockAlwaysReturns(ifExpr.thenBranch())) {
-                    env.narrow(ifExpr.condition(), false);
+                    env.copyFrom(elseEnv);
+                } else {
+                    env.joinFrom(thenEnv, elseEnv);
                 }
             }
             case MatchExpr matchExpr -> {
                 checkExpr(matchExpr.scrutinee(), env);
                 String scrutineeVar = matchExpr.scrutinee() instanceof IdentExpr id ? id.name() : null;
                 TypeExpr scrutineeType = scrutineeVar != null ? env.types.get(scrutineeVar) : null;
+                List<RefinementEnv> continuingArms = new ArrayList<>();
                 for (var arm : matchExpr.arms()) {
                     RefinementEnv armEnv = bindMatchArm(arm.pattern(), scrutineeVar, scrutineeType, env);
-                    checkExpr(arm.body(), armEnv);
+                    if (arm.body() instanceof BlockExpr eb) {
+                        checkBlock(eb, armEnv, expectedReturnType);
+                    } else {
+                        checkExpr(arm.body(), armEnv, expectedReturnType);
+                    }
+                    if (!exprAlwaysReturns(arm.body())) {
+                        continuingArms.add(armEnv);
+                    }
+                }
+                if (!continuingArms.isEmpty()) {
+                    env.joinAll(continuingArms);
                 }
             }
             case WhileExpr whileExpr -> {
-                // Ranger-style monotonicity analysis
-                Map<String, Monotonicity> mono = analyzeLoopMonotonicity(whileExpr.body());
+                // Ranger-style monotonicity and per-iteration step bound analysis
+                Map<String, LoopUpdate> updates = analyzeLoopUpdates(whileExpr.body());
                 Map<String, Interval> preLoop = new LinkedHashMap<>(env.intervals);
-                for (var entry : mono.entrySet()) {
+                for (var entry : updates.entrySet()) {
                     String varName = entry.getKey();
                     Interval pre = env.intervals.getOrDefault(varName, Interval.top());
                     BitWidth width = bitWidthOf(env.types.get(varName));
                     Interval widthMax = Interval.forWidth(width);
-                    Interval widened = switch (entry.getValue()) {
+                    Interval widened = switch (entry.getValue().monotonicity()) {
                         case NON_DECREASING -> Interval.closed(pre.lower(), widthMax.upper());
                         case NON_INCREASING -> Interval.closed(widthMax.lower(), pre.upper());
                         case ARBITRARY -> widthMax;
                     };
                     env.intervals.put(varName, widened);
+                    env.diff.assignInterval(varName, widened);
+                    env.invalidateEClass(varName);
                 }
+                checkExpr(whileExpr.condition(), env);
                 RefinementEnv bodyEnv = env.copy();
                 bodyEnv.narrow(whileExpr.condition(), true);
-                checkExpr(whileExpr.condition(), bodyEnv);
-                checkBlock(whileExpr.body(), bodyEnv, null);
+                checkBlock(whileExpr.body(), bodyEnv, expectedReturnType);
                 env.narrow(whileExpr.condition(), false);
                 // Preserve upper bound on NON_DECREASING loop index bounded by `i < limit`
+                // while accounting for both 0-iteration pre-loop upper bound and final-step overshoot.
                 if (whileExpr.condition() instanceof BinaryExpr b && b.op() == BinaryExpr.BinaryOp.LT
-                    && b.left() instanceof IdentExpr id
-                    && mono.get(id.name()) == Monotonicity.NON_DECREASING) {
-                    Interval limitInterval = evalInterval(b.right(), env);
-                    Interval pre = preLoop.getOrDefault(id.name(), Interval.top());
-                    if (limitInterval.upper() != null && pre.lower() != null
-                        && pre.lower().compareTo(limitInterval.upper()) <= 0) {
-                        Interval cur = env.intervals.getOrDefault(id.name(), Interval.top());
-                        env.intervals.put(id.name(), Interval.closed(pre.lower(), limitInterval.upper()).meet(cur));
+                    && b.left() instanceof IdentExpr id) {
+                    LoopUpdate idxUpdate = updates.get(id.name());
+                    if (idxUpdate != null
+                        && idxUpdate.monotonicity() == Monotonicity.NON_DECREASING
+                        && idxUpdate.maxStep() != null) {
+                        Interval limitInterval = evalInterval(b.right(), env);
+                        Interval pre = preLoop.getOrDefault(id.name(), Interval.top());
+                        if (limitInterval.upper() != null && pre.lower() != null && pre.upper() != null) {
+                            BigInteger overshootUpper = limitInterval.upper()
+                                .subtract(BigInteger.ONE)
+                                .add(idxUpdate.maxStep());
+                            BigInteger finalUpper = pre.upper().max(overshootUpper);
+                            Interval cur = env.intervals.getOrDefault(id.name(), Interval.top());
+                            Interval tightened = Interval.closed(pre.lower(), finalUpper).meet(cur);
+                            env.intervals.put(id.name(), tightened);
+                            env.diff.assignInterval(id.name(), tightened);
+                        }
                     }
                 }
             }
@@ -461,15 +527,15 @@ public final class RefinementChecker {
                     ctor.fields().stream().map(ConstructorExpr.FieldInit::value).toList(),
                     env, ctor.span());
             }
-            case BlockExpr b -> checkBlock(b, env.copy(), null);
-            case ScopeExpr s -> checkBlock(s.body(), env.copy(), null);
+            case BlockExpr b -> checkBlock(b, env, expectedReturnType);
+            case ScopeExpr s -> checkBlock(s.body(), env, expectedReturnType);
             case ForkExpr f -> checkBlock(f.body(), env.copy(), null);
             case BinaryExpr bin -> {
                 checkExpr(bin.left(), env);
                 checkExpr(bin.right(), env);
             }
             case UnaryExpr un -> checkExpr(un.operand(), env);
-            case ParenExpr par -> checkExpr(par.inner(), env);
+            case ParenExpr par -> checkExpr(par.inner(), env, expectedReturnType);
             case PropagateExpr prop -> checkExpr(prop.inner(), env);
             case ConsumeExpr c -> checkExpr(c.target(), env);
             case TupleExpr t -> {
@@ -478,7 +544,19 @@ public final class RefinementChecker {
             case FieldAccessExpr fa -> checkExpr(fa.object(), env);
             case ForExpr fe -> {
                 checkExpr(fe.iterable(), env);
-                checkBlock(fe.body(), env.copy(), null);
+                Map<String, LoopUpdate> forUpdates = analyzeLoopUpdates(fe.body());
+                for (String varName : forUpdates.keySet()) {
+                    if (env.hasBinding(varName)) {
+                        BitWidth width = bitWidthOf(env.types.get(varName));
+                        Interval widened = Interval.forWidth(width);
+                        env.intervals.put(varName, widened);
+                        env.diff.assignInterval(varName, widened);
+                        env.invalidateEClass(varName);
+                    }
+                }
+                RefinementEnv bodyEnv = env.copy();
+                bodyEnv.bind(fe.varName(), null, Interval.top(), false);
+                checkBlock(fe.body(), bodyEnv, null);
             }
             case LambdaExpr le -> checkBlock(le.body(), env.copy(), null);
             default -> {}
@@ -781,8 +859,31 @@ public final class RefinementChecker {
                 };
             }
             case CallExpr c -> {
-                if (c.callee() instanceof FieldAccessExpr fa && fa.fieldName().equals("len")) {
+                Expr rawCallee = c.callee();
+                while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
+                if (rawCallee instanceof FieldAccessExpr fa && fa.fieldName().equals("len")) {
                     yield Interval.atLeast(0L);
+                }
+                if (rawCallee instanceof IdentExpr id) {
+                    if (env.types.containsKey(id.name())) {
+                        TypeExpr localType = expandType(env.types.get(id.name()), new LinkedHashSet<>(), c.span());
+                        if (localType instanceof FunctionTypeExpr fnType) {
+                            TypeExpr ret = expandType(fnType.returnType(), new LinkedHashSet<>(), c.span());
+                            yield intervalForType(ret, env);
+                        }
+                    }
+                    FnDecl fn = fnDecls.get(id.name());
+                    if (fn != null) {
+                        TypeExpr ret = expandType(fn.returnType(), new LinkedHashSet<>(), c.span());
+                        if (c.args().size() == fn.params().size()) {
+                            Map<String, Expr> paramSubst = new LinkedHashMap<>();
+                            for (int i = 0; i < fn.params().size(); i++) {
+                                paramSubst.put(fn.params().get(i).name(), c.args().get(i));
+                            }
+                            ret = substituteExprParams(ret, paramSubst);
+                        }
+                        yield intervalForType(ret, env);
+                    }
                 }
                 yield Interval.top();
             }
@@ -1030,60 +1131,294 @@ public final class RefinementChecker {
 
     private enum Monotonicity { NON_DECREASING, NON_INCREASING, ARBITRARY }
 
-    private Map<String, Monotonicity> analyzeLoopMonotonicity(BlockExpr body) {
-        Map<String, Monotonicity> result = new LinkedHashMap<>();
-        Map<String, String> aliases = new LinkedHashMap<>();
-        if (body == null) return result;
-        collectLoopWrites(body, result, aliases);
-        return result;
+    private record LoopUpdate(Monotonicity monotonicity, BigInteger maxStep) {
+        static final LoopUpdate ARBITRARY = new LoopUpdate(Monotonicity.ARBITRARY, null);
+
+        static LoopUpdate inc(BigInteger step) {
+            return new LoopUpdate(Monotonicity.NON_DECREASING, step);
+        }
+
+        static LoopUpdate dec(BigInteger step) {
+            return new LoopUpdate(Monotonicity.NON_INCREASING, step);
+        }
+
+        static LoopUpdate sequence(LoopUpdate first, LoopUpdate second) {
+            if (first == null) return second;
+            if (second == null) return first;
+            if (first.monotonicity == second.monotonicity && first.monotonicity != Monotonicity.ARBITRARY) {
+                BigInteger summed = (first.maxStep != null && second.maxStep != null)
+                    ? first.maxStep.add(second.maxStep)
+                    : null;
+                return new LoopUpdate(first.monotonicity, summed);
+            }
+            return ARBITRARY;
+        }
+
+        static LoopUpdate branchJoin(LoopUpdate a, LoopUpdate b) {
+            if (a == null && b == null) return null;
+            if (a == null) {
+                return b.monotonicity == Monotonicity.ARBITRARY ? ARBITRARY : b;
+            }
+            if (b == null) {
+                return a.monotonicity == Monotonicity.ARBITRARY ? ARBITRARY : a;
+            }
+            if (a.monotonicity == b.monotonicity && a.monotonicity != Monotonicity.ARBITRARY) {
+                BigInteger max = (a.maxStep != null && b.maxStep != null)
+                    ? a.maxStep.max(b.maxStep)
+                    : null;
+                return new LoopUpdate(a.monotonicity, max);
+            }
+            return ARBITRARY;
+        }
+
+        LoopUpdate unboundedStep() {
+            return monotonicity == Monotonicity.ARBITRARY ? ARBITRARY : new LoopUpdate(monotonicity, null);
+        }
     }
 
-    private void collectLoopWrites(BlockExpr block, Map<String, Monotonicity> result, Map<String, String> aliases) {
+    private Map<String, LoopUpdate> analyzeLoopUpdates(BlockExpr body) {
+        if (body == null) return Map.of();
+        return analyzeBlockLoopUpdates(body, new LinkedHashMap<>(), new LinkedHashSet<>());
+    }
+
+    private void mergeSeq(Map<String, LoopUpdate> target, Map<String, LoopUpdate> delta) {
+        for (var e : delta.entrySet()) {
+            target.merge(e.getKey(), e.getValue(), LoopUpdate::sequence);
+        }
+    }
+
+    private Map<String, LoopUpdate> joinBranchUpdates(List<Map<String, LoopUpdate>> branches) {
+        Map<String, LoopUpdate> joined = new LinkedHashMap<>();
+        if (branches.isEmpty()) return joined;
+        Set<String> allKeys = new LinkedHashSet<>();
+        for (var br : branches) {
+            allKeys.addAll(br.keySet());
+        }
+        for (String key : allKeys) {
+            LoopUpdate acc = branches.get(0).get(key);
+            for (int i = 1; i < branches.size(); i++) {
+                acc = LoopUpdate.branchJoin(acc, branches.get(i).get(key));
+            }
+            if (acc != null) {
+                joined.put(key, acc);
+            }
+        }
+        return joined;
+    }
+
+    private void invalidateAliasesFor(String writtenVar, Map<String, String> aliases) {
+        aliases.remove(writtenVar);
+        aliases.entrySet().removeIf(e -> writtenVar.equals(e.getValue()));
+    }
+
+    private Map<String, LoopUpdate> analyzeBlockLoopUpdates(
+        BlockExpr block,
+        Map<String, String> incomingAliases,
+        Set<String> outerLocals
+    ) {
+        Map<String, LoopUpdate> updates = new LinkedHashMap<>();
+        if (block == null) return updates;
+        Map<String, String> aliases = new LinkedHashMap<>(incomingAliases);
+        Set<String> locals = new LinkedHashSet<>(outerLocals);
         for (var stmt : block.statements()) {
             switch (stmt) {
                 case ValStmt v -> {
-                    if (v.initializer() instanceof IdentExpr id) {
+                    mergeSeq(updates, analyzeExprLoopUpdates(v.initializer(), aliases, locals));
+                    locals.add(v.name());
+                    if (v.initializer() instanceof IdentExpr id && !locals.contains(id.name())) {
                         aliases.put(v.name(), aliases.getOrDefault(id.name(), id.name()));
+                    } else if (v.initializer() instanceof IdentExpr id && aliases.containsKey(id.name())) {
+                        aliases.put(v.name(), aliases.get(id.name()));
+                    } else {
+                        aliases.remove(v.name());
                     }
                 }
                 case LetStmt l -> {
-                    if (l.initializer() instanceof IdentExpr id) {
+                    mergeSeq(updates, analyzeExprLoopUpdates(l.initializer(), aliases, locals));
+                    locals.add(l.name());
+                    if (l.initializer() instanceof IdentExpr id && !locals.contains(id.name())) {
                         aliases.put(l.name(), aliases.getOrDefault(id.name(), id.name()));
+                    } else if (l.initializer() instanceof IdentExpr id && aliases.containsKey(id.name())) {
+                        aliases.put(l.name(), aliases.get(id.name()));
+                    } else {
+                        aliases.remove(l.name());
+                    }
+                }
+                case VarStmt v -> {
+                    mergeSeq(updates, analyzeExprLoopUpdates(v.initializer(), aliases, locals));
+                    locals.add(v.name());
+                    aliases.remove(v.name());
+                }
+                case TupleDestructureStmt td -> {
+                    mergeSeq(updates, analyzeExprLoopUpdates(td.initializer(), aliases, locals));
+                    for (String n : td.names()) {
+                        locals.add(n);
+                        aliases.remove(n);
                     }
                 }
                 case AssignStmt assign -> {
-                    Monotonicity m = classifyUpdate(assign.name(), assign.value(), aliases);
-                    result.merge(assign.name(), m, (a, b) -> a == b ? a : Monotonicity.ARBITRARY);
+                    mergeSeq(updates, analyzeExprLoopUpdates(assign.value(), aliases, locals));
+                    if (!locals.contains(assign.name())) {
+                        LoopUpdate u = classifyUpdate(assign.name(), assign.value(), aliases);
+                        updates.merge(assign.name(), u, LoopUpdate::sequence);
+                    }
+                    invalidateAliasesFor(assign.name(), aliases);
                 }
-                case ExprStmt es -> collectExprWrites(es.expr(), result, aliases);
+                case ReturnStmt r -> {
+                    if (r.value() != null) {
+                        mergeSeq(updates, analyzeExprLoopUpdates(r.value(), aliases, locals));
+                    }
+                }
+                case ExprStmt es -> {
+                    Map<String, LoopUpdate> exprUp = analyzeExprLoopUpdates(es.expr(), aliases, locals);
+                    mergeSeq(updates, exprUp);
+                    for (String written : exprUp.keySet()) {
+                        invalidateAliasesFor(written, aliases);
+                    }
+                }
                 default -> {}
             }
         }
         if (block.tailExpr() != null) {
-            collectExprWrites(block.tailExpr(), result, aliases);
+            mergeSeq(updates, analyzeExprLoopUpdates(block.tailExpr(), aliases, locals));
+        }
+        return updates;
+    }
+
+    private Map<String, LoopUpdate> analyzeExprLoopUpdates(
+        Expr expr,
+        Map<String, String> aliases,
+        Set<String> locals
+    ) {
+        Map<String, LoopUpdate> updates = new LinkedHashMap<>();
+        if (expr == null) return updates;
+        switch (expr) {
+            case IfExpr ifE -> {
+                mergeSeq(updates, analyzeExprLoopUpdates(ifE.condition(), aliases, locals));
+                Map<String, LoopUpdate> thenUp = analyzeBlockLoopUpdates(ifE.thenBranch(), aliases, locals);
+                Map<String, LoopUpdate> elseUp = ifE.elseBranch() instanceof BlockExpr eb
+                    ? analyzeBlockLoopUpdates(eb, aliases, locals)
+                    : (ifE.elseBranch() != null
+                        ? analyzeExprLoopUpdates(ifE.elseBranch(), aliases, locals)
+                        : Map.of());
+                mergeSeq(updates, joinBranchUpdates(List.of(thenUp, elseUp)));
+            }
+            case MatchExpr m -> {
+                mergeSeq(updates, analyzeExprLoopUpdates(m.scrutinee(), aliases, locals));
+                List<Map<String, LoopUpdate>> armUpdates = new ArrayList<>();
+                for (var arm : m.arms()) {
+                    Set<String> armLocals = new LinkedHashSet<>(locals);
+                    collectPatternLocals(arm.pattern(), armLocals);
+                    Map<String, LoopUpdate> armUp = arm.body() instanceof BlockExpr eb
+                        ? analyzeBlockLoopUpdates(eb, aliases, armLocals)
+                        : analyzeExprLoopUpdates(arm.body(), aliases, armLocals);
+                    armUpdates.add(armUp);
+                }
+                mergeSeq(updates, joinBranchUpdates(armUpdates));
+            }
+            case WhileExpr w -> {
+                Map<String, LoopUpdate> inner = analyzeExprLoopUpdates(w.condition(), aliases, locals);
+                mergeSeq(inner, analyzeBlockLoopUpdates(w.body(), aliases, locals));
+                // Nested loop may run arbitrarily many times per outer iteration: step is unbounded
+                for (var e : inner.entrySet()) {
+                    updates.merge(e.getKey(), e.getValue().unboundedStep(), LoopUpdate::sequence);
+                }
+            }
+            case ForExpr f -> {
+                mergeSeq(updates, analyzeExprLoopUpdates(f.iterable(), aliases, locals));
+                Set<String> loopLocals = new LinkedHashSet<>(locals);
+                loopLocals.add(f.varName());
+                Map<String, LoopUpdate> inner = analyzeBlockLoopUpdates(f.body(), aliases, loopLocals);
+                for (var e : inner.entrySet()) {
+                    updates.merge(e.getKey(), e.getValue().unboundedStep(), LoopUpdate::sequence);
+                }
+            }
+            case BlockExpr b -> mergeSeq(updates, analyzeBlockLoopUpdates(b, aliases, locals));
+            case ScopeExpr s -> mergeSeq(updates, analyzeBlockLoopUpdates(s.body(), aliases, locals));
+            case ForkExpr f -> {
+                Map<String, LoopUpdate> inner = analyzeBlockLoopUpdates(f.body(), aliases, locals);
+                for (String k : inner.keySet()) {
+                    updates.put(k, LoopUpdate.ARBITRARY);
+                }
+            }
+            case BinaryExpr b -> {
+                mergeSeq(updates, analyzeExprLoopUpdates(b.left(), aliases, locals));
+                mergeSeq(updates, analyzeExprLoopUpdates(b.right(), aliases, locals));
+            }
+            case UnaryExpr u -> mergeSeq(updates, analyzeExprLoopUpdates(u.operand(), aliases, locals));
+            case ParenExpr p -> mergeSeq(updates, analyzeExprLoopUpdates(p.inner(), aliases, locals));
+            case PropagateExpr p -> mergeSeq(updates, analyzeExprLoopUpdates(p.inner(), aliases, locals));
+            case ConsumeExpr c -> mergeSeq(updates, analyzeExprLoopUpdates(c.target(), aliases, locals));
+            case FieldAccessExpr fa -> mergeSeq(updates, analyzeExprLoopUpdates(fa.object(), aliases, locals));
+            case CallExpr c -> {
+                mergeSeq(updates, analyzeExprLoopUpdates(c.callee(), aliases, locals));
+                for (var a : c.args()) {
+                    mergeSeq(updates, analyzeExprLoopUpdates(a, aliases, locals));
+                }
+            }
+            case TupleExpr t -> {
+                for (var e : t.elements()) {
+                    mergeSeq(updates, analyzeExprLoopUpdates(e, aliases, locals));
+                }
+            }
+            case ConstructorExpr c -> {
+                for (var f : c.fields()) {
+                    mergeSeq(updates, analyzeExprLoopUpdates(f.value(), aliases, locals));
+                }
+            }
+            default -> {}
+        }
+        return updates;
+    }
+
+    private void collectPatternLocals(Pattern pattern, Set<String> out) {
+        if (pattern == null) return;
+        switch (pattern) {
+            case BindingPattern bp -> out.add(bp.name());
+            case ConstructorPattern cp -> {
+                for (var f : cp.fields()) {
+                    if (f.pattern() != null) {
+                        collectPatternLocals(f.pattern(), out);
+                    } else if (f.name() != null) {
+                        out.add(f.name());
+                    }
+                }
+            }
+            default -> {}
         }
     }
 
-    private void collectExprWrites(Expr expr, Map<String, Monotonicity> result, Map<String, String> aliases) {
-        if (expr instanceof IfExpr ifE) {
-            collectLoopWrites(ifE.thenBranch(), result, aliases);
-            if (ifE.elseBranch() instanceof BlockExpr eb) collectLoopWrites(eb, result, aliases);
-            else if (ifE.elseBranch() != null) collectExprWrites(ifE.elseBranch(), result, aliases);
-        } else if (expr instanceof BlockExpr b) {
-            collectLoopWrites(b, result, aliases);
-        }
-    }
-
-    private Monotonicity classifyUpdate(String varName, Expr rhs, Map<String, String> aliases) {
-        if (rhs instanceof BinaryExpr b && b.left() instanceof IdentExpr id) {
-            String lhsRoot = aliases.getOrDefault(id.name(), id.name());
-            if (lhsRoot.equals(varName) && b.right() instanceof LiteralExpr lit && lit.value() instanceof Number n) {
-                long delta = n.longValue();
-                if (b.op() == BinaryExpr.BinaryOp.ADD && delta >= 0) return Monotonicity.NON_DECREASING;
-                if (b.op() == BinaryExpr.BinaryOp.SUB && delta >= 0) return Monotonicity.NON_INCREASING;
+    private LoopUpdate classifyUpdate(String varName, Expr rhs, Map<String, String> aliases) {
+        Expr unwrapped = rhs;
+        while (unwrapped instanceof ParenExpr p) unwrapped = p.inner();
+        if (unwrapped instanceof BinaryExpr b) {
+            Expr left = b.left();
+            Expr right = b.right();
+            while (left instanceof ParenExpr p) left = p.inner();
+            while (right instanceof ParenExpr p) right = p.inner();
+            if (left instanceof IdentExpr id && right instanceof LiteralExpr lit && lit.value() instanceof Number n) {
+                String lhsRoot = aliases.getOrDefault(id.name(), id.name());
+                if (lhsRoot.equals(varName)) {
+                    BigInteger delta = BigInteger.valueOf(n.longValue());
+                    if (b.op() == BinaryExpr.BinaryOp.ADD && delta.signum() >= 0) {
+                        return LoopUpdate.inc(delta);
+                    }
+                    if (b.op() == BinaryExpr.BinaryOp.SUB && delta.signum() >= 0) {
+                        return LoopUpdate.dec(delta);
+                    }
+                }
+            } else if (b.op() == BinaryExpr.BinaryOp.ADD
+                && right instanceof IdentExpr id && left instanceof LiteralExpr lit && lit.value() instanceof Number n) {
+                String rhsRoot = aliases.getOrDefault(id.name(), id.name());
+                if (rhsRoot.equals(varName)) {
+                    BigInteger delta = BigInteger.valueOf(n.longValue());
+                    if (delta.signum() >= 0) {
+                        return LoopUpdate.inc(delta);
+                    }
+                }
             }
         }
-        return Monotonicity.ARBITRARY;
+        return LoopUpdate.ARBITRARY;
     }
 
     private String baseTypeName(TypeExpr t) {
@@ -1138,19 +1473,34 @@ public final class RefinementChecker {
         if (block == null) return false;
         for (var st : block.statements()) {
             if (st instanceof ReturnStmt) return true;
+            if (st instanceof ExprStmt es && exprAlwaysReturns(es.expr())) return true;
         }
         return block.tailExpr() != null && exprAlwaysReturns(block.tailExpr());
     }
 
     private boolean exprAlwaysReturns(Expr expr) {
+        if (expr == null) return false;
         return switch (expr) {
             case BlockExpr b -> blockAlwaysReturns(b);
+            case ScopeExpr s -> blockAlwaysReturns(s.body());
             case IfExpr i -> i.elseBranch() != null
                 && blockAlwaysReturns(i.thenBranch())
                 && exprAlwaysReturns(i.elseBranch());
+            case MatchExpr m -> !m.arms().isEmpty()
+                && m.arms().stream().allMatch(arm -> exprAlwaysReturns(arm.body()));
+            case ParenExpr p -> exprAlwaysReturns(p.inner());
             default -> false;
         };
     }
+
+    private record SavedBinding(
+        TypeExpr type,
+        Interval interval,
+        boolean mutable,
+        Integer varClass
+    ) {}
+
+    private int egraphVersionCounter = 0;
 
     private final class RefinementEnv {
         final Map<String, TypeExpr> types = new LinkedHashMap<>();
@@ -1184,21 +1534,92 @@ public final class RefinementChecker {
             this.diff = other.diff.copy();
         }
 
-        void joinFrom(RefinementEnv a, RefinementEnv b) {
-            for (var key : new LinkedHashSet<>(this.intervals.keySet())) {
-                Interval ia = a.intervals.getOrDefault(key, Interval.top());
-                Interval ib = b.intervals.getOrDefault(key, Interval.top());
-                this.intervals.put(key, ia.join(ib));
+        boolean hasBinding(String name) {
+            return types.containsKey(name) || intervals.containsKey(name) || varClasses.containsKey(name);
+        }
+
+        SavedBinding snapshotBinding(String name) {
+            return new SavedBinding(
+                types.get(name),
+                intervals.get(name),
+                mutableVars.contains(name),
+                varClasses.get(name)
+            );
+        }
+
+        void restoreBinding(String name, SavedBinding saved) {
+            if (saved.type() != null) {
+                types.put(name, saved.type());
+            } else {
+                types.remove(name);
             }
-            this.diff = a.diff.join(b.diff);
+            if (saved.interval() != null) {
+                intervals.put(name, saved.interval());
+                diff.assignInterval(name, saved.interval());
+            } else {
+                intervals.remove(name);
+            }
+            if (saved.mutable()) {
+                mutableVars.add(name);
+            } else {
+                mutableVars.remove(name);
+            }
+            if (saved.varClass() != null) {
+                varClasses.put(name, saved.varClass());
+            } else {
+                varClasses.remove(name);
+            }
+        }
+
+        void removeLocalBinding(String name) {
+            types.remove(name);
+            intervals.remove(name);
+            mutableVars.remove(name);
+            varClasses.remove(name);
+        }
+
+        void invalidateEClass(String name) {
+            varClasses.put(name, egraph.addVar(name + "$v" + (++egraphVersionCounter)));
+        }
+
+        void joinFrom(RefinementEnv a, RefinementEnv b) {
+            joinAll(List.of(a, b));
+        }
+
+        void joinAll(List<RefinementEnv> branches) {
+            if (branches == null || branches.isEmpty()) return;
+            for (var key : new LinkedHashSet<>(this.intervals.keySet())) {
+                Interval prevInterval = this.intervals.get(key);
+                Integer prevClass = this.varClasses.get(key);
+                Interval joined = Interval.empty();
+                boolean mutated = false;
+                for (RefinementEnv br : branches) {
+                    Interval bi = br.intervals.getOrDefault(key, Interval.top());
+                    joined = joined.join(bi);
+                    if (!Objects.equals(prevInterval, bi) || !Objects.equals(prevClass, br.varClasses.get(key))) {
+                        mutated = true;
+                    }
+                }
+                this.intervals.put(key, joined);
+                if (mutated) {
+                    invalidateEClass(key);
+                }
+            }
+            IntervalDomain joinedDiff = branches.get(0).diff.copy();
+            for (int i = 1; i < branches.size(); i++) {
+                joinedDiff = joinedDiff.join(branches.get(i).diff);
+            }
+            this.diff = joinedDiff;
         }
 
         void bind(String name, TypeExpr type, Interval interval, boolean isMutable) {
             if (type != null) types.put(name, type);
+            else types.remove(name);
             Interval effective = interval != null ? interval : Interval.top();
             intervals.put(name, effective);
             if (isMutable) mutableVars.add(name);
-            varClasses.put(name, egraph.addVar(name));
+            else mutableVars.remove(name);
+            varClasses.put(name, egraph.addVar(name + "$b" + (++egraphVersionCounter)));
             diff.assignInterval(name, effective);
             if (type instanceof RangeTypeExpr range) {
                 if (range.lowerBound() instanceof IdentExpr loId) {
