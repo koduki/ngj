@@ -3935,4 +3935,395 @@ class CodexRegressionTest {
         assertEquals(1, code, "Double charge via aliases destructured from block-valued tuple must fail with NGJ-PROTO-004: " + stdout);
         assertTrue(stdout.contains("NGJ-PROTO-004"), "Expected NGJ-PROTO-004: " + stdout);
     }
+
+    @Test
+    void ordinaryFunctionReturningMustResolveProtocolAbandonedIsRejected() throws Exception {
+        Path boundFile = tempDir.resolve("proto_fn_return_abandon.ngj");
+        Files.writeString(boundFile, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn make() -> PaymentFlow<Start> effects() {
+                return PaymentFlow.start();
+            }
+
+            public fn bad() -> Unit effects(PaymentWrite) {
+                val p = make();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out1 = new ByteArrayOutputStream();
+        ByteArrayOutputStream err1 = new ByteArrayOutputStream();
+        int code1 = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", boundFile.toString()},
+            new PrintStream(out1, true, StandardCharsets.UTF_8),
+            new PrintStream(err1, true, StandardCharsets.UTF_8)
+        );
+        String stdout1 = out1.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code1, "Abandoning @must_resolve token returned by ordinary function must fail with NGJ-PROTO-002: " + stdout1);
+        assertTrue(stdout1.contains("NGJ-PROTO-002"), "Expected NGJ-PROTO-002: " + stdout1);
+
+        Path discardedFile = tempDir.resolve("proto_fn_return_discard.ngj");
+        Files.writeString(discardedFile, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn make() -> PaymentFlow<Start> effects() {
+                return PaymentFlow.start();
+            }
+
+            public fn badDiscard() -> Unit effects(PaymentWrite) {
+                make();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out2 = new ByteArrayOutputStream();
+        ByteArrayOutputStream err2 = new ByteArrayOutputStream();
+        int code2 = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", discardedFile.toString()},
+            new PrintStream(out2, true, StandardCharsets.UTF_8),
+            new PrintStream(err2, true, StandardCharsets.UTF_8)
+        );
+        String stdout2 = out2.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code2, "Discarding @must_resolve token returned by ordinary function must fail with NGJ-PROTO-002: " + stdout2);
+        assertTrue(stdout2.contains("NGJ-PROTO-002"), "Expected NGJ-PROTO-002: " + stdout2);
+    }
+
+    @Test
+    void ordinaryFunctionReturningProtocolTupleAbandonedIsRejected() throws Exception {
+        Path file = tempDir.resolve("proto_fn_return_tuple_abandon.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn makePair() -> (PaymentFlow<Start>, Int) effects() {
+                return (PaymentFlow.start(), 0);
+            }
+
+            public fn bad() -> Unit effects(PaymentWrite) {
+                val pair = makePair();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Abandoning tuple with @must_resolve token returned by function must fail with NGJ-PROTO-002: " + stdout);
+        assertTrue(stdout.contains("NGJ-PROTO-002"), "Expected NGJ-PROTO-002: " + stdout);
+    }
+
+    @Test
+    void ordinaryFunctionReturningProtocolResolvedCleanlyPasses() throws Exception {
+        Path file = tempDir.resolve("proto_fn_return_ok.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn make() -> PaymentFlow<Start> effects() {
+                return PaymentFlow.start();
+            }
+
+            public fn makePair() -> (PaymentFlow<Start>, Int) effects() {
+                return (PaymentFlow.start(), 0);
+            }
+
+            public fn makeDone() -> PaymentFlow<Done> effects(PaymentWrite) {
+                val p = PaymentFlow.start();
+                return p.charge();
+            }
+
+            public fn ok() -> Unit effects(PaymentWrite) {
+                val p = make();
+                val d1 = p.charge();
+                val (tok, n: Int) = makePair();
+                val d2 = tok.charge();
+                val d3 = makeDone();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "Resolving tokens returned from ordinary functions (scalar, tuple, final) must pass: " + stdout);
+    }
+
+    @Test
+    void tupleParameterMustResolveProtocolAbandonedIsRejected() throws Exception {
+        Path file = tempDir.resolve("proto_tuple_param_abandon.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn bad(pair: (PaymentFlow<Start>, Int)) -> Unit effects(PaymentWrite) {
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Abandoning @must_resolve protocol token inside tuple parameter must fail with NGJ-PROTO-002: " + stdout);
+        assertTrue(stdout.contains("NGJ-PROTO-002"), "Expected NGJ-PROTO-002: " + stdout);
+    }
+
+    @Test
+    void nestedAliasedTupleParameterMustResolveProtocolAbandonedIsRejected() throws Exception {
+        Path file = tempDir.resolve("proto_nested_alias_tuple_param_abandon.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public type Pay = PaymentFlow<Start>;
+            public type Nested = ((Pay, Int), String);
+
+            public fn bad(x: Nested) -> Unit effects(PaymentWrite) {
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Abandoning @must_resolve protocol token in nested aliased tuple parameter must fail with NGJ-PROTO-002: " + stdout);
+        assertTrue(stdout.contains("NGJ-PROTO-002"), "Expected NGJ-PROTO-002: " + stdout);
+    }
+
+    @Test
+    void tupleParameterMustResolveProtocolResolvedCleanlyPasses() throws Exception {
+        Path file = tempDir.resolve("proto_tuple_param_ok.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public type Pay = PaymentFlow<Start>;
+            public type Nested = ((Pay, Int), String);
+
+            public fn ok(pair: (PaymentFlow<Start>, Int)) -> Unit effects(PaymentWrite) {
+                val (tok, n: Int) = pair;
+                val d = tok.charge();
+                return ();
+            }
+
+            public fn okNested(x: Nested) -> Unit effects(PaymentWrite) {
+                val (inner, s: String) = x;
+                val (tok, n: Int) = inner;
+                val d = tok.charge();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(0, code, "Resolving tuple and nested aliased tuple protocol parameters must pass: " + stdout);
+    }
+
+    @Test
+    void callbackRecordHelperAndPropagateMustResolveProtocolTracked() throws Exception {
+        Path cbFile = tempDir.resolve("proto_cb_abandon.ngj");
+        Files.writeString(cbFile, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn badCb(maker: () -> PaymentFlow<Start>) -> Unit effects(PaymentWrite) {
+                val p = maker();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream cbOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream cbErr = new ByteArrayOutputStream();
+        int cbCode = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", cbFile.toString()},
+            new PrintStream(cbOut, true, StandardCharsets.UTF_8),
+            new PrintStream(cbErr, true, StandardCharsets.UTF_8)
+        );
+        String cbStdout = cbOut.toString(StandardCharsets.UTF_8);
+        assertEquals(1, cbCode, "Abandoning @must_resolve token returned by callback must fail with NGJ-PROTO-002: " + cbStdout);
+        assertTrue(cbStdout.contains("NGJ-PROTO-002"), "Expected NGJ-PROTO-002: " + cbStdout);
+
+        Path recAbandonFile = tempDir.resolve("proto_rec_param_abandon.ngj");
+        Files.writeString(recAbandonFile, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public record Wrap(tok: PaymentFlow<Start>);
+
+            public fn badRec(w: Wrap) -> Unit effects(PaymentWrite) {
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream recOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream recErr = new ByteArrayOutputStream();
+        int recCode = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", recAbandonFile.toString()},
+            new PrintStream(recOut, true, StandardCharsets.UTF_8),
+            new PrintStream(recErr, true, StandardCharsets.UTF_8)
+        );
+        String recStdout = recOut.toString(StandardCharsets.UTF_8);
+        assertEquals(1, recCode, "Abandoning @must_resolve token inside record parameter must fail with NGJ-PROTO-002: " + recStdout);
+        assertTrue(recStdout.contains("NGJ-PROTO-002"), "Expected NGJ-PROTO-002: " + recStdout);
+
+        Path helperDoubleFile = tempDir.resolve("proto_helper_consume_double.ngj");
+        Files.writeString(helperDoubleFile, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn finish(p: PaymentFlow<Start>) -> Unit effects(PaymentWrite) {
+                val d = p.charge();
+                return ();
+            }
+
+            public fn badDouble() -> Unit effects(PaymentWrite) {
+                val a = PaymentFlow.start();
+                finish(a);
+                val d = a.charge();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream hdOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream hdErr = new ByteArrayOutputStream();
+        int hdCode = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", helperDoubleFile.toString()},
+            new PrintStream(hdOut, true, StandardCharsets.UTF_8),
+            new PrintStream(hdErr, true, StandardCharsets.UTF_8)
+        );
+        String hdStdout = hdOut.toString(StandardCharsets.UTF_8);
+        assertEquals(1, hdCode, "Using protocol token after passing it to finish(a) must fail with NGJ-PROTO-004: " + hdStdout);
+        assertTrue(hdStdout.contains("NGJ-PROTO-004"), "Expected NGJ-PROTO-004: " + hdStdout);
+
+        Path propFile = tempDir.resolve("proto_propagate_unwrap.ngj");
+        Files.writeString(propFile, """
+            package test.codex;
+
+            @must_resolve
+            protocol PaymentFlow {
+                initial Start;
+                states Start, Done;
+                final Done;
+                transition charge(Start) -> Done effects(PaymentWrite);
+            }
+
+            public fn openOrFail() -> Result<PaymentFlow<Start>, String> effects() {
+                return Ok(PaymentFlow.start());
+            }
+
+            public fn badProp() -> Result<Unit, String> effects(PaymentWrite) {
+                val tok = openOrFail()?;
+                return Ok(());
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream propOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream propErr = new ByteArrayOutputStream();
+        int propCode = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", propFile.toString()},
+            new PrintStream(propOut, true, StandardCharsets.UTF_8),
+            new PrintStream(propErr, true, StandardCharsets.UTF_8)
+        );
+        String propStdout = propOut.toString(StandardCharsets.UTF_8);
+        assertEquals(1, propCode, "Abandoning @must_resolve token unwrapped via openOrFail()? must fail with NGJ-PROTO-002: " + propStdout);
+        assertTrue(propStdout.contains("NGJ-PROTO-002"), "Expected NGJ-PROTO-002: " + propStdout);
+    }
 }

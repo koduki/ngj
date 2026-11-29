@@ -1,6 +1,7 @@
 package ngj.codegen;
 
 import ngj.ast.*;
+import ngj.typechecker.TypeNormalizer;
 
 import java.lang.classfile.*;
 import java.lang.classfile.attribute.*;
@@ -61,6 +62,7 @@ public final class Java25CodeGenerator {
     private final Map<String, EnumDecl> enums = new HashMap<>();
     private final Map<String, FnDecl> functions = new HashMap<>();
     private final Map<String, TypeAliasDecl> typeAliases = new HashMap<>();
+    private TypeNormalizer typeNormalizer = TypeNormalizer.ofAliases(Map.of());
     private final List<PendingLambda> pendingLambdas = new ArrayList<>();
     private final List<PendingFork> pendingForks = new ArrayList<>();
     private int lambdaCounter = 0;
@@ -85,8 +87,18 @@ public final class Java25CodeGenerator {
         String typeName,
         int outerSlot,
         String taskInnerType,
-        String resultOkType
+        String resultOkType,
+        String fnReturnType
     ) {}
+
+    private static final class UncheckedCodeGenException extends RuntimeException {
+        private final CodeGenException checked;
+
+        private UncheckedCodeGenException(CodeGenException checked) {
+            super(checked.getMessage(), checked);
+            this.checked = checked;
+        }
+    }
 
     public List<Path> generate(CompilationUnit unit) throws CodeGenException {
         currentModule = unit.modulePath();
@@ -107,6 +119,7 @@ public final class Java25CodeGenerator {
                 }
             }
         }
+        typeNormalizer = new TypeNormalizer(typeAliases, records, datas, enums);
         var outputs = new ArrayList<Path>();
         
         try {
@@ -154,6 +167,10 @@ public final class Java25CodeGenerator {
             }
             
             return outputs;
+        } catch (CodeGenException e) {
+            throw e;
+        } catch (UncheckedCodeGenException e) {
+            throw e.checked;
         } catch (Exception e) {
             throw new CodeGenException("Code generation failed: " + e.getMessage(), e);
         }
@@ -186,7 +203,7 @@ public final class Java25CodeGenerator {
         };
     }
     
-    private byte[] generateFunction(FnDecl fn) {
+    private byte[] generateFunction(FnDecl fn) throws CodeGenException {
         var className = currentModule.replace('.', '/') + "/" + fn.name() + "$Fn";
         var classDesc = ClassDesc.ofInternalName(className);
         pendingLambdas.clear();
@@ -194,53 +211,57 @@ public final class Java25CodeGenerator {
         lambdaCounter = 0;
         forkCounter = 0;
         
-        return ClassFile.of().build(classDesc, classBuilder -> {
-            classBuilder.withVersion(CLASS_FILE_VERSION, 0);
-            classBuilder.withFlags(ACC_PUBLIC | ACC_FINAL);
-            classBuilder.withSuperclass(ConstantDescs.CD_Object);
-            
-            var methodDesc = buildMethodDescriptor(fn);
-            classBuilder.withMethod("invoke", methodDesc, ACC_PUBLIC | ACC_STATIC, mb -> {
-                mb.withCode(codeBuilder -> {
-                    var ctx = new CodeGenContext(codeBuilder, fn, classDesc);
-                    generateBlock(ctx, fn.body());
-                    
-                    if (!ctx.hasReturn) {
-                        var retType = getTypeName(fn.returnType());
-                        switch (retType) {
-                            case "Unit" -> codeBuilder.return_();
-                            case "Int", "Bool" -> codeBuilder.ireturn();
-                            case "Long" -> codeBuilder.lreturn();
-                            default -> codeBuilder.areturn();
-                        }
-                    }
-                });
-            });
-
-            // Emit any synthetic lambda and fork task methods collected during generation
-            int lambdaIdx = 0;
-            int forkIdx = 0;
-            while (lambdaIdx < pendingLambdas.size() || forkIdx < pendingForks.size()) {
-                while (lambdaIdx < pendingLambdas.size()) {
-                    emitPendingLambda(classBuilder, classDesc, pendingLambdas.get(lambdaIdx++));
-                }
-                while (forkIdx < pendingForks.size()) {
-                    emitPendingFork(classBuilder, classDesc, pendingForks.get(forkIdx++));
-                }
-            }
-            
-            if (fn.params().isEmpty() && getTypeName(fn.returnType()).equals("Int")) {
-                var mainDesc = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String.arrayType());
-                classBuilder.withMethod("main", mainDesc, ACC_PUBLIC | ACC_STATIC, mb -> {
+        try {
+            return ClassFile.of().build(classDesc, classBuilder -> {
+                classBuilder.withVersion(CLASS_FILE_VERSION, 0);
+                classBuilder.withFlags(ACC_PUBLIC | ACC_FINAL);
+                classBuilder.withSuperclass(ConstantDescs.CD_Object);
+                
+                var methodDesc = buildMethodDescriptor(fn);
+                classBuilder.withMethod("invoke", methodDesc, ACC_PUBLIC | ACC_STATIC, mb -> {
                     mb.withCode(codeBuilder -> {
-                        codeBuilder.invokestatic(classDesc, "invoke", methodDesc);
-                        codeBuilder.invokestatic(ClassDesc.of("java.lang.System"), "exit", 
-                            MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int));
-                        codeBuilder.return_();
+                        var ctx = new CodeGenContext(codeBuilder, fn, classDesc);
+                        generateBlock(ctx, fn.body());
+                        
+                        if (!ctx.hasReturn) {
+                            var retType = getTypeName(fn.returnType());
+                            switch (retType) {
+                                case "Unit" -> codeBuilder.return_();
+                                case "Int", "Bool" -> codeBuilder.ireturn();
+                                case "Long" -> codeBuilder.lreturn();
+                                default -> codeBuilder.areturn();
+                            }
+                        }
                     });
                 });
-            }
-        });
+
+                // Emit any synthetic lambda and fork task methods collected during generation
+                int lambdaIdx = 0;
+                int forkIdx = 0;
+                while (lambdaIdx < pendingLambdas.size() || forkIdx < pendingForks.size()) {
+                    while (lambdaIdx < pendingLambdas.size()) {
+                        emitPendingLambda(classBuilder, classDesc, pendingLambdas.get(lambdaIdx++));
+                    }
+                    while (forkIdx < pendingForks.size()) {
+                        emitPendingFork(classBuilder, classDesc, pendingForks.get(forkIdx++));
+                    }
+                }
+                
+                if (fn.params().isEmpty() && getTypeName(fn.returnType()).equals("Int")) {
+                    var mainDesc = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_String.arrayType());
+                    classBuilder.withMethod("main", mainDesc, ACC_PUBLIC | ACC_STATIC, mb -> {
+                        mb.withCode(codeBuilder -> {
+                            codeBuilder.invokestatic(classDesc, "invoke", methodDesc);
+                            codeBuilder.invokestatic(ClassDesc.of("java.lang.System"), "exit", 
+                                MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_int));
+                            codeBuilder.return_();
+                        });
+                    });
+                }
+            });
+        } catch (UncheckedCodeGenException e) {
+            throw e.checked;
+        }
     }
 
     private void emitPendingLambda(ClassBuilder classBuilder, ClassDesc classDesc, PendingLambda pl) {
@@ -249,6 +270,15 @@ public final class Java25CodeGenerator {
                 var lCtx = new CodeGenContext(codeBuilder, null, classDesc);
                 for (var cap : pl.captures()) {
                     lCtx.allocateLocal(cap.name(), cap.typeName());
+                    if (cap.taskInnerType() != null) {
+                        lCtx.taskInnerTypes.put(cap.name(), cap.taskInnerType());
+                    }
+                    if (cap.resultOkType() != null) {
+                        lCtx.resultOkTypes.put(cap.name(), cap.resultOkType());
+                    }
+                    if (cap.fnReturnType() != null) {
+                        lCtx.fnReturnTypes.put(cap.name(), cap.fnReturnType());
+                    }
                 }
                 List<Integer> rawParamSlots = new ArrayList<>();
                 for (int pi = 0; pi < pl.lambda().params().size(); pi++) {
@@ -256,15 +286,23 @@ public final class Java25CodeGenerator {
                 }
                 for (int pi = 0; pi < pl.lambda().params().size(); pi++) {
                     var p = pl.lambda().params().get(pi);
-                    String pType = getTypeName(p.type());
+                    String pType = p.type() != null ? getTypeName(p.type()) : "Object";
                     if (pType.equals("Int") || pType.equals("Bool") || pType.equals("Long")) {
                         codeBuilder.aload(rawParamSlots.get(pi));
                         unboxIfNeeded(lCtx, pType);
                         int pSlot = lCtx.allocateLocal(p.name(), pType);
                         storeSlot(codeBuilder, pSlot, pType);
+                    } else if (!pType.equals("Object") && !pType.equals("Unit")) {
+                        codeBuilder.aload(rawParamSlots.get(pi));
+                        unboxIfNeeded(lCtx, pType);
+                        int pSlot = lCtx.allocateLocal(p.name(), pType);
+                        codeBuilder.astore(pSlot);
                     } else {
                         lCtx.locals.put(p.name(), rawParamSlots.get(pi));
                         lCtx.localTypes.put(p.name(), pType);
+                    }
+                    if (p.type() != null && typeNormalizer.resolve(p.type()) instanceof FunctionTypeExpr fnType) {
+                        lCtx.fnReturnTypes.put(p.name(), getTypeName(fnType.returnType()));
                     }
                 }
                 generateBlock(lCtx, pl.lambda().body());
@@ -302,6 +340,9 @@ public final class Java25CodeGenerator {
                     if (cap.resultOkType() != null) {
                         fCtx.resultOkTypes.put(cap.name(), cap.resultOkType());
                     }
+                    if (cap.fnReturnType() != null) {
+                        fCtx.fnReturnTypes.put(cap.name(), cap.fnReturnType());
+                    }
                 }
                 generateBlock(fCtx, pf.fork().body());
                 if (!fCtx.hasReturn) {
@@ -325,51 +366,8 @@ public final class Java25CodeGenerator {
         return MethodTypeDesc.of(returnType, paramTypes);
     }
     
-    private TypeExpr resolveTypeAlias(TypeExpr type) {
-        Set<String> visited = new HashSet<>();
-        TypeExpr current = type;
-        while (current != null) {
-            if (current instanceof SimpleTypeExpr simple && typeAliases.containsKey(simple.name())) {
-                if (!visited.add(simple.name())) {
-                    break;
-                }
-                current = typeAliases.get(simple.name()).targetType();
-            } else if (current instanceof GenericTypeExpr generic && typeAliases.containsKey(generic.name())) {
-                if (!visited.add(generic.name())) {
-                    break;
-                }
-                TypeAliasDecl alias = typeAliases.get(generic.name());
-                Map<String, TypeExpr> subst = new HashMap<>();
-                for (int i = 0; i < Math.min(alias.typeParams().size(), generic.typeArgs().size()); i++) {
-                    subst.put(alias.typeParams().get(i), generic.typeArgs().get(i));
-                }
-                current = substituteTypeParams(alias.targetType(), subst);
-            } else {
-                break;
-            }
-        }
-        return current;
-    }
-
-    private TypeExpr substituteTypeParams(TypeExpr type, Map<String, TypeExpr> subst) {
-        if (type == null || subst.isEmpty()) return type;
-        return switch (type) {
-            case SimpleTypeExpr s -> subst.getOrDefault(s.name(), s);
-            case GenericTypeExpr g -> new GenericTypeExpr(
-                g.name(),
-                g.typeArgs().stream().map(a -> substituteTypeParams(a, subst)).toList(),
-                g.span()
-            );
-            case CapabilityTypeExpr c -> new CapabilityTypeExpr(c.mode(), substituteTypeParams(c.inner(), subst), c.span());
-            case RefinedTypeExpr r -> new RefinedTypeExpr(r.binderName(), substituteTypeParams(r.baseType(), subst), r.predicate(), r.span());
-            case RangeTypeExpr r -> new RangeTypeExpr(substituteTypeParams(r.baseType(), subst), r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
-            case TupleTypeExpr t -> new TupleTypeExpr(t.elements().stream().map(e -> substituteTypeParams(e, subst)).toList(), t.span());
-            default -> type;
-        };
-    }
-
     private ClassDesc typeToClassDesc(TypeExpr type) {
-        TypeExpr resolved = resolveTypeAlias(type);
+        TypeExpr resolved = typeNormalizer.resolve(type);
         return switch (resolved) {
             case SimpleTypeExpr simple -> switch (simple.name()) {
                 case "Int" -> ConstantDescs.CD_int;
@@ -407,7 +405,12 @@ public final class Java25CodeGenerator {
             case CaptureSetTypeExpr _ -> ConstantDescs.CD_Object;
             case RefinedTypeExpr ref -> typeToClassDesc(ref.baseType());
             case RangeTypeExpr rng -> typeToClassDesc(rng.baseType());
-            case FunctionTypeExpr _ -> ClassDesc.of("java.util.function.Function");
+            case FunctionTypeExpr fnType -> switch (fnType.paramTypes().size()) {
+                case 0 -> ClassDesc.of("java.util.function.Supplier");
+                case 1 -> ClassDesc.of("java.util.function.Function");
+                case 2 -> ClassDesc.of("java.util.function.BiFunction");
+                default -> ConstantDescs.CD_Object;
+            };
             case TupleTypeExpr _ -> ClassDesc.of("java.util.List");
         };
     }
@@ -459,6 +462,9 @@ public final class Java25CodeGenerator {
                         default -> {
                             if (functions.containsKey(name)) {
                                 yield getTypeName(functions.get(name).returnType());
+                            }
+                            if (ctx.fnReturnTypes.containsKey(name)) {
+                                yield ctx.fnReturnTypes.get(name);
                             }
                             if (records.containsKey(name) || datas.containsKey(name)) {
                                 yield name;
@@ -550,7 +556,14 @@ public final class Java25CodeGenerator {
                 }
                 yield fallback;
             }
-            default -> "Object";
+            case ConstructorExpr c -> (records.containsKey(c.typePath()) || datas.containsKey(c.typePath())) ? c.typePath() : "Object";
+            case LambdaExpr lambda -> switch (lambda.params().size()) {
+                case 0 -> "Supplier";
+                case 1 -> "Function";
+                case 2 -> "BiFunction";
+                default -> "Object";
+            };
+            case WhileExpr _, ForExpr _, HoleExpr _ -> "Object";
         };
     }
     
@@ -570,8 +583,9 @@ public final class Java25CodeGenerator {
     private void recordBindingWrappedMetadata(CodeGenContext ctx, String name, TypeExpr explicitType, Expr initializer) {
         ctx.taskInnerTypes.remove(name);
         ctx.resultOkTypes.remove(name);
+        ctx.fnReturnTypes.remove(name);
         if (explicitType != null) {
-            TypeExpr resolved = resolveTypeAlias(explicitType);
+            TypeExpr resolved = typeNormalizer.resolve(explicitType);
             if (resolved instanceof GenericTypeExpr gen && !gen.typeArgs().isEmpty()) {
                 if (gen.name().equals("Task")) {
                     ctx.taskInnerTypes.put(name, getTypeName(gen.typeArgs().get(0)));
@@ -582,6 +596,10 @@ public final class Java25CodeGenerator {
                     return;
                 }
             }
+            if (resolved instanceof FunctionTypeExpr fnType) {
+                ctx.fnReturnTypes.put(name, getTypeName(fnType.returnType()));
+                return;
+            }
         }
         Expr unwrapped = initializer;
         while (unwrapped instanceof ParenExpr p) unwrapped = p.inner();
@@ -589,10 +607,16 @@ public final class Java25CodeGenerator {
             ctx.taskInnerTypes.put(name, inferBlockValueType(ctx, fork.body()));
         } else if (unwrapped instanceof ScopeExpr scope) {
             ctx.resultOkTypes.put(name, inferScopeOkType(ctx, scope));
+        } else if (unwrapped instanceof LambdaExpr lam) {
+            ctx.fnReturnTypes.put(name, inferLambdaReturnType(ctx, lam));
         } else if (unwrapped instanceof CallExpr call) {
             String inner = inferWrappedInnerType(ctx, call, "Ok");
             if (!inner.equals("Object")) {
                 ctx.resultOkTypes.put(name, inner);
+            }
+            if (call.callee() instanceof IdentExpr id && functions.containsKey(id.name())
+                && typeNormalizer.resolve(functions.get(id.name()).returnType()) instanceof FunctionTypeExpr fnType) {
+                ctx.fnReturnTypes.put(name, getTypeName(fnType.returnType()));
             }
         } else if (unwrapped instanceof IdentExpr id) {
             if (ctx.taskInnerTypes.containsKey(id.name())) {
@@ -600,6 +624,9 @@ public final class Java25CodeGenerator {
             }
             if (ctx.resultOkTypes.containsKey(id.name())) {
                 ctx.resultOkTypes.put(name, ctx.resultOkTypes.get(id.name()));
+            }
+            if (ctx.fnReturnTypes.containsKey(id.name())) {
+                ctx.fnReturnTypes.put(name, ctx.fnReturnTypes.get(id.name()));
             }
         }
     }
@@ -929,6 +956,31 @@ public final class Java25CodeGenerator {
         if (ctx.ownerClass == null) {
             throw new IllegalStateException("Lambda outside function context");
         }
+        int paramCount = lambda.params().size();
+        ClassDesc targetInterface;
+        String samName;
+        MethodTypeDesc samType;
+        switch (paramCount) {
+            case 0 -> {
+                targetInterface = ClassDesc.of("java.util.function.Supplier");
+                samName = "get";
+                samType = MethodTypeDesc.of(ConstantDescs.CD_Object);
+            }
+            case 1 -> {
+                targetInterface = ClassDesc.of("java.util.function.Function");
+                samName = "apply";
+                samType = MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object);
+            }
+            case 2 -> {
+                targetInterface = ClassDesc.of("java.util.function.BiFunction");
+                samName = "apply";
+                samType = MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object, ConstantDescs.CD_Object);
+            }
+            default -> throw new UncheckedCodeGenException(new CodeGenException(
+                "Lambdas with more than 2 parameters are not supported in JVM codegen: " + paramCount
+            ));
+        }
+
         String methodName = "lambda$" + (lambdaCounter++);
         List<CapturedVar> captures = collectCaptures(ctx, lambda);
         List<ClassDesc> implParams = new ArrayList<>();
@@ -943,24 +995,11 @@ public final class Java25CodeGenerator {
                 default -> ctx.code.aload(cap.outerSlot());
             }
         }
-        for (int i = 0; i < lambda.params().size(); i++) {
+        for (int i = 0; i < paramCount; i++) {
             implParams.add(ConstantDescs.CD_Object);
         }
         MethodTypeDesc implDesc = MethodTypeDesc.of(ConstantDescs.CD_Object, implParams);
         pendingLambdas.add(new PendingLambda(methodName, implDesc, lambda, captures));
-
-        ClassDesc targetInterface;
-        String samName;
-        MethodTypeDesc samType;
-        if (lambda.params().isEmpty()) {
-            targetInterface = ClassDesc.of("java.util.function.Supplier");
-            samName = "get";
-            samType = MethodTypeDesc.of(ConstantDescs.CD_Object);
-        } else {
-            targetInterface = ClassDesc.of("java.util.function.Function");
-            samName = "apply";
-            samType = MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object);
-        }
 
         DirectMethodHandleDesc metafactory = MethodHandleDesc.ofMethod(
             DirectMethodHandleDesc.Kind.STATIC,
@@ -1146,7 +1185,7 @@ public final class Java25CodeGenerator {
         while (cur instanceof ParenExpr p) cur = p.inner();
         if (cur instanceof ScopeExpr) return true;
         if (cur instanceof CallExpr call && call.callee() instanceof IdentExpr id && functions.containsKey(id.name())) {
-            TypeExpr ret = resolveTypeAlias(functions.get(id.name()).returnType());
+            TypeExpr ret = typeNormalizer.resolve(functions.get(id.name()).returnType());
             return ret instanceof GenericTypeExpr g && g.name().equals("Result")
                 && g.typeArgs().size() >= 2 && getTypeName(g.typeArgs().get(1)).equals("ScopeError");
         }
@@ -1165,11 +1204,31 @@ public final class Java25CodeGenerator {
         return inferBlockValueType(ctx, scope.body());
     }
 
+    private String inferLambdaReturnType(CodeGenContext ctx, LambdaExpr lambda) {
+        Map<String, String> savedLocalTypes = new HashMap<>(ctx.localTypes);
+        Map<String, String> savedFnReturnTypes = new HashMap<>(ctx.fnReturnTypes);
+        try {
+            for (var p : lambda.params()) {
+                ctx.localTypes.put(p.name(), p.type() != null ? getTypeName(p.type()) : "Object");
+                if (p.type() != null && typeNormalizer.resolve(p.type()) instanceof FunctionTypeExpr fnType) {
+                    ctx.fnReturnTypes.put(p.name(), getTypeName(fnType.returnType()));
+                }
+            }
+            return inferBlockValueType(ctx, lambda.body());
+        } finally {
+            ctx.localTypes.clear();
+            ctx.localTypes.putAll(savedLocalTypes);
+            ctx.fnReturnTypes.clear();
+            ctx.fnReturnTypes.putAll(savedFnReturnTypes);
+        }
+    }
+
     private String inferBlockValueType(CodeGenContext ctx, BlockExpr block) {
         if (block == null) return "Unit";
         Map<String, String> savedLocalTypes = new HashMap<>(ctx.localTypes);
         Map<String, String> savedTaskTypes = new HashMap<>(ctx.taskInnerTypes);
         Map<String, String> savedResultTypes = new HashMap<>(ctx.resultOkTypes);
+        Map<String, String> savedFnReturnTypes = new HashMap<>(ctx.fnReturnTypes);
         try {
             String firstReturnType = null;
             for (var stmt : block.statements()) {
@@ -1208,6 +1267,8 @@ public final class Java25CodeGenerator {
             ctx.taskInnerTypes.putAll(savedTaskTypes);
             ctx.resultOkTypes.clear();
             ctx.resultOkTypes.putAll(savedResultTypes);
+            ctx.fnReturnTypes.clear();
+            ctx.fnReturnTypes.putAll(savedFnReturnTypes);
         }
     }
 
@@ -1257,7 +1318,7 @@ public final class Java25CodeGenerator {
                     }
                 }
             }
-            default -> {}
+            case WildcardPattern _, LiteralPattern _ -> {}
         }
     }
 
@@ -1271,7 +1332,8 @@ public final class Java25CodeGenerator {
                         ctx.getLocalType(id.name()),
                         ctx.locals.get(id.name()),
                         ctx.taskInnerTypes.get(id.name()),
-                        ctx.resultOkTypes.get(id.name())
+                        ctx.resultOkTypes.get(id.name()),
+                        ctx.fnReturnTypes.get(id.name())
                     ));
                 }
             }
@@ -1318,7 +1380,7 @@ public final class Java25CodeGenerator {
             case ConsumeExpr c -> collectIdentsInExpr(c.target(), ctx, bound, found);
             case TupleExpr t -> { for (var e : t.elements()) collectIdentsInExpr(e, ctx, bound, found); }
             case ConstructorExpr c -> { for (var f : c.fields()) collectIdentsInExpr(f.value(), ctx, bound, found); }
-            default -> {}
+            case LiteralExpr _, HoleExpr _ -> {}
         }
     }
 
@@ -1341,7 +1403,9 @@ public final class Java25CodeGenerator {
             case "Result" -> enums.containsKey("Result")
                 ? ClassDesc.ofInternalName(currentModule.replace('.', '/') + "/Result")
                 : ClassDesc.of("java.util.AbstractMap$SimpleImmutableEntry");
+            case "Supplier" -> ClassDesc.of("java.util.function.Supplier");
             case "Function" -> ClassDesc.of("java.util.function.Function");
+            case "BiFunction" -> ClassDesc.of("java.util.function.BiFunction");
             default -> (records.containsKey(typeName) || datas.containsKey(typeName) || enums.containsKey(typeName))
                 ? ClassDesc.ofInternalName(currentModule.replace('.', '/') + "/" + typeName)
                 : ConstantDescs.CD_Object;
@@ -1979,6 +2043,63 @@ public final class Java25CodeGenerator {
                 }
             }
             
+            // Local/parameter functional value invocation (Supplier / Function / BiFunction)
+            if (!functions.containsKey(methodName) && ctx.getLocal(methodName) != null) {
+                String localType = ctx.getLocalType(methodName);
+                int slot = ctx.getLocal(methodName);
+                if (localType.equals("Supplier") && call.args().isEmpty()) {
+                    ctx.code.aload(slot);
+                    ctx.code.invokeinterface(
+                        ClassDesc.of("java.util.function.Supplier"),
+                        "get",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object)
+                    );
+                    String fnRet = ctx.fnReturnTypes.get(methodName);
+                    if ("Unit".equals(fnRet)) {
+                        ctx.code.pop();
+                    } else if (fnRet != null && !fnRet.equals("Object")) {
+                        unboxIfNeeded(ctx, fnRet);
+                    }
+                    return;
+                }
+                if (localType.equals("Function") && call.args().size() == 1) {
+                    ctx.code.aload(slot);
+                    generateExpr(ctx, call.args().get(0));
+                    boxIfPrimitive(ctx, call.args().get(0));
+                    ctx.code.invokeinterface(
+                        ClassDesc.of("java.util.function.Function"),
+                        "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object)
+                    );
+                    String fnRet = ctx.fnReturnTypes.get(methodName);
+                    if ("Unit".equals(fnRet)) {
+                        ctx.code.pop();
+                    } else if (fnRet != null && !fnRet.equals("Object")) {
+                        unboxIfNeeded(ctx, fnRet);
+                    }
+                    return;
+                }
+                if (localType.equals("BiFunction") && call.args().size() == 2) {
+                    ctx.code.aload(slot);
+                    generateExpr(ctx, call.args().get(0));
+                    boxIfPrimitive(ctx, call.args().get(0));
+                    generateExpr(ctx, call.args().get(1));
+                    boxIfPrimitive(ctx, call.args().get(1));
+                    ctx.code.invokeinterface(
+                        ClassDesc.of("java.util.function.BiFunction"),
+                        "apply",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object, ConstantDescs.CD_Object, ConstantDescs.CD_Object)
+                    );
+                    String fnRet = ctx.fnReturnTypes.get(methodName);
+                    if ("Unit".equals(fnRet)) {
+                        ctx.code.pop();
+                    } else if (fnRet != null && !fnRet.equals("Object")) {
+                        unboxIfNeeded(ctx, fnRet);
+                    }
+                    return;
+                }
+            }
+
             // User-defined function call
             for (var arg : call.args()) {
                 generateExpr(ctx, arg);
@@ -2304,7 +2425,9 @@ public final class Java25CodeGenerator {
             case "Result" -> ctx.code.checkcast(enums.containsKey("Result")
                 ? ClassDesc.ofInternalName(currentModule.replace('.', '/') + "/Result")
                 : ClassDesc.of("java.util.AbstractMap$SimpleImmutableEntry"));
+            case "Supplier" -> ctx.code.checkcast(ClassDesc.of("java.util.function.Supplier"));
             case "Function" -> ctx.code.checkcast(ClassDesc.of("java.util.function.Function"));
+            case "BiFunction" -> ctx.code.checkcast(ClassDesc.of("java.util.function.BiFunction"));
             default -> {
                 if (records.containsKey(targetTypeName) || datas.containsKey(targetTypeName) || enums.containsKey(targetTypeName)) {
                     ctx.code.checkcast(ClassDesc.ofInternalName(currentModule.replace('.', '/') + "/" + targetTypeName));
@@ -2366,7 +2489,7 @@ public final class Java25CodeGenerator {
             );
             return;
         }
-        TypeExpr targetType = resolveTypeAlias(call.typeArgs().get(0));
+        TypeExpr targetType = typeNormalizer.resolve(call.typeArgs().get(0));
         String baseTypeName = getTypeName(targetType);
         generateExpr(ctx, call.args().get(0));
         int valSlot = ctx.allocateLocal("$ref$" + ctx.nextSlot, baseTypeName);
@@ -2378,7 +2501,10 @@ public final class Java25CodeGenerator {
 
         var failLabel = ctx.code.newLabel();
         var endLabel = ctx.code.newLabel();
-        emitTypeConstraintCheck(ctx.code, targetType, valSlot, baseTypeName, failLabel, Map.of());
+        emitTypeConstraintCheck(
+            ctx.code, targetType, valSlot, baseTypeName, failLabel,
+            ctx.locals, ctx.localTypes, ctx.nextSlot
+        );
 
         // Ok(boxedVal)
         ctx.code.new_(ClassDesc.of("java.util.AbstractMap$SimpleImmutableEntry"));
@@ -2623,7 +2749,7 @@ public final class Java25CodeGenerator {
                     return inferTypeName(ctx, call.args().get(0));
                 }
                 if (functions.containsKey(id.name())) {
-                    TypeExpr ret = resolveTypeAlias(functions.get(id.name()).returnType());
+                    TypeExpr ret = typeNormalizer.resolve(functions.get(id.name()).returnType());
                     if (ret instanceof GenericTypeExpr gen) {
                         int idx = variantTag.equals("Err") ? 1 : 0;
                         if (idx < gen.typeArgs().size()) {
@@ -2741,9 +2867,14 @@ public final class Java25CodeGenerator {
     private byte[] generateData(DataDecl data) {
         var className = currentModule.replace('.', '/') + "/" + data.name();
         var classDesc = ClassDesc.ofInternalName(className);
+        var fieldParams = data.fields().stream()
+            .map(f -> new Param(f.name(), f.type(), f.span()))
+            .toList();
         
         return ClassFile.of().build(classDesc, classBuilder -> {
-            classBuilder.withVersion(CLASS_FILE_VERSION, 0);
+            // VALUE-01: Use preview minor version for JEP 401
+            classBuilder.withVersion(CLASS_FILE_VERSION, PREVIEW_MINOR_VERSION);
+            // VALUE-01: NO ACC_IDENTITY flag - this is a value class
             classBuilder.withFlags(ACC_PUBLIC | ACC_FINAL);
             classBuilder.withSuperclass(ConstantDescs.CD_Object);
             
@@ -2759,6 +2890,9 @@ public final class Java25CodeGenerator {
             
             classBuilder.withMethod(ConstantDescs.INIT_NAME, ctorDesc, ACC_PUBLIC, mb -> {
                 mb.withCode(code -> {
+                    // JEP 513 Flexible Constructor Bodies: validate refinements BEFORE super.<init>()
+                    emitConstructorPrologueChecks(code, data.fields());
+
                     code.aload(0);
                     code.invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, 
                         MethodTypeDesc.of(ConstantDescs.CD_void));
@@ -2783,26 +2917,11 @@ public final class Java25CodeGenerator {
                 });
             });
             
-            classBuilder.withMethod("equals", MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object),
-                ACC_PUBLIC, mb -> {
-                mb.withCode(code -> {
-                    code.aload(0);
-                    code.aload(1);
-                    code.ifThenElse(Opcode.IF_ACMPEQ,
-                        tb -> tb.ldc(1),
-                        fb -> fb.ldc(0));
-                    code.ireturn();
-                });
-            });
+            // VALUE-02: equals compares by field values for value types
+            generateValueEquals(classBuilder, classDesc, fieldParams);
             
-            classBuilder.withMethod("hashCode", MethodTypeDesc.of(ConstantDescs.CD_int), ACC_PUBLIC, mb -> {
-                mb.withCode(code -> {
-                    code.aload(0);
-                    code.invokespecial(ConstantDescs.CD_Object, "hashCode", 
-                        MethodTypeDesc.of(ConstantDescs.CD_int));
-                    code.ireturn();
-                });
-            });
+            // hashCode based on field values
+            generateValueHashCode(classBuilder, fieldParams);
         });
     }
     
@@ -2903,7 +3022,7 @@ public final class Java25CodeGenerator {
         var failLabel = code.newLabel();
         var passLabel = code.newLabel();
         for (var f : fields) {
-            TypeExpr resolved = resolveTypeAlias(f.type());
+            TypeExpr resolved = typeNormalizer.resolve(f.type());
             if (hasRefinementOrRange(resolved)) {
                 emitTypeConstraintCheck(
                     code, resolved, paramSlots.get(f.name()), paramTypes.get(f.name()), failLabel, paramSlots, paramTypes, slot
@@ -2925,7 +3044,7 @@ public final class Java25CodeGenerator {
     }
 
     private boolean hasRefinementOrRange(TypeExpr type) {
-        TypeExpr resolved = resolveTypeAlias(type);
+        TypeExpr resolved = typeNormalizer.resolve(type);
         return switch (resolved) {
             case RangeTypeExpr _, RefinedTypeExpr _ -> true;
             case CapabilityTypeExpr cap -> hasRefinementOrRange(cap.inner());
@@ -2954,16 +3073,34 @@ public final class Java25CodeGenerator {
         Map<String, String> allParamTypes,
         int nextFreeSlot
     ) {
-        TypeExpr resolved = resolveTypeAlias(type);
+        TypeExpr resolved = typeNormalizer.resolve(type);
+        if (resolved == null) {
+            return;
+        }
+        int safeNextSlot = Math.max(nextFreeSlot, valSlot + 2);
+        if (allParamSlots != null) {
+            for (var entry : allParamSlots.entrySet()) {
+                Integer paramSlot = entry.getValue();
+                if (paramSlot != null) {
+                    String paramType = allParamTypes != null ? allParamTypes.get(entry.getKey()) : null;
+                    int slotWidth = (paramType == null || "Long".equals(paramType)) ? 2 : 1;
+                    safeNextSlot = Math.max(safeNextSlot, paramSlot + slotWidth);
+                }
+            }
+        }
         switch (resolved) {
             case CapabilityTypeExpr cap ->
-                emitTypeConstraintCheck(code, cap.inner(), valSlot, baseTypeName, failLabel, allParamSlots, allParamTypes, nextFreeSlot);
+                emitTypeConstraintCheck(code, cap.inner(), valSlot, baseTypeName, failLabel, allParamSlots, allParamTypes, safeNextSlot);
             case RangeTypeExpr rng -> {
-                emitTypeConstraintCheck(code, rng.baseType(), valSlot, baseTypeName, failLabel, allParamSlots, allParamTypes, nextFreeSlot);
+                emitTypeConstraintCheck(code, rng.baseType(), valSlot, baseTypeName, failLabel, allParamSlots, allParamTypes, safeNextSlot);
                 var tmpCtx = new CodeGenContext(code, null, null);
-                tmpCtx.nextSlot = nextFreeSlot;
-                tmpCtx.locals.putAll(allParamSlots);
-                tmpCtx.localTypes.putAll(allParamTypes);
+                tmpCtx.nextSlot = safeNextSlot;
+                if (allParamSlots != null) {
+                    tmpCtx.locals.putAll(allParamSlots);
+                }
+                if (allParamTypes != null) {
+                    tmpCtx.localTypes.putAll(allParamTypes);
+                }
                 if (baseTypeName.equals("Long")) {
                     if (rng.lowerBound() != null) {
                         code.lload(valSlot);
@@ -2995,12 +3132,16 @@ public final class Java25CodeGenerator {
                 }
             }
             case RefinedTypeExpr ref -> {
-                emitTypeConstraintCheck(code, ref.baseType(), valSlot, baseTypeName, failLabel, allParamSlots, allParamTypes, nextFreeSlot);
+                emitTypeConstraintCheck(code, ref.baseType(), valSlot, baseTypeName, failLabel, allParamSlots, allParamTypes, safeNextSlot);
                 if (ref.predicate() != null) {
                     var tmpCtx = new CodeGenContext(code, null, null);
-                    tmpCtx.nextSlot = nextFreeSlot;
-                    tmpCtx.locals.putAll(allParamSlots);
-                    tmpCtx.localTypes.putAll(allParamTypes);
+                    tmpCtx.nextSlot = safeNextSlot;
+                    if (allParamSlots != null) {
+                        tmpCtx.locals.putAll(allParamSlots);
+                    }
+                    if (allParamTypes != null) {
+                        tmpCtx.localTypes.putAll(allParamTypes);
+                    }
                     String binder = ref.binderName() != null ? ref.binderName() : "it";
                     tmpCtx.locals.put(binder, valSlot);
                     tmpCtx.localTypes.put(binder, baseTypeName);
@@ -3008,7 +3149,8 @@ public final class Java25CodeGenerator {
                     code.ifeq(failLabel);
                 }
             }
-            default -> {}
+            case SimpleTypeExpr _, GenericTypeExpr _, UnitTypeExpr _,
+                 CaptureSetTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> {}
         }
     }
 
@@ -3504,7 +3646,7 @@ public final class Java25CodeGenerator {
     }
     
     private String getTypeName(TypeExpr type) {
-        TypeExpr resolved = resolveTypeAlias(type);
+        TypeExpr resolved = typeNormalizer.resolve(type);
         return switch (resolved) {
             case SimpleTypeExpr simple -> simple.name();
             case GenericTypeExpr generic -> generic.name();
@@ -3513,7 +3655,12 @@ public final class Java25CodeGenerator {
             case CaptureSetTypeExpr _ -> "Object";
             case RefinedTypeExpr ref -> getTypeName(ref.baseType());
             case RangeTypeExpr rng -> getTypeName(rng.baseType());
-            case FunctionTypeExpr _ -> "Function";
+            case FunctionTypeExpr fnType -> switch (fnType.paramTypes().size()) {
+                case 0 -> "Supplier";
+                case 1 -> "Function";
+                case 2 -> "BiFunction";
+                default -> "Object";
+            };
             case TupleTypeExpr _ -> "Tuple";
         };
     }
@@ -3527,6 +3674,7 @@ public final class Java25CodeGenerator {
         final List<Integer> scopeSlots = new ArrayList<>();
         final Map<String, String> taskInnerTypes = new HashMap<>();
         final Map<String, String> resultOkTypes = new HashMap<>();
+        final Map<String, String> fnReturnTypes = new HashMap<>();
         int nextSlot;
         boolean hasReturn = false;
         
@@ -3541,13 +3689,15 @@ public final class Java25CodeGenerator {
                     locals.put(param.name(), nextSlot);
                     var typeName = getTypeName(param.type());
                     localTypes.put(param.name(), typeName);
-                    TypeExpr resolved = resolveTypeAlias(param.type());
+                    TypeExpr resolved = typeNormalizer.resolve(param.type());
                     if (resolved instanceof GenericTypeExpr gen && !gen.typeArgs().isEmpty()) {
                         if (gen.name().equals("Task")) {
                             taskInnerTypes.put(param.name(), getTypeName(gen.typeArgs().get(0)));
                         } else if (gen.name().equals("Result") || gen.name().equals("Option")) {
                             resultOkTypes.put(param.name(), getTypeName(gen.typeArgs().get(0)));
                         }
+                    } else if (resolved instanceof FunctionTypeExpr fnType) {
+                        fnReturnTypes.put(param.name(), getTypeName(fnType.returnType()));
                     }
                     if (typeName.equals("Long")) {
                         nextSlot += 2;
@@ -3565,6 +3715,7 @@ public final class Java25CodeGenerator {
             ctx.scopeSlots.addAll(this.scopeSlots);
             ctx.taskInnerTypes.putAll(this.taskInnerTypes);
             ctx.resultOkTypes.putAll(this.resultOkTypes);
+            ctx.fnReturnTypes.putAll(this.fnReturnTypes);
             ctx.nextSlot = this.nextSlot;
             ctx.hasReturn = this.hasReturn;
             return ctx;

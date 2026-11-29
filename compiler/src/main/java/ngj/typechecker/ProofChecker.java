@@ -21,6 +21,7 @@ public final class ProofChecker {
     private final Map<String, TypeAliasDecl> typeAliases = new HashMap<>();
     private final Map<String, TopLevelDecl> typeDecls = new HashMap<>();
     private final Set<String> secretVars = new LinkedHashSet<>();
+    private TypedProgram typedProgram = TypedProgram.empty();
 
     private final String profile;
     private final String verifyMode;
@@ -41,6 +42,11 @@ public final class ProofChecker {
     }
 
     public void checkAll(List<CompilationUnit> units) {
+        checkAll(units, TypedProgram.fromUnits(units));
+    }
+
+    public void checkAll(List<CompilationUnit> units, TypedProgram typedProgram) {
+        this.typedProgram = typedProgram != null ? typedProgram : TypedProgram.fromUnits(units);
         specFns.clear();
         lemmas.clear();
         fnDecls.clear();
@@ -58,12 +64,12 @@ public final class ProofChecker {
                     case RecordDecl r -> typeDecls.put(r.name(), r);
                     case DataDecl d -> typeDecls.put(d.name(), d);
                     case EnumDecl e -> typeDecls.put(e.name(), e);
-                    default -> {}
+                    case ProtocolDecl _ -> {}
                 }
             }
         }
 
-        VcGenerator vcGen = new VcGenerator(specFns, typeAliases, fnDecls, typeDecls);
+        VcGenerator vcGen = new VcGenerator(specFns, typeAliases, fnDecls, typeDecls, this.typedProgram);
 
         for (var unit : units) {
             for (var decl : unit.declarations()) {
@@ -71,59 +77,10 @@ public final class ProofChecker {
                     case SpecFnDecl sf -> checkSpecFn(sf);
                     case LemmaDecl lm -> checkLemma(lm, vcGen);
                     case FnDecl fn -> checkFn(fn, vcGen);
-                    default -> {}
+                    case DataDecl _, EnumDecl _, RecordDecl _, TypeAliasDecl _, ProtocolDecl _ -> {}
                 }
             }
         }
-    }
-
-    private TypeExpr resolveTypeAlias(TypeExpr type) {
-        return resolveTypeAlias(type, new LinkedHashSet<>());
-    }
-
-    private TypeExpr resolveTypeAlias(TypeExpr type, Set<String> seen) {
-        if (type == null) return null;
-        if (type instanceof SimpleTypeExpr s && typeAliases.containsKey(s.name()) && seen.add(s.name())) {
-            TypeExpr resolved = resolveTypeAlias(typeAliases.get(s.name()).targetType(), seen);
-            seen.remove(s.name());
-            return resolved;
-        }
-        if (type instanceof GenericTypeExpr g && typeAliases.containsKey(g.name()) && seen.add(g.name())) {
-            TypeAliasDecl alias = typeAliases.get(g.name());
-            Map<String, TypeExpr> subst = new HashMap<>();
-            for (int i = 0; i < Math.min(alias.typeParams().size(), g.typeArgs().size()); i++) {
-                subst.put(alias.typeParams().get(i), g.typeArgs().get(i));
-            }
-            TypeExpr substituted = substituteTypeParams(alias.targetType(), subst);
-            TypeExpr resolved = resolveTypeAlias(substituted, seen);
-            seen.remove(g.name());
-            return resolved;
-        }
-        return type;
-    }
-
-    private TypeExpr substituteTypeParams(TypeExpr type, Map<String, TypeExpr> subst) {
-        if (type == null || subst.isEmpty()) return type;
-        return switch (type) {
-            case SimpleTypeExpr s -> subst.getOrDefault(s.name(), s);
-            case GenericTypeExpr g -> new GenericTypeExpr(
-                g.name(),
-                g.typeArgs().stream().map(a -> substituteTypeParams(a, subst)).toList(),
-                g.span()
-            );
-            case CapabilityTypeExpr c -> new CapabilityTypeExpr(c.mode(), substituteTypeParams(c.inner(), subst), c.span());
-            case RefinedTypeExpr r -> new RefinedTypeExpr(r.binderName(), substituteTypeParams(r.baseType(), subst), r.predicate(), r.span());
-            case RangeTypeExpr r -> new RangeTypeExpr(substituteTypeParams(r.baseType(), subst), r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
-            case TupleTypeExpr t -> new TupleTypeExpr(t.elements().stream().map(e -> substituteTypeParams(e, subst)).toList(), t.span());
-            case FunctionTypeExpr f -> new FunctionTypeExpr(
-                f.paramTypes().stream().map(p -> substituteTypeParams(p, subst)).toList(),
-                substituteTypeParams(f.returnType(), subst),
-                f.effects(),
-                f.captureBounds(),
-                f.span()
-            );
-            default -> type;
-        };
     }
 
     private void checkSpecFn(SpecFnDecl sf) {
@@ -146,7 +103,7 @@ public final class ProofChecker {
 
     private void checkFn(FnDecl fn, VcGenerator vcGen) {
         for (var p : fn.params()) {
-            if (SecretRedactor.isSecretVariableName(p.name()) || isSecretType(resolveTypeAlias(p.type()))) {
+            if (SecretRedactor.isSecretVariableName(p.name()) || isSecretType(typedProgram.resolveAlias(p.type()))) {
                 secretVars.add(p.name());
             }
             checkNoMathIntInType(p.type(), p.span() != null ? p.span() : fn.span());
@@ -165,7 +122,7 @@ public final class ProofChecker {
     }
 
     private void checkNoMathIntInType(TypeExpr type, SourceSpan span) {
-        TypeExpr resolved = resolveTypeAlias(type);
+        TypeExpr resolved = typedProgram.resolveAlias(type);
         if (resolved == null) return;
         switch (resolved) {
             case SimpleTypeExpr s -> {
@@ -199,7 +156,7 @@ public final class ProofChecker {
             case TupleTypeExpr t -> {
                 for (var e : t.elements()) checkNoMathIntInType(e, span);
             }
-            default -> {}
+            case UnitTypeExpr _, CaptureSetTypeExpr _ -> {}
         }
     }
 
@@ -228,33 +185,62 @@ public final class ProofChecker {
             CallSiteCtx activeCtx = returned ? null : ctx;
             switch (stmt) {
                 case ValStmt v -> {
-                    if (SecretRedactor.isSecretVariableName(v.name()) || isSecretType(v.explicitType())) {
+                    boolean isSecret = SecretRedactor.isSecretVariableName(v.name()) || isSecretType(v.explicitType());
+                    if (isSecret) {
                         secretVars.add(v.name());
                     }
                     if (!inProofContext) checkNoMathIntInType(v.explicitType(), v.span());
                     EvalResult init = checkAndEvalExpr(v.initializer(), inProofContext, activeCtx);
                     if (!inProofContext && activeCtx != null) {
                         activeCtx.bindLocal(v.name(), v.explicitType(), init);
+                        if (isSecret || isSecretType(init.type())) {
+                            secretVars.add(v.name());
+                            String ssa = activeCtx.ssaEnv.get(v.name());
+                            if (ssa != null) secretVars.add(ssa);
+                        }
                     }
                 }
                 case LetStmt l -> {
+                    boolean isSecret = SecretRedactor.isSecretVariableName(l.name()) || isSecretType(l.explicitType());
+                    if (isSecret) {
+                        secretVars.add(l.name());
+                    }
                     if (!inProofContext) checkNoMathIntInType(l.explicitType(), l.span());
                     EvalResult init = checkAndEvalExpr(l.initializer(), inProofContext, activeCtx);
                     if (!inProofContext && activeCtx != null) {
                         activeCtx.bindLocal(l.name(), l.explicitType(), init);
+                        if (isSecret || isSecretType(init.type())) {
+                            secretVars.add(l.name());
+                            String ssa = activeCtx.ssaEnv.get(l.name());
+                            if (ssa != null) secretVars.add(ssa);
+                        }
                     }
                 }
                 case VarStmt v -> {
+                    boolean isSecret = SecretRedactor.isSecretVariableName(v.name()) || isSecretType(v.explicitType());
+                    if (isSecret) {
+                        secretVars.add(v.name());
+                    }
                     if (!inProofContext) checkNoMathIntInType(v.explicitType(), v.span());
                     EvalResult init = checkAndEvalExpr(v.initializer(), inProofContext, activeCtx);
                     if (!inProofContext && activeCtx != null) {
                         activeCtx.bindVar(v.name(), v.explicitType(), init);
+                        if (isSecret || isSecretType(init.type())) {
+                            secretVars.add(v.name());
+                            String ssa = activeCtx.ssaEnv.get(v.name());
+                            if (ssa != null) secretVars.add(ssa);
+                        }
                     }
                 }
                 case AssignStmt a -> {
                     EvalResult rhs = checkAndEvalExpr(a.value(), inProofContext, activeCtx);
                     if (!inProofContext && activeCtx != null) {
                         activeCtx.assignVar(a.name(), rhs);
+                        if (secretVars.contains(a.name()) || isSecretType(rhs.type())) {
+                            secretVars.add(a.name());
+                            String ssa = activeCtx.ssaEnv.get(a.name());
+                            if (ssa != null) secretVars.add(ssa);
+                        }
                     }
                 }
                 case ReturnStmt r -> {
@@ -321,7 +307,7 @@ public final class ProofChecker {
                     case LONG -> EvalResult.of(SmtExpr.intConst(((Number) lit.value()).longValue()), true, new SimpleTypeExpr("Long", lit.span()));
                     case BOOL -> EvalResult.of(SmtExpr.boolConst((Boolean) lit.value()), false, new SimpleTypeExpr("Bool", lit.span()));
                     case STRING -> EvalResult.unsupported("Unsupported literal: " + lit.kind(), new SimpleTypeExpr("String", lit.span()));
-                    default -> EvalResult.unsupported("Unsupported literal: " + lit.kind());
+                    case UNIT -> EvalResult.unsupported("Unsupported literal: " + lit.kind());
                 };
             }
             case IdentExpr id -> {
@@ -671,7 +657,10 @@ public final class ProofChecker {
                 if (inProofContext || ctx == null) {
                     yield EvalResult.unsupported("no_ctx");
                 }
-                TypeExpr fieldType = ctx.vcGen.resolveFieldType(obj.type(), fa.fieldName());
+                TypeExpr recorded = ctx.vcGen.resolveAliasType(typedProgram.typeOf(fa));
+                TypeExpr fieldType = (recorded != null && !(recorded instanceof SimpleTypeExpr s && s.name().equals("_")))
+                    ? recorded
+                    : ctx.vcGen.resolveFieldType(obj.type(), fa.fieldName());
                 boolean isLong = ctx.vcGen.isLong(fieldType);
                 SmtExpr.Sort fieldSort = fieldType != null ? ctx.vcGen.sortOf(fieldType) : SmtExpr.Sort.INT;
                 yield EvalResult.of(
@@ -721,7 +710,6 @@ public final class ProofChecker {
                 checkBlock(l.body(), inProofContext, lambdaCtx);
                 yield EvalResult.unsupported("lambda_expr");
             }
-            default -> EvalResult.unsupported("Unsupported AST node in VC: " + expr.getClass().getSimpleName());
         };
     }
 
@@ -761,7 +749,7 @@ public final class ProofChecker {
                     }
                 }
             }
-            default -> {}
+            case WildcardPattern _, LiteralPattern _ -> {}
         }
     }
 
@@ -848,7 +836,7 @@ public final class ProofChecker {
                         }
                         case ReturnStmt r -> collectAssignedVars(r.value(), out, innerShadowed);
                         case ExprStmt es -> collectAssignedVars(es.expr(), out, innerShadowed);
-                        default -> {}
+                        case InvariantStmt _, ProofStmt _, AssumeStmt _ -> {}
                     }
                 }
                 collectAssignedVars(b.tailExpr(), out, innerShadowed);
@@ -893,7 +881,7 @@ public final class ProofChecker {
             case ConstructorExpr c -> {
                 for (var f : c.fields()) collectAssignedVars(f.value(), out, shadowed);
             }
-            default -> {}
+            case LiteralExpr _, IdentExpr _, HoleExpr _, LambdaExpr _ -> {}
         }
     }
 
@@ -959,8 +947,8 @@ public final class ProofChecker {
             }
             return new CallSiteCtx(
                 vcGen,
-                sorts,
-                varTypes,
+                new LinkedHashMap<>(sorts),
+                new LinkedHashMap<>(varTypes),
                 new LinkedHashMap<>(ssaEnv),
                 ssaCounter,
                 new LinkedHashSet<>(longVars),
@@ -996,11 +984,7 @@ public final class ProofChecker {
                 : (resolvedType != null
                     ? vcGen.sortOf(resolvedType)
                     : (!VcGenerator.containsUnsupported(init) ? VcGenerator.inferSort(init) : SmtExpr.Sort.INT));
-            String lhs = (ssaEnv.containsKey(name) || sorts.containsKey(name))
-                ? freshSsa(name, sort)
-                : name;
-            sorts.put(lhs, sort);
-            ssaEnv.put(name, lhs);
+            String lhs = freshSsa(name, sort);
             if (resolvedType != null) {
                 varTypes.put(lhs, resolvedType);
             }
@@ -1117,20 +1101,40 @@ public final class ProofChecker {
                     case LetStmt l -> blockDeclared.add(l.name());
                     case VarStmt v -> blockDeclared.add(v.name());
                     case TupleDestructureStmt td -> blockDeclared.addAll(td.names());
-                    default -> {}
+                    case AssignStmt _, ExprStmt _, ReturnStmt _, InvariantStmt _, ProofStmt _, AssumeStmt _ -> {}
                 }
             }
+            Set<String> assignedOuter = new LinkedHashSet<>();
+            collectAssignedVars(block, assignedOuter);
             for (int i = origPremisesSize; i < inner.premises.size(); i++) {
                 premises.add(inner.premises.get(i));
             }
             for (var entry : inner.ssaEnv.entrySet()) {
                 String varName = entry.getKey();
                 if (!blockDeclared.contains(varName) && (ssaEnv.containsKey(varName) || sorts.containsKey(varName))) {
-                    ssaEnv.put(varName, entry.getValue());
-                    if (inner.longVars.contains(entry.getValue())) {
-                        longVars.add(entry.getValue());
+                    String updatedSsa = entry.getValue();
+                    ssaEnv.put(varName, updatedSsa);
+                    SmtExpr.Sort updatedSort = inner.sorts.get(updatedSsa);
+                    if (updatedSort != null) {
+                        sorts.put(updatedSsa, updatedSort);
+                    }
+                    TypeExpr updatedType = inner.varTypes.get(updatedSsa);
+                    if (updatedType != null) {
+                        varTypes.put(updatedSsa, updatedType);
+                    }
+                    if (inner.longVars.contains(updatedSsa)) {
+                        longVars.add(updatedSsa);
                     }
                 }
+            }
+            Set<String> shadowedAssignedOuter = new LinkedHashSet<>();
+            for (String varName : assignedOuter) {
+                if (blockDeclared.contains(varName) && (ssaEnv.containsKey(varName) || sorts.containsKey(varName))) {
+                    shadowedAssignedOuter.add(varName);
+                }
+            }
+            if (!shadowedAssignedOuter.isEmpty()) {
+                havocVars(shadowedAssignedOuter);
             }
         }
     }
@@ -1151,6 +1155,7 @@ public final class ProofChecker {
                 ));
                 case ValStmt v -> checkExprPurityAndHoles(v.initializer(), inProofContext, mutableVars);
                 case LetStmt l -> checkExprPurityAndHoles(l.initializer(), inProofContext, mutableVars);
+                case TupleDestructureStmt td -> checkExprPurityAndHoles(td.initializer(), inProofContext, mutableVars);
                 case ExprStmt es -> checkExprPurityAndHoles(es.expr(), inProofContext, mutableVars);
                 case ReturnStmt r -> {
                     if (r.value() != null) checkExprPurityAndHoles(r.value(), inProofContext, mutableVars);
@@ -1158,7 +1163,6 @@ public final class ProofChecker {
                 case InvariantStmt inv -> checkExprPurityAndHoles(inv.condition(), inProofContext, mutableVars);
                 case AssumeStmt assume -> checkExprPurityAndHoles(assume.condition(), inProofContext, mutableVars);
                 case ProofStmt p -> checkBlockPurityAndHoles(p.body(), true, mutableVars);
-                default -> {}
             }
         }
         if (block.tailExpr() != null) {
@@ -1189,6 +1193,8 @@ public final class ProofChecker {
                             call.span()
                         ));
                     }
+                } else {
+                    checkExprPurityAndHoles(call.callee(), inProofContext, mutableVars);
                 }
                 for (var arg : call.args()) checkExprPurityAndHoles(arg, inProofContext, mutableVars);
             }
@@ -1204,7 +1210,28 @@ public final class ProofChecker {
                 checkBlockPurityAndHoles(i.thenBranch(), inProofContext, mutableVars);
                 if (i.elseBranch() != null) checkExprPurityAndHoles(i.elseBranch(), inProofContext, mutableVars);
             }
-            default -> {}
+            case FieldAccessExpr fa -> checkExprPurityAndHoles(fa.object(), inProofContext, mutableVars);
+            case ConstructorExpr c -> {
+                for (var f : c.fields()) checkExprPurityAndHoles(f.value(), inProofContext, mutableVars);
+            }
+            case MatchExpr m -> {
+                checkExprPurityAndHoles(m.scrutinee(), inProofContext, mutableVars);
+                for (var arm : m.arms()) checkExprPurityAndHoles(arm.body(), inProofContext, mutableVars);
+            }
+            case PropagateExpr p -> checkExprPurityAndHoles(p.inner(), inProofContext, mutableVars);
+            case ForExpr f -> {
+                checkExprPurityAndHoles(f.iterable(), inProofContext, mutableVars);
+                checkBlockPurityAndHoles(f.body(), inProofContext, mutableVars);
+            }
+            case WhileExpr w -> {
+                checkExprPurityAndHoles(w.condition(), inProofContext, mutableVars);
+                checkBlockPurityAndHoles(w.body(), inProofContext, mutableVars);
+            }
+            case LambdaExpr l -> checkBlockPurityAndHoles(l.body(), inProofContext, mutableVars);
+            case TupleExpr t -> {
+                for (var e : t.elements()) checkExprPurityAndHoles(e, inProofContext, mutableVars);
+            }
+            case LiteralExpr _, IdentExpr _ -> {}
         }
     }
 
@@ -1302,7 +1329,7 @@ public final class ProofChecker {
     }
 
     private boolean isSecretType(TypeExpr t) {
-        TypeExpr resolved = resolveTypeAlias(t);
+        TypeExpr resolved = typedProgram.resolveAlias(t);
         if (resolved instanceof GenericTypeExpr g) return g.name().equals("Secret");
         if (resolved instanceof SimpleTypeExpr s) return s.name().equals("Secret");
         if (resolved instanceof CapabilityTypeExpr c) return isSecretType(c.inner());

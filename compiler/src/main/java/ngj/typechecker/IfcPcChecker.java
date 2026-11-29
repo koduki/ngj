@@ -22,12 +22,14 @@ public final class IfcPcChecker {
         "DbRead", "DbWrite", "FsRead", "FsWrite", "Net", "PaymentWrite", "Declassify"
     );
 
+    private static final String TAG_FIELD = "$tag";
+
     private final List<Diagnostic> diagnostics = new ArrayList<>();
     private final Set<String> privilegedEffects;
     private final Map<String, FnDecl> fnDecls = new HashMap<>();
     private final Map<String, TopLevelDecl> typeDecls = new HashMap<>();
     private final Map<String, ProtocolDecl> protocolDecls = new HashMap<>();
-    private final Map<String, TypeAliasDecl> typeAliases = new HashMap<>();
+    private TypedProgram typedProgram = TypedProgram.empty();
 
     public IfcPcChecker() {
         this(DEFAULT_PRIVILEGED_EFFECTS);
@@ -44,10 +46,14 @@ public final class IfcPcChecker {
     }
 
     public void checkAll(List<CompilationUnit> units) {
+        checkAll(units, TypedProgram.fromUnits(units));
+    }
+
+    public void checkAll(List<CompilationUnit> units, TypedProgram typedProgram) {
+        this.typedProgram = typedProgram != null ? typedProgram : TypedProgram.fromUnits(units);
         fnDecls.clear();
         typeDecls.clear();
         protocolDecls.clear();
-        typeAliases.clear();
 
         for (var unit : units) {
             for (var decl : unit.declarations()) {
@@ -57,8 +63,7 @@ public final class IfcPcChecker {
                     case RecordDecl r -> typeDecls.put(r.name(), r);
                     case EnumDecl e -> typeDecls.put(e.name(), e);
                     case ProtocolDecl p -> protocolDecls.put(p.name(), p);
-                    case TypeAliasDecl ta -> typeAliases.put(ta.name(), ta);
-                    default -> {}
+                    case TypeAliasDecl _, SpecFnDecl _, LemmaDecl _ -> {}
                 }
             }
         }
@@ -81,7 +86,7 @@ public final class IfcPcChecker {
                         }
                     }
                     case FnDecl fn -> checkFn(fn);
-                    default -> {}
+                    case DataDecl _, TypeAliasDecl _, ProtocolDecl _, SpecFnDecl _, LemmaDecl _ -> {}
                 }
             }
         }
@@ -106,7 +111,7 @@ public final class IfcPcChecker {
     }
 
     private void checkSerializableType(TypeExpr type, SourceSpan span) {
-        TypeExpr resolved = resolveAlias(type);
+        TypeExpr resolved = typedProgram.resolveAlias(type);
         if (resolved == null) return;
         switch (resolved) {
             case CapabilityTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _ -> diagnostics.add(Diagnostic.error(
@@ -140,7 +145,7 @@ public final class IfcPcChecker {
             case TupleTypeExpr t -> {
                 for (var elem : t.elements()) checkSerializableType(elem, span);
             }
-            default -> {}
+            case UnitTypeExpr _ -> {}
         }
     }
 
@@ -149,11 +154,15 @@ public final class IfcPcChecker {
             return true;
         }
         TopLevelDecl decl = typeDecls.get(typeName);
+        if (decl == null) {
+            visiting.remove(typeName);
+            return false;
+        }
         List<TypeExpr> refs = switch (decl) {
             case DataDecl d -> d.fields().stream().map(FieldDecl::type).toList();
             case RecordDecl r -> r.params().stream().map(Param::type).toList();
             case EnumDecl e -> e.variants().stream().flatMap(v -> v.fields().stream()).map(FieldDecl::type).toList();
-            case null, default -> List.of();
+            case FnDecl _, TypeAliasDecl _, ProtocolDecl _, SpecFnDecl _, LemmaDecl _ -> List.of();
         };
         for (var ref : refs) {
             for (String dep : referencedTypes(ref)) {
@@ -167,7 +176,7 @@ public final class IfcPcChecker {
     }
 
     private List<String> referencedTypes(TypeExpr t) {
-        TypeExpr resolved = resolveAlias(t);
+        TypeExpr resolved = typedProgram.resolveAlias(t);
         if (resolved == null) return List.of();
         return switch (resolved) {
             case SimpleTypeExpr s -> List.of(s.name());
@@ -180,27 +189,46 @@ public final class IfcPcChecker {
             case RefinedTypeExpr r -> referencedTypes(r.baseType());
             case RangeTypeExpr r -> referencedTypes(r.baseType());
             case TupleTypeExpr tup -> tup.elements().stream().flatMap(e -> referencedTypes(e).stream()).toList();
-            default -> List.of();
+            case UnitTypeExpr _, CapabilityTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _ -> List.of();
         };
+    }
+
+    private record LeafTaint(boolean untrusted, boolean validatedResult, boolean validatedSuccess) {
+        static final LeafTaint CLEAN = new LeafTaint(false, false, false);
+        static final LeafTaint UNTRUSTED = new LeafTaint(true, false, false);
+        static final LeafTaint VALIDATED_RESULT_CLEAN = new LeafTaint(false, true, false);
+        static final LeafTaint VALIDATED_RESULT_UNTRUSTED = new LeafTaint(true, true, false);
+        static final LeafTaint VALIDATED_SUCCESS = new LeafTaint(false, false, true);
+
+        static LeafTaint of(boolean untrusted, boolean validatedResult, boolean validatedSuccess) {
+            if (validatedSuccess) return VALIDATED_SUCCESS;
+            if (!untrusted && !validatedResult) return CLEAN;
+            if (untrusted && !validatedResult) return UNTRUSTED;
+            if (!untrusted) return VALIDATED_RESULT_CLEAN;
+            return VALIDATED_RESULT_UNTRUSTED;
+        }
+
+        static LeafTaint join(LeafTaint a, LeafTaint b) {
+            LeafTaint la = a != null ? a : CLEAN;
+            LeafTaint lb = b != null ? b : CLEAN;
+            boolean u = la.untrusted || lb.untrusted;
+            boolean vs = la.validatedSuccess && lb.validatedSuccess;
+            boolean vr = la.validatedResult && lb.validatedResult;
+            return of(u, vr, vs);
+        }
     }
 
     private void checkFn(FnDecl fn) {
         Set<String> untrustedVars = new LinkedHashSet<>();
         Map<String, TypeExpr> varTypes = new LinkedHashMap<>();
         Set<String> validatedResultVars = new LinkedHashSet<>();
+        Map<String, ValueTree<LeafTaint>> varTrees = new LinkedHashMap<>();
         for (var p : fn.params()) {
-            TypeExpr resolved = resolveAlias(p.type());
-            if (resolved != null) {
-                varTypes.put(p.name(), resolved);
-            }
-            if (isUntrustedType(resolved)) {
-                untrustedVars.add(p.name());
-            } else if (isValidationResultType(resolved)) {
-                validatedResultVars.add(p.name());
-            }
+            TypeExpr resolved = typedProgram.resolveAlias(p.type());
+            bindVarState(p.name(), resolved, treeFromType(resolved, false), untrustedVars, varTypes, validatedResultVars, varTrees);
         }
         if (fn.body() != null) {
-            checkBlock(fn.body(), untrustedVars, varTypes, false, new LinkedHashSet<>(), validatedResultVars);
+            checkBlock(fn.body(), untrustedVars, varTypes, false, new LinkedHashSet<>(), validatedResultVars, varTrees);
         }
     }
 
@@ -210,22 +238,49 @@ public final class IfcPcChecker {
         Map<String, TypeExpr> varTypes,
         boolean inUntrustedPc,
         Set<String> localDeclared,
-        Set<String> validatedResultVars
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
     ) {
         if (block == null) return false;
         boolean curPc = inUntrustedPc;
         boolean exited = false;
         for (var stmt : block.statements()) {
-            if (checkStmt(stmt, untrustedVars, varTypes, curPc, localDeclared, validatedResultVars)) {
+            if (checkStmt(stmt, untrustedVars, varTypes, curPc, localDeclared, validatedResultVars, varTrees)) {
                 curPc = true;
                 exited = true;
             }
         }
         if (block.tailExpr() != null) {
-            if (checkExpr(block.tailExpr(), untrustedVars, varTypes, curPc, validatedResultVars)) {
+            if (checkExpr(block.tailExpr(), untrustedVars, varTypes, curPc, validatedResultVars, varTrees)) {
                 exited = true;
             }
         }
+        return exited;
+    }
+
+    private boolean checkLocalBinding(
+        String name,
+        TypeExpr explicitType,
+        Expr initializer,
+        Set<String> untrustedVars,
+        Map<String, TypeExpr> varTypes,
+        boolean inUntrustedPc,
+        Set<String> localDeclared,
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
+    ) {
+        boolean exited = checkExpr(initializer, untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
+        boolean curPc = inUntrustedPc || exited;
+        TypeExpr effectiveType = explicitType != null
+            ? typedProgram.resolveAlias(explicitType)
+            : inferExprType(initializer, varTypes);
+        ValueTree<LeafTaint> initTree = evalExprTree(initializer, untrustedVars, varTypes, validatedResultVars, varTrees);
+        initTree = applyTypeTaint(initTree, effectiveType);
+        if (curPc) {
+            initTree = taintTree(initTree);
+        }
+        localDeclared.add(name);
+        bindVarState(name, effectiveType, initTree, untrustedVars, varTypes, validatedResultVars, varTrees);
         return exited;
     }
 
@@ -235,114 +290,34 @@ public final class IfcPcChecker {
         Map<String, TypeExpr> varTypes,
         boolean inUntrustedPc,
         Set<String> localDeclared,
-        Set<String> validatedResultVars
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
     ) {
+        if (stmt == null) return false;
         return switch (stmt) {
-            case ValStmt val -> {
-                boolean exited = checkExpr(val.initializer(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
-                boolean curPc = inUntrustedPc || exited;
-                TypeExpr effectiveType = val.explicitType() != null
-                    ? resolveAlias(val.explicitType())
-                    : inferExprType(val.initializer(), varTypes);
-                boolean validatedSuccess = !curPc && isValidatedSuccessExpr(val.initializer(), untrustedVars, varTypes, validatedResultVars);
-                boolean validatedResult = !curPc && isValidationResultExpr(val.initializer(), untrustedVars, varTypes, validatedResultVars);
-                boolean initUntrusted = !validatedSuccess && isExprUntrusted(val.initializer(), untrustedVars, varTypes, validatedResultVars);
-                localDeclared.add(val.name());
-                if (effectiveType != null) {
-                    varTypes.put(val.name(), effectiveType);
-                } else {
-                    varTypes.remove(val.name());
-                }
-                if (validatedSuccess) {
-                    untrustedVars.remove(val.name());
-                    validatedResultVars.remove(val.name());
-                } else {
-                    if (isUntrustedType(effectiveType) || initUntrusted) {
-                        untrustedVars.add(val.name());
-                    } else {
-                        untrustedVars.remove(val.name());
-                    }
-                    if (validatedResult) {
-                        validatedResultVars.add(val.name());
-                    } else {
-                        validatedResultVars.remove(val.name());
-                    }
-                }
-                yield exited;
-            }
-            case LetStmt let -> {
-                boolean exited = checkExpr(let.initializer(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
-                boolean curPc = inUntrustedPc || exited;
-                TypeExpr effectiveType = let.explicitType() != null
-                    ? resolveAlias(let.explicitType())
-                    : inferExprType(let.initializer(), varTypes);
-                boolean validatedSuccess = !curPc && isValidatedSuccessExpr(let.initializer(), untrustedVars, varTypes, validatedResultVars);
-                boolean validatedResult = !curPc && isValidationResultExpr(let.initializer(), untrustedVars, varTypes, validatedResultVars);
-                boolean initUntrusted = !validatedSuccess && isExprUntrusted(let.initializer(), untrustedVars, varTypes, validatedResultVars);
-                localDeclared.add(let.name());
-                if (effectiveType != null) {
-                    varTypes.put(let.name(), effectiveType);
-                } else {
-                    varTypes.remove(let.name());
-                }
-                if (validatedSuccess) {
-                    untrustedVars.remove(let.name());
-                    validatedResultVars.remove(let.name());
-                } else {
-                    if (isUntrustedType(effectiveType) || initUntrusted) {
-                        untrustedVars.add(let.name());
-                    } else {
-                        untrustedVars.remove(let.name());
-                    }
-                    if (validatedResult) {
-                        validatedResultVars.add(let.name());
-                    } else {
-                        validatedResultVars.remove(let.name());
-                    }
-                }
-                yield exited;
-            }
-            case VarStmt varStmt -> {
-                boolean exited = checkExpr(varStmt.initializer(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
-                boolean curPc = inUntrustedPc || exited;
-                TypeExpr effectiveType = varStmt.explicitType() != null
-                    ? resolveAlias(varStmt.explicitType())
-                    : inferExprType(varStmt.initializer(), varTypes);
-                boolean validatedSuccess = !curPc && isValidatedSuccessExpr(varStmt.initializer(), untrustedVars, varTypes, validatedResultVars);
-                boolean validatedResult = !curPc && isValidationResultExpr(varStmt.initializer(), untrustedVars, varTypes, validatedResultVars);
-                boolean initUntrusted = !validatedSuccess && isExprUntrusted(varStmt.initializer(), untrustedVars, varTypes, validatedResultVars);
-                localDeclared.add(varStmt.name());
-                if (effectiveType != null) {
-                    varTypes.put(varStmt.name(), effectiveType);
-                } else {
-                    varTypes.remove(varStmt.name());
-                }
-                if (validatedSuccess) {
-                    untrustedVars.remove(varStmt.name());
-                    validatedResultVars.remove(varStmt.name());
-                } else {
-                    if (isUntrustedType(effectiveType) || initUntrusted) {
-                        untrustedVars.add(varStmt.name());
-                    } else {
-                        untrustedVars.remove(varStmt.name());
-                    }
-                    if (validatedResult) {
-                        validatedResultVars.add(varStmt.name());
-                    } else {
-                        validatedResultVars.remove(varStmt.name());
-                    }
-                }
-                yield exited;
-            }
+            case ValStmt val -> checkLocalBinding(
+                val.name(), val.explicitType(), val.initializer(),
+                untrustedVars, varTypes, inUntrustedPc, localDeclared, validatedResultVars, varTrees
+            );
+            case LetStmt let -> checkLocalBinding(
+                let.name(), let.explicitType(), let.initializer(),
+                untrustedVars, varTypes, inUntrustedPc, localDeclared, validatedResultVars, varTrees
+            );
+            case VarStmt varStmt -> checkLocalBinding(
+                varStmt.name(), varStmt.explicitType(), varStmt.initializer(),
+                untrustedVars, varTypes, inUntrustedPc, localDeclared, validatedResultVars, varTrees
+            );
             case AssignStmt assign -> {
-                boolean exited = checkExpr(assign.value(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+                boolean exited = checkExpr(assign.value(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
                 boolean curPc = inUntrustedPc || exited;
-                boolean validatedSuccess = !curPc && isValidatedSuccessExpr(assign.value(), untrustedVars, varTypes, validatedResultVars);
-                boolean validatedResult = !curPc && isValidationResultExpr(assign.value(), untrustedVars, varTypes, validatedResultVars);
-                if (curPc || (!validatedSuccess && isExprUntrusted(assign.value(), untrustedVars, varTypes, validatedResultVars))) {
+                ValueTree<LeafTaint> rhsTree = evalExprTree(assign.value(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                rhsTree = applyTypeTaint(rhsTree, varTypes.get(assign.name()));
+                ValueTree<LeafTaint> nextTree = mergeAssignedTree(varTrees.get(assign.name()), rhsTree, curPc);
+                varTrees.put(assign.name(), nextTree);
+                if (curPc || (!isValidatedSuccessTree(nextTree) && treeAnyUntrusted(nextTree))) {
                     untrustedVars.add(assign.name());
                 }
-                if (validatedResult) {
+                if (!curPc && isValidationResultTree(nextTree)) {
                     validatedResultVars.add(assign.name());
                 } else {
                     validatedResultVars.remove(assign.name());
@@ -350,63 +325,74 @@ public final class IfcPcChecker {
                 yield exited;
             }
             case TupleDestructureStmt td -> {
-                boolean exited = checkExpr(td.initializer(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+                boolean exited = checkExpr(td.initializer(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
                 boolean curPc = inUntrustedPc || exited;
-                TypeExpr initType = resolveAlias(inferExprType(td.initializer(), varTypes));
-                TupleTypeExpr tupleType = initType instanceof TupleTypeExpr tt ? tt : null;
-                TupleExpr te = td.initializer() instanceof TupleExpr t ? t : null;
+                Expr unwrappedInit = unwrapParen(td.initializer());
+                TypeExpr initType = typedProgram.resolveAlias(inferExprType(td.initializer(), varTypes));
+                TypeExpr initCarrier = typedProgram.normalizer().unwrapToCarrier(initType);
+                TupleTypeExpr tupleType = initCarrier instanceof TupleTypeExpr tt ? tt : null;
+                TupleExpr te = unwrappedInit instanceof TupleExpr t ? t : null;
+                ValueTree<LeafTaint> initTree = evalExprTree(td.initializer(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                List<ValueTree<LeafTaint>> initElemTrees = initTree instanceof ValueTree.Tuple<LeafTaint> tup
+                    ? tup.elements()
+                    : null;
+                boolean wholeInitUntrusted = initTree instanceof ValueTree.Leaf<LeafTaint> lf && lf.value().untrusted();
+
                 List<TypeExpr> inferredElems = new ArrayList<>(td.names().size());
-                List<Boolean> untrustedFlags = new ArrayList<>(td.names().size());
-                List<Boolean> validatedResFlags = new ArrayList<>(td.names().size());
+                List<ValueTree<LeafTaint>> elemTrees = new ArrayList<>(td.names().size());
                 for (int i = 0; i < td.names().size(); i++) {
-                    TypeExpr explicitType = i < td.explicitTypes().size() ? resolveAlias(td.explicitTypes().get(i)) : null;
+                    TypeExpr explicitType = i < td.explicitTypes().size() ? typedProgram.resolveAlias(td.explicitTypes().get(i)) : null;
                     TypeExpr inferredElem = explicitType != null
                         ? explicitType
                         : (te != null && i < te.elements().size()
                             ? inferExprType(te.elements().get(i), varTypes)
                             : (tupleType != null && i < tupleType.elements().size()
-                                ? resolveAlias(tupleType.elements().get(i))
+                                ? typedProgram.resolveAlias(tupleType.elements().get(i))
                                 : null));
-                    boolean elemValidatedSuccess = !curPc && te != null && i < te.elements().size()
-                        && isValidatedSuccessExpr(te.elements().get(i), untrustedVars, varTypes, validatedResultVars);
-                    boolean elemValidatedRes = !curPc && te != null && i < te.elements().size()
-                        && isValidationResultExpr(te.elements().get(i), untrustedVars, varTypes, validatedResultVars);
-                    boolean compUntrusted = curPc
-                        || (!elemValidatedSuccess && (isUntrustedType(inferredElem)
-                            || (te != null && i < te.elements().size() && isExprUntrusted(te.elements().get(i), untrustedVars, varTypes, validatedResultVars))
-                            || (te == null && isExprUntrusted(td.initializer(), untrustedVars, varTypes, validatedResultVars))));
+                    ValueTree<LeafTaint> elemTree;
+                    if (te != null && i < te.elements().size()) {
+                        elemTree = evalExprTree(te.elements().get(i), untrustedVars, varTypes, validatedResultVars, varTrees);
+                    } else if (initElemTrees != null && i < initElemTrees.size()) {
+                        elemTree = initElemTrees.get(i);
+                    } else if (wholeInitUntrusted) {
+                        elemTree = ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+                    } else {
+                        elemTree = treeFromType(inferredElem, false);
+                    }
+                    elemTree = refineTreeWithType(elemTree, inferredElem);
+                    if (curPc) {
+                        elemTree = taintTree(elemTree);
+                    }
                     inferredElems.add(inferredElem);
-                    untrustedFlags.add(compUntrusted);
-                    validatedResFlags.add(elemValidatedRes);
+                    elemTrees.add(elemTree);
                 }
                 for (int i = 0; i < td.names().size(); i++) {
                     String name = td.names().get(i);
                     localDeclared.add(name);
-                    TypeExpr inferredElem = inferredElems.get(i);
-                    if (inferredElem != null) {
-                        varTypes.put(name, inferredElem);
-                    } else {
-                        varTypes.remove(name);
-                    }
-                    if (Boolean.TRUE.equals(untrustedFlags.get(i))) {
-                        untrustedVars.add(name);
-                    } else {
-                        untrustedVars.remove(name);
-                    }
-                    if (Boolean.TRUE.equals(validatedResFlags.get(i))) {
-                        validatedResultVars.add(name);
-                    } else {
-                        validatedResultVars.remove(name);
-                    }
+                    bindVarState(name, inferredElems.get(i), elemTrees.get(i), untrustedVars, varTypes, validatedResultVars, varTrees);
                 }
                 yield exited;
             }
             case ReturnStmt ret -> {
-                boolean valExited = ret.value() != null && checkExpr(ret.value(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+                boolean valExited = ret.value() != null && checkExpr(ret.value(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
                 yield inUntrustedPc || valExited;
             }
-            case ExprStmt es -> checkExpr(es.expr(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
-            default -> false;
+            case ExprStmt es -> checkExpr(es.expr(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
+            case InvariantStmt inv -> {
+                checkExpr(inv.condition(), new LinkedHashSet<>(untrustedVars), new LinkedHashMap<>(varTypes),
+                    inUntrustedPc, new LinkedHashSet<>(validatedResultVars), new LinkedHashMap<>(varTrees));
+                yield false;
+            }
+            case AssumeStmt assume -> {
+                checkExpr(assume.condition(), new LinkedHashSet<>(untrustedVars), new LinkedHashMap<>(varTypes),
+                    inUntrustedPc, new LinkedHashSet<>(validatedResultVars), new LinkedHashMap<>(varTrees));
+                yield false;
+            }
+            case ProofStmt proof -> {
+                checkBlock(proof.body(), new LinkedHashSet<>(untrustedVars), new LinkedHashMap<>(varTypes),
+                    inUntrustedPc, new LinkedHashSet<>(), new LinkedHashSet<>(validatedResultVars), new LinkedHashMap<>(varTrees));
+                yield false;
+            }
         };
     }
 
@@ -418,36 +404,52 @@ public final class IfcPcChecker {
         }
     }
 
+    private void mergeOuterTrees(
+        Map<String, ValueTree<LeafTaint>> outerTrees,
+        Map<String, ValueTree<LeafTaint>> branchTrees,
+        Set<String> branchDeclared
+    ) {
+        for (var entry : branchTrees.entrySet()) {
+            String name = entry.getKey();
+            if (!branchDeclared.contains(name) && outerTrees.containsKey(name)) {
+                outerTrees.put(name, joinTrees(outerTrees.get(name), entry.getValue()));
+            }
+        }
+    }
+
     private boolean checkExpr(
         Expr expr,
         Set<String> untrustedVars,
         Map<String, TypeExpr> varTypes,
         boolean inUntrustedPc,
-        Set<String> validatedResultVars
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
     ) {
         if (expr == null) return false;
         return switch (expr) {
             case IfExpr ifExpr -> {
-                boolean condExited = checkExpr(ifExpr.condition(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
-                boolean pc = inUntrustedPc || condExited || isExprUntrusted(ifExpr.condition(), untrustedVars, varTypes, validatedResultVars);
+                boolean condExited = checkExpr(ifExpr.condition(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
+                boolean pc = inUntrustedPc || condExited || isExprUntrusted(ifExpr.condition(), untrustedVars, varTypes, validatedResultVars, varTrees);
                 Set<String> thenUntrusted = new LinkedHashSet<>(untrustedVars);
                 Set<String> thenValidated = new LinkedHashSet<>(validatedResultVars);
+                Map<String, ValueTree<LeafTaint>> thenTrees = new LinkedHashMap<>(varTrees);
                 Set<String> thenDeclared = new LinkedHashSet<>();
-                boolean thenExited = checkBlock(ifExpr.thenBranch(), thenUntrusted, new LinkedHashMap<>(varTypes), pc, thenDeclared, thenValidated);
+                boolean thenExited = checkBlock(ifExpr.thenBranch(), thenUntrusted, new LinkedHashMap<>(varTypes), pc, thenDeclared, thenValidated, thenTrees);
                 thenUntrusted.removeAll(thenDeclared);
 
                 Set<String> elseUntrusted = new LinkedHashSet<>();
                 Set<String> elseValidated = new LinkedHashSet<>(validatedResultVars);
+                Map<String, ValueTree<LeafTaint>> elseTrees = new LinkedHashMap<>(varTrees);
                 Set<String> elseDeclared = new LinkedHashSet<>();
                 boolean elseExited = false;
                 if (ifExpr.elseBranch() != null) {
                     Set<String> elseBranchUntrusted = new LinkedHashSet<>(untrustedVars);
                     Map<String, TypeExpr> elseVarTypes = new LinkedHashMap<>(varTypes);
                     if (ifExpr.elseBranch() instanceof BlockExpr eb) {
-                        elseExited = checkBlock(eb, elseBranchUntrusted, elseVarTypes, pc, elseDeclared, elseValidated);
+                        elseExited = checkBlock(eb, elseBranchUntrusted, elseVarTypes, pc, elseDeclared, elseValidated, elseTrees);
                         elseBranchUntrusted.removeAll(elseDeclared);
                     } else {
-                        elseExited = checkExpr(ifExpr.elseBranch(), elseBranchUntrusted, elseVarTypes, pc, elseValidated);
+                        elseExited = checkExpr(ifExpr.elseBranch(), elseBranchUntrusted, elseVarTypes, pc, elseValidated, elseTrees);
                     }
                     elseUntrusted.addAll(elseBranchUntrusted);
                 }
@@ -455,34 +457,51 @@ public final class IfcPcChecker {
                 untrustedVars.addAll(thenUntrusted);
                 untrustedVars.addAll(elseUntrusted);
                 retainValidatedOuterVars(validatedResultVars, thenValidated, thenDeclared);
+                mergeOuterTrees(varTrees, thenTrees, thenDeclared);
                 if (ifExpr.elseBranch() != null) {
                     retainValidatedOuterVars(validatedResultVars, elseValidated, elseDeclared);
+                    mergeOuterTrees(varTrees, elseTrees, elseDeclared);
                 }
                 yield condExited || thenExited || elseExited;
             }
             case MatchExpr matchExpr -> {
-                boolean scrutExited = checkExpr(matchExpr.scrutinee(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
-                boolean validatedResult = isValidationResultExpr(matchExpr.scrutinee(), untrustedVars, varTypes, validatedResultVars);
-                boolean scrutineeUntrusted = isExprUntrusted(matchExpr.scrutinee(), untrustedVars, varTypes, validatedResultVars);
-                TypeExpr scrutineeType = resolveAlias(inferExprType(matchExpr.scrutinee(), varTypes));
+                boolean scrutExited = checkExpr(matchExpr.scrutinee(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
+                ValueTree<LeafTaint> scrutTree = evalExprTree(matchExpr.scrutinee(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                boolean validatedResult = isValidationResultTree(scrutTree);
+                boolean scrutineeUntrusted = treeAnyUntrusted(scrutTree);
+                TypeExpr scrutineeType = typedProgram.resolveAlias(inferExprType(matchExpr.scrutinee(), varTypes));
                 Set<String> mergedArms = new LinkedHashSet<>();
                 boolean anyArmExited = false;
                 for (var arm : matchExpr.arms()) {
                     Set<String> armUntrusted = new LinkedHashSet<>(untrustedVars);
                     Set<String> armValidated = new LinkedHashSet<>(validatedResultVars);
                     Map<String, TypeExpr> armVarTypes = new LinkedHashMap<>(varTypes);
+                    Map<String, ValueTree<LeafTaint>> armVarTrees = new LinkedHashMap<>(varTrees);
                     Set<String> armDeclared = new LinkedHashSet<>();
                     boolean validatedOk = validatedResult && isOkConstructorPattern(arm.pattern());
+                    boolean armBranchesOnUntrusted = !validatedOk
+                        && armBranchesOnUntrusted(arm.pattern(), matchExpr.arms().size(), scrutineeType, scrutTree);
                     boolean armPc = validatedOk
                         ? (inUntrustedPc || scrutExited)
-                        : (inUntrustedPc || scrutExited || scrutineeUntrusted);
-                    bindPatternTypes(arm.pattern(), scrutineeType, scrutineeUntrusted && !validatedOk, validatedOk && !armPc, armUntrusted, armVarTypes, armDeclared);
-                    armValidated.removeAll(armDeclared);
+                        : (inUntrustedPc || scrutExited || armBranchesOnUntrusted);
+                    bindPatternTypes(
+                        arm.pattern(),
+                        scrutineeType,
+                        scrutTree,
+                        !validatedOk && armBranchesOnUntrusted,
+                        validatedOk && !armPc,
+                        armPc,
+                        armUntrusted,
+                        armVarTypes,
+                        armValidated,
+                        armVarTrees,
+                        armDeclared
+                    );
                     boolean armExited;
                     if (arm.body() instanceof BlockExpr eb) {
-                        armExited = checkBlock(eb, armUntrusted, armVarTypes, armPc, armDeclared, armValidated);
+                        armExited = checkBlock(eb, armUntrusted, armVarTypes, armPc, armDeclared, armValidated, armVarTrees);
                     } else {
-                        armExited = checkExpr(arm.body(), armUntrusted, armVarTypes, armPc, armValidated);
+                        armExited = checkExpr(arm.body(), armUntrusted, armVarTypes, armPc, armValidated, armVarTrees);
                     }
                     boolean rejectOnlyFailureArm = validatedResult && !validatedOk && !inUntrustedPc && !scrutExited
                         && exprAlwaysReturns(arm.body());
@@ -496,6 +515,7 @@ public final class IfcPcChecker {
                     armUntrusted.removeAll(armDeclared);
                     mergedArms.addAll(armUntrusted);
                     retainValidatedOuterVars(validatedResultVars, armValidated, armDeclared);
+                    mergeOuterTrees(varTrees, armVarTrees, armDeclared);
                 }
                 untrustedVars.addAll(mergedArms);
                 yield scrutExited || anyArmExited;
@@ -503,6 +523,7 @@ public final class IfcPcChecker {
             case WhileExpr whileExpr -> {
                 Set<String> loopUntrusted = new LinkedHashSet<>(untrustedVars);
                 Set<String> loopValidated = new LinkedHashSet<>(validatedResultVars);
+                Map<String, ValueTree<LeafTaint>> loopTrees = new LinkedHashMap<>(varTrees);
                 boolean loopPc = inUntrustedPc;
                 boolean loopExited = false;
                 int diagBaseline = diagnostics.size();
@@ -512,37 +533,41 @@ public final class IfcPcChecker {
                     }
                     Set<String> prev = new LinkedHashSet<>(loopUntrusted);
                     Set<String> prevValidated = new LinkedHashSet<>(loopValidated);
+                    Map<String, ValueTree<LeafTaint>> prevTrees = new LinkedHashMap<>(loopTrees);
                     boolean prevLoopPc = loopPc;
-                    boolean condExited = checkExpr(whileExpr.condition(), loopUntrusted, varTypes, loopPc, loopValidated);
-                    boolean pc = loopPc || condExited || isExprUntrusted(whileExpr.condition(), loopUntrusted, varTypes, loopValidated);
+                    boolean condExited = checkExpr(whileExpr.condition(), loopUntrusted, varTypes, loopPc, loopValidated, loopTrees);
+                    boolean pc = loopPc || condExited || isExprUntrusted(whileExpr.condition(), loopUntrusted, varTypes, loopValidated, loopTrees);
                     Set<String> bodyUntrusted = new LinkedHashSet<>(loopUntrusted);
                     Set<String> bodyValidated = new LinkedHashSet<>(loopValidated);
+                    Map<String, ValueTree<LeafTaint>> bodyTrees = new LinkedHashMap<>(loopTrees);
                     Set<String> bodyDeclared = new LinkedHashSet<>();
-                    boolean bodyExited = checkBlock(whileExpr.body(), bodyUntrusted, new LinkedHashMap<>(varTypes), pc, bodyDeclared, bodyValidated);
+                    boolean bodyExited = checkBlock(whileExpr.body(), bodyUntrusted, new LinkedHashMap<>(varTypes), pc, bodyDeclared, bodyValidated, bodyTrees);
                     bodyUntrusted.removeAll(bodyDeclared);
                     loopUntrusted.addAll(bodyUntrusted);
                     retainValidatedOuterVars(loopValidated, bodyValidated, bodyDeclared);
+                    mergeOuterTrees(loopTrees, bodyTrees, bodyDeclared);
                     if (condExited || bodyExited) {
                         loopExited = true;
                         loopPc = true;
                     }
-                    if (loopUntrusted.equals(prev) && loopValidated.equals(prevValidated) && loopPc == prevLoopPc) {
+                    if (loopUntrusted.equals(prev) && loopValidated.equals(prevValidated) && loopTrees.equals(prevTrees) && loopPc == prevLoopPc) {
                         break;
                     }
                 }
                 untrustedVars.addAll(loopUntrusted);
                 validatedResultVars.retainAll(loopValidated);
+                mergeOuterTrees(varTrees, loopTrees, Set.of());
                 yield loopExited;
             }
             case CallExpr call -> {
                 boolean curPc = inUntrustedPc;
                 boolean exited = false;
-                if (checkExpr(call.callee(), untrustedVars, varTypes, curPc, validatedResultVars)) {
+                if (checkExpr(call.callee(), untrustedVars, varTypes, curPc, validatedResultVars, varTrees)) {
                     curPc = true;
                     exited = true;
                 }
                 for (var arg : call.args()) {
-                    if (checkExpr(arg, untrustedVars, varTypes, curPc, validatedResultVars)) {
+                    if (checkExpr(arg, untrustedVars, varTypes, curPc, validatedResultVars, varTrees)) {
                         curPc = true;
                         exited = true;
                     }
@@ -555,55 +580,54 @@ public final class IfcPcChecker {
             case BlockExpr b -> {
                 Set<String> blockUntrusted = new LinkedHashSet<>(untrustedVars);
                 Set<String> blockValidated = new LinkedHashSet<>(validatedResultVars);
+                Map<String, ValueTree<LeafTaint>> blockTrees = new LinkedHashMap<>(varTrees);
                 Set<String> blockDeclared = new LinkedHashSet<>();
-                boolean exited = checkBlock(b, blockUntrusted, new LinkedHashMap<>(varTypes), inUntrustedPc, blockDeclared, blockValidated);
+                boolean exited = checkBlock(b, blockUntrusted, new LinkedHashMap<>(varTypes), inUntrustedPc, blockDeclared, blockValidated, blockTrees);
                 blockUntrusted.removeAll(blockDeclared);
                 untrustedVars.addAll(blockUntrusted);
                 retainValidatedOuterVars(validatedResultVars, blockValidated, blockDeclared);
+                mergeOuterTrees(varTrees, blockTrees, blockDeclared);
                 yield exited;
             }
             case ScopeExpr s -> {
                 Set<String> scopeUntrusted = new LinkedHashSet<>(untrustedVars);
                 Set<String> scopeValidated = new LinkedHashSet<>(validatedResultVars);
+                Map<String, ValueTree<LeafTaint>> scopeTrees = new LinkedHashMap<>(varTrees);
                 Set<String> scopeDeclared = new LinkedHashSet<>();
-                boolean exited = checkBlock(s.body(), scopeUntrusted, new LinkedHashMap<>(varTypes), inUntrustedPc, scopeDeclared, scopeValidated);
+                boolean exited = checkBlock(s.body(), scopeUntrusted, new LinkedHashMap<>(varTypes), inUntrustedPc, scopeDeclared, scopeValidated, scopeTrees);
                 scopeUntrusted.removeAll(scopeDeclared);
                 untrustedVars.addAll(scopeUntrusted);
                 retainValidatedOuterVars(validatedResultVars, scopeValidated, scopeDeclared);
+                mergeOuterTrees(varTrees, scopeTrees, scopeDeclared);
                 yield exited;
             }
             case ForkExpr f -> {
                 Set<String> forkUntrusted = new LinkedHashSet<>(untrustedVars);
                 Set<String> forkValidated = new LinkedHashSet<>(validatedResultVars);
+                Map<String, ValueTree<LeafTaint>> forkTrees = new LinkedHashMap<>(varTrees);
                 Set<String> forkDeclared = new LinkedHashSet<>();
-                checkBlock(f.body(), forkUntrusted, new LinkedHashMap<>(varTypes), inUntrustedPc, forkDeclared, forkValidated);
+                checkBlock(f.body(), forkUntrusted, new LinkedHashMap<>(varTypes), inUntrustedPc, forkDeclared, forkValidated, forkTrees);
                 forkUntrusted.removeAll(forkDeclared);
                 untrustedVars.addAll(forkUntrusted);
                 retainValidatedOuterVars(validatedResultVars, forkValidated, forkDeclared);
+                mergeOuterTrees(varTrees, forkTrees, forkDeclared);
                 yield false;
             }
             case ForExpr f -> {
-                boolean iterExited = checkExpr(f.iterable(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
-                boolean iterUntrusted = isExprUntrusted(f.iterable(), untrustedVars, varTypes, validatedResultVars);
-                TypeExpr iterType = resolveAlias(inferExprType(f.iterable(), varTypes));
+                boolean iterExited = checkExpr(f.iterable(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
+                boolean iterUntrusted = isExprUntrusted(f.iterable(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                TypeExpr iterType = typedProgram.resolveAlias(inferExprType(f.iterable(), varTypes));
                 TypeExpr elemType = extractCollectionElementType(iterType);
-                boolean elemUntrusted = iterUntrusted || isUntrustedType(elemType);
+                ValueTree<LeafTaint> elemTree = iterUntrusted
+                    ? ValueTree.ofLeaf(LeafTaint.UNTRUSTED)
+                    : treeFromType(elemType, false);
                 boolean loopPc = inUntrustedPc || iterExited || iterUntrusted;
                 boolean loopExited = iterExited;
                 Set<String> loopUntrusted = new LinkedHashSet<>(untrustedVars);
                 Set<String> loopValidated = new LinkedHashSet<>(validatedResultVars);
-                if (elemUntrusted) {
-                    loopUntrusted.add(f.varName());
-                } else {
-                    loopUntrusted.remove(f.varName());
-                }
-                loopValidated.remove(f.varName());
                 Map<String, TypeExpr> loopVarTypes = new LinkedHashMap<>(varTypes);
-                if (elemType != null) {
-                    loopVarTypes.put(f.varName(), elemType);
-                } else {
-                    loopVarTypes.remove(f.varName());
-                }
+                Map<String, ValueTree<LeafTaint>> loopTrees = new LinkedHashMap<>(varTrees);
+                bindVarState(f.varName(), elemType, elemTree, loopUntrusted, loopVarTypes, loopValidated, loopTrees);
                 int diagBaseline = diagnostics.size();
                 while (true) {
                     while (diagnostics.size() > diagBaseline) {
@@ -611,56 +635,67 @@ public final class IfcPcChecker {
                     }
                     Set<String> prev = new LinkedHashSet<>(loopUntrusted);
                     Set<String> prevValidated = new LinkedHashSet<>(loopValidated);
+                    Map<String, ValueTree<LeafTaint>> prevTrees = new LinkedHashMap<>(loopTrees);
                     boolean prevLoopPc = loopPc;
                     Set<String> bodyUntrusted = new LinkedHashSet<>(loopUntrusted);
                     Set<String> bodyValidated = new LinkedHashSet<>(loopValidated);
+                    Map<String, ValueTree<LeafTaint>> bodyTrees = new LinkedHashMap<>(loopTrees);
                     Set<String> bodyDeclared = new LinkedHashSet<>();
                     bodyDeclared.add(f.varName());
-                    boolean bodyExited = checkBlock(f.body(), bodyUntrusted, new LinkedHashMap<>(loopVarTypes), loopPc, bodyDeclared, bodyValidated);
+                    boolean bodyExited = checkBlock(f.body(), bodyUntrusted, new LinkedHashMap<>(loopVarTypes), loopPc, bodyDeclared, bodyValidated, bodyTrees);
                     bodyUntrusted.removeAll(bodyDeclared);
                     loopUntrusted.addAll(bodyUntrusted);
                     retainValidatedOuterVars(loopValidated, bodyValidated, bodyDeclared);
+                    mergeOuterTrees(loopTrees, bodyTrees, bodyDeclared);
                     if (bodyExited) {
                         loopExited = true;
                         loopPc = true;
                     }
-                    if (loopUntrusted.equals(prev) && loopValidated.equals(prevValidated) && loopPc == prevLoopPc) {
+                    if (loopUntrusted.equals(prev) && loopValidated.equals(prevValidated) && loopTrees.equals(prevTrees) && loopPc == prevLoopPc) {
                         break;
                     }
                 }
                 loopUntrusted.remove(f.varName());
                 untrustedVars.addAll(loopUntrusted);
                 validatedResultVars.retainAll(loopValidated);
+                mergeOuterTrees(varTrees, loopTrees, Set.of(f.varName()));
                 yield loopExited;
             }
             case BinaryExpr b -> {
                 boolean curPc = inUntrustedPc;
-                boolean leftExited = checkExpr(b.left(), untrustedVars, varTypes, curPc, validatedResultVars);
+                boolean leftExited = checkExpr(b.left(), untrustedVars, varTypes, curPc, validatedResultVars, varTrees);
                 if (leftExited) {
                     curPc = true;
                 }
                 boolean rightPc = curPc;
                 if (b.op() == BinaryExpr.BinaryOp.AND || b.op() == BinaryExpr.BinaryOp.OR) {
-                    rightPc = curPc || isExprUntrusted(b.left(), untrustedVars, varTypes, validatedResultVars);
+                    rightPc = curPc || isExprUntrusted(b.left(), untrustedVars, varTypes, validatedResultVars, varTrees);
                 }
-                boolean rightExited = checkExpr(b.right(), untrustedVars, varTypes, rightPc, validatedResultVars);
+                boolean rightExited = checkExpr(b.right(), untrustedVars, varTypes, rightPc, validatedResultVars, varTrees);
                 yield leftExited || rightExited;
             }
-            case UnaryExpr u -> checkExpr(u.operand(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
-            case ParenExpr p -> checkExpr(p.inner(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+            case UnaryExpr u -> checkExpr(u.operand(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
+            case ParenExpr p -> checkExpr(p.inner(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
             case PropagateExpr p -> {
-                boolean innerExited = checkExpr(p.inner(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
-                boolean untrustedInner = !isValidationResultExpr(p.inner(), untrustedVars, varTypes, validatedResultVars)
-                    && isExprUntrusted(p.inner(), untrustedVars, varTypes, validatedResultVars);
+                boolean innerExited = checkExpr(p.inner(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
+                ValueTree<LeafTaint> innerTree = evalExprTree(p.inner(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                boolean untrustedInner;
+                if (isValidationResultTree(innerTree)) {
+                    untrustedInner = false;
+                } else if (innerTree instanceof ValueTree.Fields<LeafTaint> fields && fields.field(TAG_FIELD) != null) {
+                    untrustedInner = treeAnyUntrusted(fields.field(TAG_FIELD));
+                } else {
+                    untrustedInner = treeAnyUntrusted(innerTree);
+                }
                 yield inUntrustedPc || innerExited || untrustedInner;
             }
-            case FieldAccessExpr fa -> checkExpr(fa.object(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
-            case ConsumeExpr c -> checkExpr(c.target(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars);
+            case FieldAccessExpr fa -> checkExpr(fa.object(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
+            case ConsumeExpr c -> checkExpr(c.target(), untrustedVars, varTypes, inUntrustedPc, validatedResultVars, varTrees);
             case TupleExpr t -> {
                 boolean curPc = inUntrustedPc;
                 boolean exited = false;
                 for (var elem : t.elements()) {
-                    if (checkExpr(elem, untrustedVars, varTypes, curPc, validatedResultVars)) {
+                    if (checkExpr(elem, untrustedVars, varTypes, curPc, validatedResultVars, varTrees)) {
                         curPc = true;
                         exited = true;
                     }
@@ -671,7 +706,7 @@ public final class IfcPcChecker {
                 boolean curPc = inUntrustedPc;
                 boolean exited = false;
                 for (var field : c.fields()) {
-                    if (checkExpr(field.value(), untrustedVars, varTypes, curPc, validatedResultVars)) {
+                    if (checkExpr(field.value(), untrustedVars, varTypes, curPc, validatedResultVars, varTrees)) {
                         curPc = true;
                         exited = true;
                     }
@@ -682,120 +717,474 @@ public final class IfcPcChecker {
                 Set<String> lambdaUntrusted = new LinkedHashSet<>(untrustedVars);
                 Set<String> lambdaValidated = new LinkedHashSet<>(validatedResultVars);
                 Map<String, TypeExpr> lambdaVarTypes = new LinkedHashMap<>(varTypes);
+                Map<String, ValueTree<LeafTaint>> lambdaVarTrees = new LinkedHashMap<>(varTrees);
                 Set<String> lambdaDeclared = new LinkedHashSet<>();
                 for (var p : l.params()) {
                     lambdaDeclared.add(p.name());
-                    TypeExpr resolved = resolveAlias(p.type());
-                    if (resolved != null) {
-                        lambdaVarTypes.put(p.name(), resolved);
-                    } else {
-                        lambdaVarTypes.remove(p.name());
-                    }
-                    if (isUntrustedType(resolved)) {
-                        lambdaUntrusted.add(p.name());
-                        lambdaValidated.remove(p.name());
-                    } else {
-                        lambdaUntrusted.remove(p.name());
-                        if (isValidationResultType(resolved)) {
-                            lambdaValidated.add(p.name());
-                        } else {
-                            lambdaValidated.remove(p.name());
-                        }
-                    }
+                    TypeExpr resolved = typedProgram.resolveAlias(p.type());
+                    bindVarState(p.name(), resolved, treeFromType(resolved, false), lambdaUntrusted, lambdaVarTypes, lambdaValidated, lambdaVarTrees);
                 }
-                checkBlock(l.body(), lambdaUntrusted, lambdaVarTypes, inUntrustedPc, lambdaDeclared, lambdaValidated);
+                checkBlock(l.body(), lambdaUntrusted, lambdaVarTypes, inUntrustedPc, lambdaDeclared, lambdaValidated, lambdaVarTrees);
                 yield false;
             }
-            default -> false;
+            case LiteralExpr _, IdentExpr _, HoleExpr _ -> false;
+        };
+    }
+
+    private boolean armBranchesOnUntrusted(
+        Pattern pattern,
+        int armCount,
+        TypeExpr scrutineeType,
+        ValueTree<LeafTaint> scrutTree
+    ) {
+        if (scrutTree instanceof ValueTree.Leaf<LeafTaint> lf && lf.value().untrusted()) {
+            return true;
+        }
+        if (armCount > 1 && (pattern instanceof WildcardPattern || pattern instanceof BindingPattern)) {
+            return treeAnyUntrusted(scrutTree);
+        }
+        return patternBranchesOnUntrusted(pattern, scrutineeType, scrutTree);
+    }
+
+    private boolean patternBranchesOnUntrusted(
+        Pattern pattern,
+        TypeExpr expectedType,
+        ValueTree<LeafTaint> valueTree
+    ) {
+        if (pattern == null) return false;
+        TypeExpr resolvedExpected = typedProgram.resolveAlias(expectedType);
+        return switch (pattern) {
+            case WildcardPattern _, BindingPattern _ -> false;
+            case LiteralPattern _ -> treeAnyUntrusted(valueTree) || isUntrustedType(resolvedExpected);
+            case ConstructorPattern cp -> {
+                String shortCtor = cp.typePath().contains(".")
+                    ? cp.typePath().substring(cp.typePath().lastIndexOf('.') + 1)
+                    : cp.typePath();
+                if (isOkConstructorPattern(cp) && isValidationResultTree(valueTree)) {
+                    yield false;
+                }
+                TypeExpr unwrapped = typedProgram.normalizer().unwrapToCarrier(resolvedExpected);
+                boolean irrefutableProduct = !isUntrustedType(resolvedExpected)
+                    && !(valueTree instanceof ValueTree.Leaf<LeafTaint> lf && lf.value().untrusted())
+                    && (shortCtor.equals("Pair")
+                        || resolveRecordDecl(shortCtor, unwrapped) != null
+                        || resolveDataDecl(shortCtor, unwrapped) != null);
+                boolean cleanTaggedSum = !isUntrustedType(resolvedExpected)
+                    && valueTree instanceof ValueTree.Fields<LeafTaint> fields
+                    && fields.field(TAG_FIELD) != null
+                    && !treeAnyUntrusted(fields.field(TAG_FIELD));
+                if (!irrefutableProduct && !cleanTaggedSum
+                    && (treeAnyUntrusted(valueTree) || isUntrustedType(resolvedExpected))) {
+                    yield true;
+                }
+                List<TypeExpr> fieldTypes = resolveConstructorPatternFieldTypes(shortCtor, resolvedExpected);
+                for (int i = 0; i < cp.fields().size(); i++) {
+                    var f = cp.fields().get(i);
+                    String declaredFieldName = resolveConstructorPatternFieldName(shortCtor, resolvedExpected, f.name(), i);
+                    TypeExpr fieldType = resolveConstructorPatternFieldType(shortCtor, resolvedExpected, declaredFieldName, i, fieldTypes);
+                    ValueTree<LeafTaint> fieldTree = resolvePatternFieldTree(valueTree, shortCtor, declaredFieldName, f.name(), i, fieldType, false);
+                    if (f.pattern() != null && patternBranchesOnUntrusted(f.pattern(), fieldType, fieldTree)) {
+                        yield true;
+                    }
+                }
+                yield false;
+            }
         };
     }
 
     private void bindPatternTypes(
         Pattern pattern,
         TypeExpr expectedType,
+        ValueTree<LeafTaint> valueTree,
         boolean parentUntrusted,
         boolean validatedOk,
+        boolean inUntrustedPc,
         Set<String> armUntrusted,
         Map<String, TypeExpr> armVarTypes,
+        Set<String> armValidated,
+        Map<String, ValueTree<LeafTaint>> armVarTrees,
         Set<String> armDeclared
     ) {
         if (pattern == null) return;
-        TypeExpr resolvedExpected = resolveAlias(expectedType);
+        TypeExpr resolvedExpected = typedProgram.resolveAlias(expectedType);
         switch (pattern) {
             case BindingPattern bp -> {
                 armDeclared.add(bp.name());
-                if (resolvedExpected != null) {
-                    armVarTypes.put(bp.name(), resolvedExpected);
-                } else {
-                    armVarTypes.remove(bp.name());
-                }
-                if (validatedOk) {
-                    armUntrusted.remove(bp.name());
-                } else if (parentUntrusted || isUntrustedType(resolvedExpected)) {
-                    armUntrusted.add(bp.name());
-                } else {
-                    armUntrusted.remove(bp.name());
-                }
+                ValueTree<LeafTaint> boundTree = resolveBoundPatternTree(
+                    resolvedExpected, valueTree, parentUntrusted, validatedOk, inUntrustedPc);
+                bindVarState(bp.name(), resolvedExpected, boundTree, armUntrusted, armVarTypes, armValidated, armVarTrees);
             }
             case ConstructorPattern cp -> {
                 String shortCtor = cp.typePath().contains(".")
                     ? cp.typePath().substring(cp.typePath().lastIndexOf('.') + 1)
                     : cp.typePath();
+                boolean thisValidatedOk = validatedOk
+                    || (!inUntrustedPc && isOkConstructorPattern(cp) && isValidationResultTree(valueTree));
+                boolean tagUntrusted = valueTree instanceof ValueTree.Fields<LeafTaint> flds
+                    && treeAnyUntrusted(flds.field(TAG_FIELD));
                 List<TypeExpr> fieldTypes = resolveConstructorPatternFieldTypes(shortCtor, resolvedExpected);
                 for (int i = 0; i < cp.fields().size(); i++) {
                     var f = cp.fields().get(i);
-                    TypeExpr fieldType = resolveConstructorPatternFieldType(shortCtor, resolvedExpected, f.name(), i, fieldTypes);
+                    String declaredFieldName = resolveConstructorPatternFieldName(shortCtor, resolvedExpected, f.name(), i);
+                    TypeExpr fieldType = resolveConstructorPatternFieldType(shortCtor, resolvedExpected, declaredFieldName, i, fieldTypes);
+                    ValueTree<LeafTaint> fieldTree = resolvePatternFieldTree(valueTree, shortCtor, declaredFieldName, f.name(), i, fieldType, thisValidatedOk);
+                    boolean fieldParentUntrusted = !thisValidatedOk
+                        && (parentUntrusted || tagUntrusted
+                            || (valueTree instanceof ValueTree.Leaf<LeafTaint> lf && lf.value().untrusted()));
                     if (f.pattern() != null) {
-                        bindPatternTypes(f.pattern(), fieldType, parentUntrusted, validatedOk, armUntrusted, armVarTypes, armDeclared);
+                        bindPatternTypes(
+                            f.pattern(),
+                            fieldType,
+                            fieldTree,
+                            fieldParentUntrusted,
+                            thisValidatedOk,
+                            inUntrustedPc,
+                            armUntrusted,
+                            armVarTypes,
+                            armValidated,
+                            armVarTrees,
+                            armDeclared
+                        );
                     } else if (f.name() != null) {
                         armDeclared.add(f.name());
-                        if (fieldType != null) {
-                            armVarTypes.put(f.name(), fieldType);
-                        } else {
-                            armVarTypes.remove(f.name());
-                        }
-                        if (validatedOk) {
-                            armUntrusted.remove(f.name());
-                        } else if (parentUntrusted || isUntrustedType(fieldType)) {
-                            armUntrusted.add(f.name());
-                        } else {
-                            armUntrusted.remove(f.name());
-                        }
+                        ValueTree<LeafTaint> boundTree = resolveBoundPatternTree(
+                            fieldType, fieldTree, fieldParentUntrusted, thisValidatedOk, inUntrustedPc);
+                        bindVarState(f.name(), fieldType, boundTree, armUntrusted, armVarTypes, armValidated, armVarTrees);
                     }
                 }
             }
-            default -> {}
+            case WildcardPattern _, LiteralPattern _ -> {}
         }
     }
 
+    private ValueTree<LeafTaint> resolvePatternFieldTree(
+        ValueTree<LeafTaint> parentTree,
+        String shortCtor,
+        String declaredFieldName,
+        String rawFieldName,
+        int index,
+        TypeExpr fieldType,
+        boolean validatedOk
+    ) {
+        if (validatedOk) {
+            return ValueTree.ofLeaf(LeafTaint.VALIDATED_SUCCESS);
+        }
+        if (parentTree instanceof ValueTree.Fields<LeafTaint> fields) {
+            ValueTree<LeafTaint> found = null;
+            if (shortCtor != null) {
+                if (shortCtor.equals("Some") || shortCtor.equals("Ok")) {
+                    found = fields.field(shortCtor + ".value");
+                    if (found == null && declaredFieldName != null) {
+                        found = fields.field(shortCtor + "." + declaredFieldName);
+                    }
+                } else if (shortCtor.equals("Err")) {
+                    found = fields.field("Err.error");
+                    if (found == null && declaredFieldName != null) {
+                        found = fields.field("Err." + declaredFieldName);
+                    }
+                } else {
+                    if (declaredFieldName != null) {
+                        found = fields.field(shortCtor + "." + declaredFieldName);
+                    }
+                    if (found == null && rawFieldName != null) {
+                        found = fields.field(shortCtor + "." + rawFieldName);
+                    }
+                    if (found == null) {
+                        found = fields.field(shortCtor + "." + index);
+                    }
+                }
+            }
+            if (found == null && declaredFieldName != null) {
+                found = fields.field(declaredFieldName);
+            }
+            if (found == null && rawFieldName != null) {
+                found = fields.field(rawFieldName);
+            }
+            if (found != null) {
+                return refineTreeWithType(found, fieldType);
+            }
+            if (treeAnyUntrusted(fields.field(TAG_FIELD))) {
+                return ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+            }
+            return treeFromType(fieldType, false);
+        }
+        if (parentTree instanceof ValueTree.Tuple<LeafTaint> tup) {
+            if (index >= 0 && index < tup.elements().size()) {
+                return refineTreeWithType(tup.elements().get(index), fieldType);
+            }
+            if (treeAnyUntrusted(parentTree)) {
+                return ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+            }
+            return treeFromType(fieldType, false);
+        }
+        if (parentTree instanceof ValueTree.Leaf<LeafTaint> lf && lf.value().untrusted()) {
+            return ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+        }
+        return treeFromType(fieldType, false);
+    }
+
+    private ValueTree<LeafTaint> resolveBoundPatternTree(
+        TypeExpr resolvedExpected,
+        ValueTree<LeafTaint> valueTree,
+        boolean parentUntrusted,
+        boolean validatedOk,
+        boolean inUntrustedPc
+    ) {
+        if (validatedOk && !inUntrustedPc) {
+            return ValueTree.ofLeaf(LeafTaint.VALIDATED_SUCCESS);
+        }
+        ValueTree<LeafTaint> base = valueTree != null
+            ? refineTreeWithType(valueTree, resolvedExpected)
+            : treeFromType(resolvedExpected, false);
+        base = applyTypeTaint(base, resolvedExpected);
+        if (parentUntrusted) {
+            base = taintTree(base);
+        }
+        if (inUntrustedPc) {
+            base = clearValidatedOnTree(base);
+        }
+        return base;
+    }
+
+    private RecordDecl resolveRecordDecl(String ctorName, TypeExpr carrier) {
+        if (ctorName != null) {
+            TopLevelDecl decl = typeDecls.get(ctorName);
+            if (decl instanceof RecordDecl r) return r;
+            RecordDecl tpRec = typedProgram.recordDecls().get(ctorName);
+            if (tpRec != null) return tpRec;
+        }
+        String carrierName = carrierTypeName(carrier);
+        if (carrierName != null) {
+            TopLevelDecl decl = typeDecls.get(carrierName);
+            if (decl instanceof RecordDecl r) return r;
+            return typedProgram.recordDecls().get(carrierName);
+        }
+        return null;
+    }
+
+    private DataDecl resolveDataDecl(String ctorName, TypeExpr carrier) {
+        if (ctorName != null) {
+            TopLevelDecl decl = typeDecls.get(ctorName);
+            if (decl instanceof DataDecl d) return d;
+            DataDecl tpData = typedProgram.dataDecls().get(ctorName);
+            if (tpData != null) return tpData;
+        }
+        String carrierName = carrierTypeName(carrier);
+        if (carrierName != null) {
+            TopLevelDecl decl = typeDecls.get(carrierName);
+            if (decl instanceof DataDecl d) return d;
+            return typedProgram.dataDecls().get(carrierName);
+        }
+        return null;
+    }
+
+    private record EnumVariantMatch(EnumDecl enumDecl, Variant variant) {}
+
+    private EnumDecl resolveEnumDeclByName(String name) {
+        if (name == null || name.isEmpty()) return null;
+        TopLevelDecl decl = typeDecls.get(name);
+        if (decl instanceof EnumDecl e) return e;
+        EnumDecl direct = typedProgram.enumDecls().get(name);
+        if (direct != null) return direct;
+        if (typedProgram.typeAliases().containsKey(name)) {
+            TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(new SimpleTypeExpr(name, null));
+            String resolvedName = carrierTypeName(carrier);
+            if (resolvedName != null) {
+                TopLevelDecl rd = typeDecls.get(resolvedName);
+                if (rd instanceof EnumDecl re) return re;
+                return typedProgram.enumDecls().get(resolvedName);
+            }
+        }
+        return null;
+    }
+
+    private EnumVariantMatch resolveEnumVariant(String path, TypeExpr hintType) {
+        if (path == null || path.isEmpty()) return null;
+        int dot = path.lastIndexOf('.');
+        String shortName = dot >= 0 ? path.substring(dot + 1) : path;
+        String qualifier = dot >= 0 ? path.substring(0, dot) : null;
+
+        if (qualifier != null) {
+            EnumDecl ed = resolveEnumDeclByName(qualifier);
+            if (ed != null) {
+                for (Variant v : ed.variants()) {
+                    if (v.name().equals(shortName)) {
+                        return new EnumVariantMatch(ed, v);
+                    }
+                }
+            }
+            return null;
+        }
+
+        if (hintType != null) {
+            TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(hintType);
+            EnumDecl ed = resolveEnumDecl(carrier);
+            if (ed != null) {
+                for (Variant v : ed.variants()) {
+                    if (v.name().equals(shortName)) {
+                        return new EnumVariantMatch(ed, v);
+                    }
+                }
+            }
+        }
+
+        for (EnumDecl ed : allEnumDecls()) {
+            for (Variant v : ed.variants()) {
+                if (v.name().equals(shortName)) {
+                    return new EnumVariantMatch(ed, v);
+                }
+            }
+        }
+        return null;
+    }
+
+    private EnumDecl resolveEnumDecl(TypeExpr carrier) {
+        String carrierName = carrierTypeName(carrier);
+        if (carrierName == null) return null;
+        TopLevelDecl decl = typeDecls.get(carrierName);
+        if (decl instanceof EnumDecl e) return e;
+        return typedProgram.enumDecls().get(carrierName);
+    }
+
+    private Collection<EnumDecl> allEnumDecls() {
+        Map<String, EnumDecl> merged = new LinkedHashMap<>();
+        for (var entry : typeDecls.entrySet()) {
+            if (entry.getValue() instanceof EnumDecl e) {
+                merged.put(entry.getKey(), e);
+            }
+        }
+        merged.putAll(typedProgram.enumDecls());
+        return merged.values();
+    }
+
+    private String carrierTypeName(TypeExpr carrier) {
+        if (carrier == null) return null;
+        return switch (carrier) {
+            case SimpleTypeExpr s -> s.name();
+            case GenericTypeExpr g -> g.name();
+            case UnitTypeExpr _, CapabilityTypeExpr _, CaptureSetTypeExpr _,
+                 RefinedTypeExpr _, RangeTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> null;
+        };
+    }
+
+    private String resolveConstructorPatternFieldName(
+        String ctorName,
+        TypeExpr scrutineeType,
+        String patternFieldName,
+        int index
+    ) {
+        if (ctorName != null) {
+            if (ctorName.equals("Some") || ctorName.equals("Ok")) {
+                return patternFieldName != null ? patternFieldName : "value";
+            }
+            if (ctorName.equals("Err")) {
+                return patternFieldName != null ? patternFieldName : "error";
+            }
+            if (ctorName.equals("Pair")) {
+                if (patternFieldName != null) return patternFieldName;
+                return index == 0 ? "first" : (index == 1 ? "second" : null);
+            }
+        }
+        TypeExpr unwrapped = typedProgram.normalizer().unwrapToCarrier(scrutineeType);
+        RecordDecl rec = resolveRecordDecl(ctorName, unwrapped);
+        if (rec != null) {
+            if (patternFieldName != null) {
+                for (var p : rec.params()) {
+                    if (p.name().equals(patternFieldName)) return patternFieldName;
+                }
+            }
+            if (index >= 0 && index < rec.params().size()) {
+                return rec.params().get(index).name();
+            }
+        }
+        DataDecl data = resolveDataDecl(ctorName, unwrapped);
+        if (data != null) {
+            if (patternFieldName != null) {
+                for (var f : data.fields()) {
+                    if (f.name().equals(patternFieldName)) return patternFieldName;
+                }
+            }
+            if (index >= 0 && index < data.fields().size()) {
+                return data.fields().get(index).name();
+            }
+        }
+        EnumDecl matchedEnum = resolveEnumDecl(unwrapped);
+        if (matchedEnum != null) {
+            String found = findVariantFieldName(matchedEnum, ctorName, patternFieldName, index);
+            if (found != null) return found;
+        }
+        for (var e : allEnumDecls()) {
+            String found = findVariantFieldName(e, ctorName, patternFieldName, index);
+            if (found != null) return found;
+        }
+        return patternFieldName;
+    }
+
+    private String findVariantFieldName(EnumDecl e, String ctorName, String patternFieldName, int index) {
+        for (var v : e.variants()) {
+            if (v.name().equals(ctorName)) {
+                if (patternFieldName != null) {
+                    for (var f : v.fields()) {
+                        if (f.name().equals(patternFieldName)) return patternFieldName;
+                    }
+                }
+                if (index >= 0 && index < v.fields().size()) {
+                    return v.fields().get(index).name();
+                }
+            }
+        }
+        return null;
+    }
+
     private List<TypeExpr> resolveConstructorPatternFieldTypes(String ctorName, TypeExpr scrutineeType) {
-        TypeExpr unwrapped = unwrapTypeWrappers(scrutineeType);
+        TypeExpr unwrapped = typedProgram.normalizer().unwrapToCarrier(scrutineeType);
         if (ctorName.equals("Some") && unwrapped instanceof GenericTypeExpr g && g.name().equals("Option") && !g.typeArgs().isEmpty()) {
-            return List.of(resolveAlias(g.typeArgs().get(0)));
+            return List.of(typedProgram.resolveAlias(g.typeArgs().get(0)));
         }
         if (ctorName.equals("Ok") && unwrapped instanceof GenericTypeExpr g && g.name().equals("Result") && !g.typeArgs().isEmpty()) {
-            return List.of(resolveAlias(g.typeArgs().get(0)));
+            return List.of(typedProgram.resolveAlias(g.typeArgs().get(0)));
         }
         if (ctorName.equals("Err") && unwrapped instanceof GenericTypeExpr g && g.name().equals("Result") && g.typeArgs().size() >= 2) {
-            return List.of(resolveAlias(g.typeArgs().get(1)));
+            return List.of(typedProgram.resolveAlias(g.typeArgs().get(1)));
         }
-        TopLevelDecl decl = typeDecls.get(ctorName);
-        if (decl instanceof RecordDecl r) {
-            return r.params().stream().map(p -> resolveAlias(p.type())).toList();
+        if (ctorName.equals("Pair") && unwrapped instanceof GenericTypeExpr g && g.name().equals("Pair") && !g.typeArgs().isEmpty()) {
+            return g.typeArgs().stream().map(typedProgram::resolveAlias).toList();
         }
-        if (decl instanceof DataDecl d) {
-            return d.fields().stream().map(f -> resolveAlias(f.type())).toList();
+        RecordDecl rec = resolveRecordDecl(ctorName, unwrapped);
+        if (rec != null) {
+            TypeExpr ownerType = scrutineeType != null ? scrutineeType : new SimpleTypeExpr(rec.name(), rec.span());
+            return rec.params().stream().map(p -> {
+                TypeExpr ft = typedProgram.resolveFieldType(ownerType, p.name());
+                return ft != null ? ft : typedProgram.resolveAlias(p.type());
+            }).toList();
         }
-        // Look up enum variant
-        for (var td : typeDecls.values()) {
-            if (td instanceof EnumDecl e) {
-                Map<String, TypeExpr> subst = buildEnumSubst(e, unwrapped);
-                for (var v : e.variants()) {
-                    if (v.name().equals(ctorName)) {
-                        return v.fields().stream()
-                            .map(f -> resolveAlias(substituteTypeParams(f.type(), subst)))
-                            .toList();
-                    }
+        DataDecl data = resolveDataDecl(ctorName, unwrapped);
+        if (data != null) {
+            TypeExpr ownerType = scrutineeType != null ? scrutineeType : new SimpleTypeExpr(data.name(), data.span());
+            return data.fields().stream().map(f -> {
+                TypeExpr ft = typedProgram.resolveFieldType(ownerType, f.name());
+                return ft != null ? ft : typedProgram.resolveAlias(f.type());
+            }).toList();
+        }
+        // Look up enum variant (prefer the scrutinee's declared enum first)
+        EnumDecl matchedEnum = resolveEnumDecl(unwrapped);
+        if (matchedEnum != null) {
+            Map<String, TypeExpr> subst = buildEnumSubst(matchedEnum, unwrapped);
+            for (var v : matchedEnum.variants()) {
+                if (v.name().equals(ctorName)) {
+                    return v.fields().stream()
+                        .map(f -> typedProgram.resolveAlias(TypeNormalizer.substituteTypeParams(f.type(), subst)))
+                        .toList();
+                }
+            }
+        }
+        for (var e : allEnumDecls()) {
+            Map<String, TypeExpr> subst = buildEnumSubst(e, unwrapped);
+            for (var v : e.variants()) {
+                if (v.name().equals(ctorName)) {
+                    return v.fields().stream()
+                        .map(f -> typedProgram.resolveAlias(TypeNormalizer.substituteTypeParams(f.type(), subst)))
+                        .toList();
                 }
             }
         }
@@ -810,26 +1199,49 @@ public final class IfcPcChecker {
         List<TypeExpr> positionalTypes
     ) {
         if (fieldName != null) {
-            TopLevelDecl decl = typeDecls.get(ctorName);
-            if (decl instanceof RecordDecl r) {
-                for (var p : r.params()) {
-                    if (p.name().equals(fieldName)) return resolveAlias(p.type());
-                }
-            } else if (decl instanceof DataDecl d) {
-                for (var f : d.fields()) {
-                    if (f.name().equals(fieldName)) return resolveAlias(f.type());
+            if (scrutineeType != null) {
+                TypeExpr viaScrutinee = typedProgram.resolveFieldType(scrutineeType, fieldName);
+                if (viaScrutinee != null) {
+                    return viaScrutinee;
                 }
             }
-            TypeExpr unwrapped = unwrapTypeWrappers(scrutineeType);
-            for (var td : typeDecls.values()) {
-                if (td instanceof EnumDecl e) {
-                    Map<String, TypeExpr> subst = buildEnumSubst(e, unwrapped);
-                    for (var v : e.variants()) {
-                        if (v.name().equals(ctorName)) {
-                            for (var f : v.fields()) {
-                                if (f.name().equals(fieldName)) {
-                                    return resolveAlias(substituteTypeParams(f.type(), subst));
-                                }
+            TypeExpr viaCtor = typedProgram.resolveFieldType(new SimpleTypeExpr(ctorName, null), fieldName);
+            if (viaCtor != null) {
+                return viaCtor;
+            }
+            TypeExpr unwrapped = typedProgram.normalizer().unwrapToCarrier(scrutineeType);
+            RecordDecl rec = resolveRecordDecl(ctorName, unwrapped);
+            if (rec != null) {
+                for (var p : rec.params()) {
+                    if (p.name().equals(fieldName)) return typedProgram.resolveAlias(p.type());
+                }
+            }
+            DataDecl data = resolveDataDecl(ctorName, unwrapped);
+            if (data != null) {
+                for (var f : data.fields()) {
+                    if (f.name().equals(fieldName)) return typedProgram.resolveAlias(f.type());
+                }
+            }
+            EnumDecl matchedEnum = resolveEnumDecl(unwrapped);
+            if (matchedEnum != null) {
+                Map<String, TypeExpr> subst = buildEnumSubst(matchedEnum, unwrapped);
+                for (var v : matchedEnum.variants()) {
+                    if (v.name().equals(ctorName)) {
+                        for (var f : v.fields()) {
+                            if (f.name().equals(fieldName)) {
+                                return typedProgram.resolveAlias(TypeNormalizer.substituteTypeParams(f.type(), subst));
+                            }
+                        }
+                    }
+                }
+            }
+            for (var e : allEnumDecls()) {
+                Map<String, TypeExpr> subst = buildEnumSubst(e, unwrapped);
+                for (var v : e.variants()) {
+                    if (v.name().equals(ctorName)) {
+                        for (var f : v.fields()) {
+                            if (f.name().equals(fieldName)) {
+                                return typedProgram.resolveAlias(TypeNormalizer.substituteTypeParams(f.type(), subst));
                             }
                         }
                     }
@@ -849,27 +1261,11 @@ public final class IfcPcChecker {
         return subst;
     }
 
-    private TypeExpr unwrapTypeWrappers(TypeExpr type) {
-        TypeExpr cur = resolveAlias(type);
-        while (cur != null) {
-            if (cur instanceof CapabilityTypeExpr c) {
-                cur = resolveAlias(c.inner());
-            } else if (cur instanceof RefinedTypeExpr r) {
-                cur = resolveAlias(r.baseType());
-            } else if (cur instanceof RangeTypeExpr r) {
-                cur = resolveAlias(r.baseType());
-            } else {
-                break;
-            }
-        }
-        return cur;
-    }
-
     private TypeExpr extractCollectionElementType(TypeExpr iterType) {
-        TypeExpr unwrapped = unwrapTypeWrappers(iterType);
+        TypeExpr unwrapped = typedProgram.normalizer().unwrapToCarrier(iterType);
         if (unwrapped instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()
             && (g.name().equals("List") || g.name().equals("Seq") || g.name().equals("Array") || g.name().equals("MutableList") || g.name().equals("Set"))) {
-            return resolveAlias(g.typeArgs().get(0));
+            return typedProgram.resolveAlias(g.typeArgs().get(0));
         }
         return null;
     }
@@ -879,7 +1275,7 @@ public final class IfcPcChecker {
         return switch (expr) {
             case IdentExpr id -> {
                 if (varTypes.containsKey(id.name())) {
-                    yield resolveAlias(varTypes.get(id.name()));
+                    yield typedProgram.resolveAlias(varTypes.get(id.name()));
                 }
                 FnDecl fn = fnDecls.get(id.name());
                 if (fn != null) {
@@ -891,13 +1287,13 @@ public final class IfcPcChecker {
                         fn.span()
                     );
                 }
-                yield null;
+                yield typedProgram.typeOf(id);
             }
             case LambdaExpr l -> {
                 Set<String> effs = new LinkedHashSet<>();
                 Map<String, TypeExpr> lambdaTypes = new LinkedHashMap<>(varTypes);
                 for (var p : l.params()) {
-                    TypeExpr pt = resolveAlias(p.type());
+                    TypeExpr pt = typedProgram.resolveAlias(p.type());
                     if (pt != null) lambdaTypes.put(p.name(), pt);
                     else lambdaTypes.remove(p.name());
                 }
@@ -913,34 +1309,38 @@ public final class IfcPcChecker {
             case ParenExpr p -> inferExprType(p.inner(), varTypes);
             case ConsumeExpr c -> inferExprType(c.target(), varTypes);
             case PropagateExpr p -> {
-                TypeExpr innerType = unwrapTypeWrappers(inferExprType(p.inner(), varTypes));
+                TypeExpr innerType = typedProgram.normalizer().unwrapToCarrier(inferExprType(p.inner(), varTypes));
                 if (innerType instanceof GenericTypeExpr g
                     && (g.name().equals("Result") || g.name().equals("Option"))
                     && !g.typeArgs().isEmpty()) {
-                    yield resolveAlias(g.typeArgs().get(0));
+                    yield typedProgram.resolveAlias(g.typeArgs().get(0));
                 }
-                yield innerType;
+                TypeExpr recorded = typedProgram.typeOf(p);
+                yield recorded != null ? recorded : innerType;
             }
-            case FieldAccessExpr fa -> resolveFieldType(inferExprType(fa.object(), varTypes), fa.fieldName());
+            case FieldAccessExpr fa -> {
+                TypeExpr resolved = resolveFieldType(inferExprType(fa.object(), varTypes), fa.fieldName());
+                yield resolved != null ? resolved : typedProgram.typeOf(fa);
+            }
             case CallExpr c -> {
                 if (c.callee() instanceof IdentExpr id) {
                     if (varTypes.containsKey(id.name())) {
-                        TypeExpr localCallee = unwrapTypeWrappers(varTypes.get(id.name()));
+                        TypeExpr localCallee = typedProgram.normalizer().unwrapToCarrier(varTypes.get(id.name()));
                         if (localCallee instanceof FunctionTypeExpr fnType) {
-                            yield resolveAlias(fnType.returnType());
+                            yield typedProgram.resolveAlias(fnType.returnType());
                         }
                     }
                     FnDecl fn = fnDecls.get(id.name());
                     if (fn != null) {
-                        yield resolveAlias(fn.returnType());
+                        yield typedProgram.resolveAlias(fn.returnType());
                     }
                     if (id.name().equals("validate")) {
                         TypeExpr argType = !c.args().isEmpty()
-                            ? unwrapTypeWrappers(inferExprType(c.args().get(0), varTypes))
+                            ? typedProgram.normalizer().unwrapToCarrier(inferExprType(c.args().get(0), varTypes))
                             : null;
                         TypeExpr inner = argType instanceof GenericTypeExpr g
                             && g.name().equals("Untrusted") && !g.typeArgs().isEmpty()
-                            ? resolveAlias(g.typeArgs().get(0))
+                            ? typedProgram.resolveAlias(g.typeArgs().get(0))
                             : new SimpleTypeExpr("_", c.span());
                         yield new GenericTypeExpr(
                             "Result",
@@ -959,19 +1359,91 @@ public final class IfcPcChecker {
                             c.span()
                         );
                     }
-                    if (typeDecls.containsKey(id.name())) {
+                    if (typeDecls.containsKey(id.name())
+                        || typedProgram.recordDecls().containsKey(id.name())
+                        || typedProgram.dataDecls().containsKey(id.name())
+                        || typedProgram.enumDecls().containsKey(id.name())) {
                         yield c.typeArgs().isEmpty()
                             ? new SimpleTypeExpr(id.name(), c.span())
                             : new GenericTypeExpr(id.name(), c.typeArgs(), c.span());
                     }
                 }
-                TypeExpr calleeType = unwrapTypeWrappers(inferExprType(c.callee(), varTypes));
+                TypeExpr calleeType = typedProgram.normalizer().unwrapToCarrier(inferExprType(c.callee(), varTypes));
                 if (calleeType instanceof FunctionTypeExpr fnType) {
-                    yield resolveAlias(fnType.returnType());
+                    yield typedProgram.resolveAlias(fnType.returnType());
+                }
+                TypeExpr recorded = typedProgram.typeOf(c);
+                if (recorded != null) {
+                    yield recorded;
+                }
+                Expr rawCallee = unwrapParen(c.callee());
+                if (rawCallee instanceof IdentExpr id && !varTypes.containsKey(id.name()) && !fnDecls.containsKey(id.name())) {
+                    if (id.name().equals("Some") && c.args().size() == 1) {
+                        TypeExpr a0 = inferExprType(c.args().get(0), varTypes);
+                        yield new GenericTypeExpr("Option",
+                            List.of(a0 != null ? a0 : new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                    if (id.name().equals("None") && c.args().isEmpty()) {
+                        yield new GenericTypeExpr("Option", List.of(new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                    if (id.name().equals("Ok") && c.args().size() == 1) {
+                        TypeExpr a0 = inferExprType(c.args().get(0), varTypes);
+                        yield new GenericTypeExpr("Result",
+                            List.of(a0 != null ? a0 : new SimpleTypeExpr("_", c.span()), new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                    if (id.name().equals("Err") && c.args().size() == 1) {
+                        TypeExpr a0 = inferExprType(c.args().get(0), varTypes);
+                        yield new GenericTypeExpr("Result",
+                            List.of(new SimpleTypeExpr("_", c.span()), a0 != null ? a0 : new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                    if (id.name().equals("Pair") && c.args().size() == 2) {
+                        TypeExpr a0 = inferExprType(c.args().get(0), varTypes);
+                        TypeExpr a1 = inferExprType(c.args().get(1), varTypes);
+                        yield new GenericTypeExpr("Pair",
+                            List.of(a0 != null ? a0 : new SimpleTypeExpr("_", c.span()),
+                                a1 != null ? a1 : new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                    EnumVariantMatch em = resolveEnumVariant(id.name(), null);
+                    if (em != null) {
+                        yield new SimpleTypeExpr(em.enumDecl().name(), c.span());
+                    }
+                } else if (rawCallee instanceof FieldAccessExpr fa
+                    && unwrapParen(fa.object()) instanceof IdentExpr objId
+                    && !varTypes.containsKey(objId.name())) {
+                    if (objId.name().equals("Option") && fa.fieldName().equals("Some") && c.args().size() == 1) {
+                        TypeExpr a0 = inferExprType(c.args().get(0), varTypes);
+                        yield new GenericTypeExpr("Option",
+                            List.of(a0 != null ? a0 : new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                    if (objId.name().equals("Option") && fa.fieldName().equals("None") && c.args().isEmpty()) {
+                        yield new GenericTypeExpr("Option", List.of(new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                    if (objId.name().equals("Result") && fa.fieldName().equals("Ok") && c.args().size() == 1) {
+                        TypeExpr a0 = inferExprType(c.args().get(0), varTypes);
+                        yield new GenericTypeExpr("Result",
+                            List.of(a0 != null ? a0 : new SimpleTypeExpr("_", c.span()), new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                    if (objId.name().equals("Result") && fa.fieldName().equals("Err") && c.args().size() == 1) {
+                        TypeExpr a0 = inferExprType(c.args().get(0), varTypes);
+                        yield new GenericTypeExpr("Result",
+                            List.of(new SimpleTypeExpr("_", c.span()), a0 != null ? a0 : new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                    EnumVariantMatch em = resolveEnumVariant(objId.name() + "." + fa.fieldName(), null);
+                    if (em != null) {
+                        yield new SimpleTypeExpr(em.enumDecl().name(), c.span());
+                    }
                 }
                 yield null;
             }
             case ConstructorExpr c -> {
+                TypeExpr recorded = typedProgram.typeOf(c);
+                if (recorded != null) {
+                    yield recorded;
+                }
+                EnumVariantMatch em = resolveEnumVariant(c.typePath(), null);
+                if (em != null) {
+                    yield new SimpleTypeExpr(em.enumDecl().name(), c.span());
+                }
                 String shortName = c.typePath().contains(".")
                     ? c.typePath().substring(c.typePath().lastIndexOf('.') + 1)
                     : c.typePath();
@@ -989,7 +1461,8 @@ public final class IfcPcChecker {
                     mergedEffs.addAll(ef.effects());
                     yield new FunctionTypeExpr(tf.paramTypes(), tf.returnType(), List.copyOf(mergedEffs), tf.captureBounds(), i.span());
                 }
-                yield thenT != null ? thenT : elseT;
+                TypeExpr inferred = thenT != null ? thenT : elseT;
+                yield inferred != null ? inferred : typedProgram.typeOf(i);
             }
             case MatchExpr m -> {
                 TypeExpr acc = null;
@@ -1003,10 +1476,14 @@ public final class IfcPcChecker {
                         acc = at;
                     }
                 }
-                yield acc;
+                yield acc != null ? acc : typedProgram.typeOf(m);
             }
-            case BlockExpr b -> inferBlockType(b, varTypes);
-            default -> null;
+            case BlockExpr b -> {
+                TypeExpr inferred = inferBlockType(b, varTypes);
+                yield inferred != null ? inferred : typedProgram.typeOf(b);
+            }
+            case LiteralExpr _, HoleExpr _, BinaryExpr _, UnaryExpr _,
+                 ForExpr _, WhileExpr _, ScopeExpr _, ForkExpr _ -> typedProgram.typeOf(expr);
         };
     }
 
@@ -1017,24 +1494,26 @@ public final class IfcPcChecker {
             switch (st) {
                 case ValStmt v -> {
                     collectExprEffects(v.initializer(), localTypes, out);
-                    TypeExpr t = v.explicitType() != null ? resolveAlias(v.explicitType()) : inferExprType(v.initializer(), localTypes);
+                    TypeExpr t = v.explicitType() != null ? typedProgram.resolveAlias(v.explicitType()) : inferExprType(v.initializer(), localTypes);
                     if (t != null) localTypes.put(v.name(), t);
                 }
                 case LetStmt l -> {
                     collectExprEffects(l.initializer(), localTypes, out);
-                    TypeExpr t = l.explicitType() != null ? resolveAlias(l.explicitType()) : inferExprType(l.initializer(), localTypes);
+                    TypeExpr t = l.explicitType() != null ? typedProgram.resolveAlias(l.explicitType()) : inferExprType(l.initializer(), localTypes);
                     if (t != null) localTypes.put(l.name(), t);
                 }
                 case VarStmt v -> {
                     collectExprEffects(v.initializer(), localTypes, out);
-                    TypeExpr t = v.explicitType() != null ? resolveAlias(v.explicitType()) : inferExprType(v.initializer(), localTypes);
+                    TypeExpr t = v.explicitType() != null ? typedProgram.resolveAlias(v.explicitType()) : inferExprType(v.initializer(), localTypes);
                     if (t != null) localTypes.put(v.name(), t);
                 }
                 case AssignStmt a -> collectExprEffects(a.value(), localTypes, out);
                 case TupleDestructureStmt td -> collectExprEffects(td.initializer(), localTypes, out);
                 case ReturnStmt r -> collectExprEffects(r.value(), localTypes, out);
                 case ExprStmt es -> collectExprEffects(es.expr(), localTypes, out);
-                default -> {}
+                case InvariantStmt inv -> collectExprEffects(inv.condition(), localTypes, out);
+                case AssumeStmt assume -> collectExprEffects(assume.condition(), localTypes, out);
+                case ProofStmt proof -> collectBlockEffects(proof.body(), localTypes, out);
             }
         }
         collectExprEffects(block.tailExpr(), localTypes, out);
@@ -1056,7 +1535,7 @@ public final class IfcPcChecker {
                     ProtocolDecl instProto = protocolForExpr(fa.object(), varTypes);
                     collectProtocolTransitionEffects(instProto, fa.fieldName(), out);
                 }
-                TypeExpr calleeType = unwrapTypeWrappers(inferExprType(call.callee(), varTypes));
+                TypeExpr calleeType = typedProgram.normalizer().unwrapToCarrier(inferExprType(call.callee(), varTypes));
                 if (calleeType instanceof FunctionTypeExpr fnType) {
                     out.addAll(fnType.effects());
                 }
@@ -1094,7 +1573,7 @@ public final class IfcPcChecker {
             case FieldAccessExpr fa -> collectExprEffects(fa.object(), varTypes, out);
             case TupleExpr t -> { for (var e : t.elements()) collectExprEffects(e, varTypes, out); }
             case ConstructorExpr c -> { for (var f : c.fields()) collectExprEffects(f.value(), varTypes, out); }
-            default -> {}
+            case LiteralExpr _, IdentExpr _, HoleExpr _, LambdaExpr _ -> {}
         }
     }
 
@@ -1108,11 +1587,13 @@ public final class IfcPcChecker {
     }
 
     private ProtocolDecl protocolForExpr(Expr expr, Map<String, TypeExpr> varTypes) {
-        TypeExpr t = unwrapTypeWrappers(inferExprType(expr, varTypes));
+        TypeExpr t = typedProgram.normalizer().unwrapToCarrier(inferExprType(expr, varTypes));
+        if (t == null) return null;
         String name = switch (t) {
             case SimpleTypeExpr s -> s.name();
             case GenericTypeExpr g -> g.name();
-            case null, default -> null;
+            case UnitTypeExpr _, CapabilityTypeExpr _, CaptureSetTypeExpr _,
+                 RefinedTypeExpr _, RangeTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> null;
         };
         return name != null ? protocolDecls.get(name) : null;
     }
@@ -1123,60 +1604,54 @@ public final class IfcPcChecker {
         for (var st : block.statements()) {
             switch (st) {
                 case ValStmt v -> {
-                    TypeExpr t = v.explicitType() != null ? resolveAlias(v.explicitType()) : inferExprType(v.initializer(), localTypes);
+                    TypeExpr t = v.explicitType() != null ? typedProgram.resolveAlias(v.explicitType()) : inferExprType(v.initializer(), localTypes);
                     if (t != null) localTypes.put(v.name(), t);
                 }
                 case LetStmt l -> {
-                    TypeExpr t = l.explicitType() != null ? resolveAlias(l.explicitType()) : inferExprType(l.initializer(), localTypes);
+                    TypeExpr t = l.explicitType() != null ? typedProgram.resolveAlias(l.explicitType()) : inferExprType(l.initializer(), localTypes);
                     if (t != null) localTypes.put(l.name(), t);
                 }
                 case VarStmt v -> {
-                    TypeExpr t = v.explicitType() != null ? resolveAlias(v.explicitType()) : inferExprType(v.initializer(), localTypes);
+                    TypeExpr t = v.explicitType() != null ? typedProgram.resolveAlias(v.explicitType()) : inferExprType(v.initializer(), localTypes);
                     if (t != null) localTypes.put(v.name(), t);
                 }
-                default -> {}
+                case AssignStmt _, TupleDestructureStmt _, ReturnStmt _, ExprStmt _,
+                     InvariantStmt _, ProofStmt _, AssumeStmt _ -> {}
             }
         }
         return inferExprType(block.tailExpr(), localTypes);
     }
 
     private TypeExpr resolveFieldType(TypeExpr ownerType, String fieldName) {
-        TypeExpr unwrapped = unwrapTypeWrappers(ownerType);
-        if (unwrapped == null || fieldName == null) return null;
-        if (unwrapped instanceof TupleTypeExpr tup) {
-            try {
-                int idx = Integer.parseInt(fieldName);
-                if (idx >= 0 && idx < tup.elements().size()) {
-                    return resolveAlias(tup.elements().get(idx));
-                }
-            } catch (NumberFormatException ignored) {}
-            return null;
+        TypeExpr resolved = typedProgram.resolveFieldType(ownerType, fieldName);
+        if (resolved != null || ownerType == null || fieldName == null) {
+            return resolved;
         }
-        String ownerName = switch (unwrapped) {
-            case SimpleTypeExpr s -> s.name();
-            case GenericTypeExpr g -> g.name();
-            default -> null;
-        };
-        if (ownerName == null) return null;
-        TopLevelDecl decl = typeDecls.get(ownerName);
-        if (decl instanceof RecordDecl r) {
-            for (var p : r.params()) {
+        TypeExpr unwrapped = typedProgram.normalizer().unwrapToCarrier(ownerType);
+        if (unwrapped == null) return null;
+        RecordDecl rec = resolveRecordDecl(null, unwrapped);
+        if (rec != null) {
+            for (var p : rec.params()) {
                 if (p.name().equals(fieldName)) {
-                    return resolveAlias(p.type());
+                    return typedProgram.resolveAlias(p.type());
                 }
             }
-        } else if (decl instanceof DataDecl d) {
-            for (var f : d.fields()) {
+        }
+        DataDecl data = resolveDataDecl(null, unwrapped);
+        if (data != null) {
+            for (var f : data.fields()) {
                 if (f.name().equals(fieldName)) {
-                    return resolveAlias(f.type());
+                    return typedProgram.resolveAlias(f.type());
                 }
             }
-        } else if (decl instanceof EnumDecl e) {
+        }
+        EnumDecl e = resolveEnumDecl(unwrapped);
+        if (e != null) {
             Map<String, TypeExpr> subst = buildEnumSubst(e, unwrapped);
             for (var v : e.variants()) {
                 for (var f : v.fields()) {
                     if (f.name().equals(fieldName)) {
-                        return resolveAlias(substituteTypeParams(f.type(), subst));
+                        return typedProgram.resolveAlias(TypeNormalizer.substituteTypeParams(f.type(), subst));
                     }
                 }
             }
@@ -1229,7 +1704,7 @@ public final class IfcPcChecker {
             }
         }
         if (!reportedDirectFn) {
-            TypeExpr calleeType = unwrapTypeWrappers(inferExprType(call.callee(), varTypes));
+            TypeExpr calleeType = typedProgram.normalizer().unwrapToCarrier(inferExprType(call.callee(), varTypes));
             if (calleeType instanceof FunctionTypeExpr fnType) {
                 for (var eff : fnType.effects()) {
                     if (privilegedEffects.contains(eff)) {
@@ -1262,57 +1737,8 @@ public final class IfcPcChecker {
         }
     }
 
-    private TypeExpr resolveAlias(TypeExpr type) {
-        return resolveAlias(type, new LinkedHashSet<>());
-    }
-
-    private TypeExpr resolveAlias(TypeExpr type, Set<String> seen) {
-        if (type == null) return null;
-        if (type instanceof SimpleTypeExpr s && typeAliases.containsKey(s.name()) && seen.add(s.name())) {
-            TypeExpr resolved = resolveAlias(typeAliases.get(s.name()).targetType(), seen);
-            seen.remove(s.name());
-            return resolved;
-        }
-        if (type instanceof GenericTypeExpr g && typeAliases.containsKey(g.name()) && seen.add(g.name())) {
-            TypeAliasDecl alias = typeAliases.get(g.name());
-            Map<String, TypeExpr> subst = new HashMap<>();
-            for (int i = 0; i < Math.min(alias.typeParams().size(), g.typeArgs().size()); i++) {
-                subst.put(alias.typeParams().get(i), g.typeArgs().get(i));
-            }
-            TypeExpr substituted = substituteTypeParams(alias.targetType(), subst);
-            TypeExpr resolved = resolveAlias(substituted, seen);
-            seen.remove(g.name());
-            return resolved;
-        }
-        return type;
-    }
-
-    private TypeExpr substituteTypeParams(TypeExpr type, Map<String, TypeExpr> subst) {
-        if (type == null || subst.isEmpty()) return type;
-        return switch (type) {
-            case SimpleTypeExpr s -> subst.getOrDefault(s.name(), s);
-            case GenericTypeExpr g -> new GenericTypeExpr(
-                g.name(),
-                g.typeArgs().stream().map(a -> substituteTypeParams(a, subst)).toList(),
-                g.span()
-            );
-            case CapabilityTypeExpr c -> new CapabilityTypeExpr(c.mode(), substituteTypeParams(c.inner(), subst), c.span());
-            case RefinedTypeExpr r -> new RefinedTypeExpr(r.binderName(), substituteTypeParams(r.baseType(), subst), r.predicate(), r.span());
-            case RangeTypeExpr r -> new RangeTypeExpr(substituteTypeParams(r.baseType(), subst), r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
-            case TupleTypeExpr t -> new TupleTypeExpr(t.elements().stream().map(e -> substituteTypeParams(e, subst)).toList(), t.span());
-            case FunctionTypeExpr f -> new FunctionTypeExpr(
-                f.paramTypes().stream().map(p -> substituteTypeParams(p, subst)).toList(),
-                substituteTypeParams(f.returnType(), subst),
-                f.effects(),
-                f.captureBounds(),
-                f.span()
-            );
-            default -> type;
-        };
-    }
-
     private boolean isUntrustedType(TypeExpr type) {
-        TypeExpr resolved = resolveAlias(type);
+        TypeExpr resolved = typedProgram.resolveAlias(type);
         if (resolved == null) return false;
         return switch (resolved) {
             case GenericTypeExpr g -> g.name().equals("Untrusted");
@@ -1320,12 +1746,12 @@ public final class IfcPcChecker {
             case CapabilityTypeExpr c -> isUntrustedType(c.inner());
             case RefinedTypeExpr r -> isUntrustedType(r.baseType());
             case RangeTypeExpr r -> isUntrustedType(r.baseType());
-            default -> false;
+            case UnitTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> false;
         };
     }
 
     private boolean isValidatedValueType(TypeExpr type) {
-        TypeExpr resolved = resolveAlias(type);
+        TypeExpr resolved = typedProgram.resolveAlias(type);
         if (resolved == null) return false;
         return switch (resolved) {
             case GenericTypeExpr g -> g.name().equals("Validated")
@@ -1334,12 +1760,12 @@ public final class IfcPcChecker {
             case CapabilityTypeExpr c -> isValidatedValueType(c.inner());
             case RefinedTypeExpr r -> isValidatedValueType(r.baseType());
             case RangeTypeExpr r -> isValidatedValueType(r.baseType());
-            default -> false;
+            case UnitTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> false;
         };
     }
 
     private boolean isValidationResultType(TypeExpr type) {
-        TypeExpr resolved = resolveAlias(type);
+        TypeExpr resolved = typedProgram.resolveAlias(type);
         if (resolved == null) return false;
         return switch (resolved) {
             case GenericTypeExpr g -> g.name().equals("Result")
@@ -1348,7 +1774,7 @@ public final class IfcPcChecker {
             case CapabilityTypeExpr c -> isValidationResultType(c.inner());
             case RefinedTypeExpr r -> isValidationResultType(r.baseType());
             case RangeTypeExpr r -> isValidationResultType(r.baseType());
-            default -> false;
+            case SimpleTypeExpr _, UnitTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> false;
         };
     }
 
@@ -1358,64 +1784,36 @@ public final class IfcPcChecker {
     }
 
     private boolean isDirectResultOrValidatedConstructor(CallExpr c) {
-        if (c.callee() instanceof IdentExpr id) {
+        Expr callee = unwrapParen(c.callee());
+        if (callee instanceof IdentExpr id) {
             String n = id.name();
             return n.equals("Ok") || n.equals("Err") || n.equals("Some") || n.equals("None") || n.equals("Validated");
         }
-        if (c.callee() instanceof FieldAccessExpr fa && fa.object() instanceof IdentExpr objId) {
+        if (callee instanceof FieldAccessExpr fa && unwrapParen(fa.object()) instanceof IdentExpr objId) {
             return (objId.name().equals("Result") && (fa.fieldName().equals("Ok") || fa.fieldName().equals("Err")))
                 || (objId.name().equals("Option") && (fa.fieldName().equals("Some") || fa.fieldName().equals("None")));
         }
         return false;
     }
 
-    private boolean isValidationResultCall(
-        CallExpr c,
-        Set<String> untrustedVars,
-        Map<String, TypeExpr> varTypes,
-        Set<String> validatedResultVars
-    ) {
-        if (isDirectResultOrValidatedConstructor(c)) {
-            return false;
-        }
-        if (isExprUntrusted(c.callee(), untrustedVars, varTypes, validatedResultVars)) {
-            return false;
-        }
-        TypeExpr returnType = inferExprType(c, varTypes);
-        return isValidationResultType(returnType);
-    }
-
     private boolean isValidationResultExpr(
         Expr expr,
         Set<String> untrustedVars,
         Map<String, TypeExpr> varTypes,
-        Set<String> validatedResultVars
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
     ) {
-        if (expr == null) return false;
-        return switch (expr) {
-            case ParenExpr p -> isValidationResultExpr(p.inner(), untrustedVars, varTypes, validatedResultVars);
-            case ConsumeExpr c -> isValidationResultExpr(c.target(), untrustedVars, varTypes, validatedResultVars);
-            case CallExpr c -> isValidationResultCall(c, untrustedVars, varTypes, validatedResultVars);
-            case IdentExpr id -> validatedResultVars.contains(id.name())
-                || (!untrustedVars.contains(id.name()) && isValidationResultType(inferExprType(id, varTypes)));
-            default -> false;
-        };
+        return isValidationResultTree(evalExprTree(expr, untrustedVars, varTypes, validatedResultVars, varTrees));
     }
 
     private boolean isValidatedSuccessExpr(
         Expr expr,
         Set<String> untrustedVars,
         Map<String, TypeExpr> varTypes,
-        Set<String> validatedResultVars
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
     ) {
-        if (expr == null) return false;
-        return switch (expr) {
-            case ParenExpr p -> isValidatedSuccessExpr(p.inner(), untrustedVars, varTypes, validatedResultVars);
-            case ConsumeExpr c -> isValidatedSuccessExpr(c.target(), untrustedVars, varTypes, validatedResultVars);
-            case PropagateExpr p -> isValidationResultExpr(p.inner(), untrustedVars, varTypes, validatedResultVars);
-            case IdentExpr id -> !untrustedVars.contains(id.name()) && isValidatedValueType(inferExprType(id, varTypes));
-            default -> false;
-        };
+        return isValidatedSuccessTree(evalExprTree(expr, untrustedVars, varTypes, validatedResultVars, varTrees));
     }
 
     private boolean blockAlwaysReturns(BlockExpr block) {
@@ -1438,22 +1836,24 @@ public final class IfcPcChecker {
             case MatchExpr m -> !m.arms().isEmpty()
                 && m.arms().stream().allMatch(arm -> exprAlwaysReturns(arm.body()));
             case ParenExpr p -> exprAlwaysReturns(p.inner());
-            default -> false;
+            case LiteralExpr _, IdentExpr _, HoleExpr _, BinaryExpr _, UnaryExpr _,
+                 CallExpr _, FieldAccessExpr _, ConstructorExpr _, PropagateExpr _,
+                 ForExpr _, WhileExpr _, LambdaExpr _, ForkExpr _, ConsumeExpr _, TupleExpr _ -> false;
         };
     }
 
     private boolean blockContainsReturn(BlockExpr block) {
         if (block == null) return false;
         for (var stmt : block.statements()) {
-            if (stmt instanceof ReturnStmt) return true;
             boolean inner = switch (stmt) {
+                case ReturnStmt _ -> true;
                 case ValStmt v -> exprContainsReturn(v.initializer());
                 case LetStmt l -> exprContainsReturn(l.initializer());
                 case VarStmt v -> exprContainsReturn(v.initializer());
                 case AssignStmt a -> exprContainsReturn(a.value());
                 case TupleDestructureStmt td -> exprContainsReturn(td.initializer());
                 case ExprStmt es -> exprContainsReturn(es.expr());
-                default -> false;
+                case InvariantStmt _, ProofStmt _, AssumeStmt _ -> false;
             };
             if (inner) return true;
         }
@@ -1481,7 +1881,7 @@ public final class IfcPcChecker {
             case ConsumeExpr c -> exprContainsReturn(c.target());
             case TupleExpr t -> t.elements().stream().anyMatch(this::exprContainsReturn);
             case ConstructorExpr c -> c.fields().stream().anyMatch(f -> exprContainsReturn(f.value()));
-            default -> false;
+            case LiteralExpr _, IdentExpr _, HoleExpr _, LambdaExpr _, ForkExpr _ -> false;
         };
     }
 
@@ -1489,186 +1889,845 @@ public final class IfcPcChecker {
         Expr expr,
         Set<String> untrustedVars,
         Map<String, TypeExpr> varTypes,
-        Set<String> validatedResultVars
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
     ) {
-        if (expr == null || isValidatedSuccessExpr(expr, untrustedVars, varTypes, validatedResultVars)) return false;
-        if (isUntrustedType(inferExprType(expr, varTypes))) return true;
+        if (expr == null) return false;
+        ValueTree<LeafTaint> tree = evalExprTree(expr, untrustedVars, varTypes, validatedResultVars, varTrees);
+        return !isValidatedSuccessTree(tree) && treeAnyUntrusted(tree);
+    }
+
+    private ValueTree<LeafTaint> evalExprTree(
+        Expr expr,
+        Set<String> untrustedVars,
+        Map<String, TypeExpr> varTypes,
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
+    ) {
+        if (expr == null) return ValueTree.ofLeaf(LeafTaint.CLEAN);
         return switch (expr) {
-            case IdentExpr id -> untrustedVars.contains(id.name());
-            case FieldAccessExpr fa -> isExprUntrusted(fa.object(), untrustedVars, varTypes, validatedResultVars);
-            case CallExpr c -> {
-                if (isExprUntrusted(c.callee(), untrustedVars, varTypes, validatedResultVars)) {
-                    yield true;
+            case ParenExpr p -> evalExprTree(p.inner(), untrustedVars, varTypes, validatedResultVars, varTrees);
+            case ConsumeExpr c -> evalExprTree(c.target(), untrustedVars, varTypes, validatedResultVars, varTrees);
+            case IdentExpr id -> {
+                TypeExpr t = inferExprType(id, varTypes);
+                if (isUntrustedType(t)) {
+                    yield ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
                 }
-                for (var arg : c.args()) {
-                    if (isExprUntrusted(arg, untrustedVars, varTypes, validatedResultVars)) yield true;
+                ValueTree<LeafTaint> stored = varTrees.get(id.name());
+                if (stored != null) {
+                    yield stored;
                 }
-                yield false;
+                if (untrustedVars.contains(id.name())) {
+                    yield ValueTree.ofLeaf(
+                        validatedResultVars.contains(id.name())
+                            ? LeafTaint.VALIDATED_RESULT_UNTRUSTED
+                            : LeafTaint.UNTRUSTED
+                    );
+                }
+                if (validatedResultVars.contains(id.name())) {
+                    yield ValueTree.ofLeaf(LeafTaint.VALIDATED_RESULT_CLEAN);
+                }
+                if (!varTypes.containsKey(id.name()) && !fnDecls.containsKey(id.name())) {
+                    if (id.name().equals("None")) {
+                        yield ValueTree.ofFields(Map.of(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN)));
+                    }
+                    EnumVariantMatch em = resolveEnumVariant(id.name(), null);
+                    if (em != null && em.variant().fields().isEmpty()) {
+                        yield ValueTree.ofFields(Map.of(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN)));
+                    }
+                }
+                yield treeFromType(t, false);
             }
-            case BinaryExpr b -> isExprUntrusted(b.left(), untrustedVars, varTypes, validatedResultVars)
-                || isExprUntrusted(b.right(), untrustedVars, varTypes, validatedResultVars);
-            case UnaryExpr u -> isExprUntrusted(u.operand(), untrustedVars, varTypes, validatedResultVars);
-            case ParenExpr p -> isExprUntrusted(p.inner(), untrustedVars, varTypes, validatedResultVars);
-            case PropagateExpr p -> isExprUntrusted(p.inner(), untrustedVars, varTypes, validatedResultVars);
-            case IfExpr i -> isExprUntrusted(i.condition(), untrustedVars, varTypes, validatedResultVars)
-                || isBlockUntrusted(i.thenBranch(), untrustedVars, varTypes, validatedResultVars)
-                || (i.elseBranch() != null && isExprUntrusted(i.elseBranch(), untrustedVars, varTypes, validatedResultVars));
-            case MatchExpr m -> {
-                boolean validatedResult = isValidationResultExpr(m.scrutinee(), untrustedVars, varTypes, validatedResultVars);
-                boolean scrutUntrusted = isExprUntrusted(m.scrutinee(), untrustedVars, varTypes, validatedResultVars);
-                if (!validatedResult && scrutUntrusted) {
-                    yield true;
+            case FieldAccessExpr fa -> {
+                Expr rawObj = unwrapParen(fa.object());
+                if (rawObj instanceof IdentExpr objId
+                    && !varTypes.containsKey(objId.name())
+                    && !varTrees.containsKey(objId.name())) {
+                    if (objId.name().equals("Option") && fa.fieldName().equals("None")) {
+                        yield ValueTree.ofFields(Map.of(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN)));
+                    }
+                    EnumVariantMatch em = resolveEnumVariant(objId.name() + "." + fa.fieldName(), null);
+                    if (em != null && em.variant().fields().isEmpty()) {
+                        yield ValueTree.ofFields(Map.of(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN)));
+                    }
                 }
-                TypeExpr scrutType = resolveAlias(inferExprType(m.scrutinee(), varTypes));
+                ValueTree<LeafTaint> objTree = evalExprTree(fa.object(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                TypeExpr objType = inferExprType(fa.object(), varTypes);
+                TypeExpr fieldType = resolveFieldType(objType, fa.fieldName());
+                if (fieldType == null) {
+                    fieldType = typedProgram.typeOf(fa);
+                }
+                if (objTree instanceof ValueTree.Tuple<LeafTaint> tup) {
+                    Integer idx = parseTupleIndex(fa.fieldName());
+                    if (idx == null && fa.fieldName().equals("first")) idx = 0;
+                    else if (idx == null && fa.fieldName().equals("second")) idx = 1;
+                    if (idx != null && idx >= 0 && idx < tup.elements().size()) {
+                        yield refineTreeWithType(tup.elements().get(idx), fieldType);
+                    }
+                    yield treeAnyUntrusted(objTree)
+                        ? ValueTree.ofLeaf(LeafTaint.UNTRUSTED)
+                        : treeFromType(fieldType, false);
+                }
+                if (objTree instanceof ValueTree.Fields<LeafTaint> fields) {
+                    ValueTree<LeafTaint> fTree = fields.field(fa.fieldName());
+                    if (fTree == null) {
+                        String suffix = "." + fa.fieldName();
+                        for (var entry : fields.fields().entrySet()) {
+                            if (entry.getKey().endsWith(suffix)) {
+                                fTree = fTree == null ? entry.getValue() : joinTrees(fTree, entry.getValue());
+                            }
+                        }
+                    }
+                    if (fTree != null) {
+                        ValueTree<LeafTaint> refined = refineTreeWithType(fTree, fieldType);
+                        yield treeAnyUntrusted(fields.field(TAG_FIELD)) ? taintTree(refined) : refined;
+                    }
+                    if (treeAnyUntrusted(fields.field(TAG_FIELD))) {
+                        yield ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+                    }
+                    yield treeFromType(fieldType, false);
+                }
+                if (objTree instanceof ValueTree.Leaf<LeafTaint> lf && lf.value().untrusted()) {
+                    yield ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+                }
+                yield treeFromType(fieldType, false);
+            }
+            case TupleExpr t -> {
+                if (t.elements().isEmpty()) {
+                    yield ValueTree.ofLeaf(LeafTaint.CLEAN);
+                }
+                List<ValueTree<LeafTaint>> elems = new ArrayList<>(t.elements().size());
+                for (var elem : t.elements()) {
+                    elems.add(evalExprTree(elem, untrustedVars, varTypes, validatedResultVars, varTrees));
+                }
+                ValueTree<LeafTaint> tup = ValueTree.ofTuple(elems);
+                yield tup != null ? tup : ValueTree.ofLeaf(LeafTaint.CLEAN);
+            }
+            case ConstructorExpr c -> {
+                String shortName = c.typePath().contains(".")
+                    ? c.typePath().substring(c.typePath().lastIndexOf('.') + 1)
+                    : c.typePath();
+                EnumVariantMatch enumMatch = resolveEnumVariant(c.typePath(), null);
+                if (enumMatch != null) {
+                    Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+                    fields.put(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN));
+                    Variant variant = enumMatch.variant();
+                    List<FieldDecl> vFields = variant.fields();
+                    Set<String> declaredNames = new LinkedHashSet<>();
+                    for (FieldDecl fd : vFields) declaredNames.add(fd.name());
+                    for (int i = 0; i < c.fields().size(); i++) {
+                        var field = c.fields().get(i);
+                        ValueTree<LeafTaint> fTree = evalExprTree(field.value(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                        String fname = (field.name() != null && declaredNames.contains(field.name()))
+                            ? field.name()
+                            : (i < vFields.size() ? vFields.get(i).name() : field.name());
+                        TypeExpr ft = null;
+                        for (FieldDecl fd : vFields) {
+                            if (fd.name().equals(fname)) {
+                                ft = typedProgram.resolveAlias(fd.type());
+                                break;
+                            }
+                        }
+                        if (fname != null) {
+                            fields.put(variant.name() + "." + fname, refineTreeWithType(fTree, ft));
+                        }
+                    }
+                    ValueTree<LeafTaint> tree = ValueTree.ofFields(fields);
+                    yield tree != null ? tree : ValueTree.ofLeaf(LeafTaint.CLEAN);
+                }
+                if (shortName.equals("Some") || shortName.equals("Ok") || shortName.equals("Err") || shortName.equals("None")) {
+                    Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+                    fields.put(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN));
+                    String defaultKey = shortName.equals("Err") ? "Err.error" : shortName + ".value";
+                    for (var field : c.fields()) {
+                        ValueTree<LeafTaint> fTree = evalExprTree(field.value(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                        String key = field.name() != null ? shortName + "." + field.name() : defaultKey;
+                        fields.put(key, fTree);
+                    }
+                    ValueTree<LeafTaint> tree = ValueTree.ofFields(fields);
+                    yield tree != null ? tree : ValueTree.ofLeaf(LeafTaint.CLEAN);
+                }
+                if (c.fields().isEmpty()) {
+                    yield ValueTree.ofLeaf(LeafTaint.CLEAN);
+                }
+                TypeExpr ctorType = new SimpleTypeExpr(shortName, c.span());
+                Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+                for (var field : c.fields()) {
+                    ValueTree<LeafTaint> fTree = evalExprTree(field.value(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                    TypeExpr ft = resolveFieldType(ctorType, field.name());
+                    fields.put(field.name(), refineTreeWithType(fTree, ft));
+                }
+                ValueTree<LeafTaint> tree = ValueTree.ofFields(fields);
+                yield tree != null ? tree : ValueTree.ofLeaf(LeafTaint.CLEAN);
+            }
+            case CallExpr c -> {
+                Expr rawCallee = unwrapParen(c.callee());
+                if (rawCallee instanceof IdentExpr id && !varTypes.containsKey(id.name())) {
+                    RecordDecl rec = resolveRecordDecl(id.name(), null);
+                    if (rec != null && rec.params().size() == c.args().size()) {
+                        Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+                        for (int i = 0; i < rec.params().size(); i++) {
+                            ValueTree<LeafTaint> argTree = evalExprTree(c.args().get(i), untrustedVars, varTypes, validatedResultVars, varTrees);
+                            TypeExpr ft = typedProgram.resolveFieldType(new SimpleTypeExpr(rec.name(), rec.span()), rec.params().get(i).name());
+                            fields.put(rec.params().get(i).name(), refineTreeWithType(argTree, ft != null ? ft : rec.params().get(i).type()));
+                        }
+                        ValueTree<LeafTaint> tree = ValueTree.ofFields(fields);
+                        yield tree != null ? tree : ValueTree.ofLeaf(LeafTaint.CLEAN);
+                    }
+                    DataDecl data = resolveDataDecl(id.name(), null);
+                    if (data != null && data.fields().size() == c.args().size()) {
+                        Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+                        for (int i = 0; i < data.fields().size(); i++) {
+                            ValueTree<LeafTaint> argTree = evalExprTree(c.args().get(i), untrustedVars, varTypes, validatedResultVars, varTrees);
+                            TypeExpr ft = typedProgram.resolveFieldType(new SimpleTypeExpr(data.name(), data.span()), data.fields().get(i).name());
+                            fields.put(data.fields().get(i).name(), refineTreeWithType(argTree, ft != null ? ft : data.fields().get(i).type()));
+                        }
+                        ValueTree<LeafTaint> tree = ValueTree.ofFields(fields);
+                        yield tree != null ? tree : ValueTree.ofLeaf(LeafTaint.CLEAN);
+                    }
+                    if (!fnDecls.containsKey(id.name())) {
+                        ValueTree<LeafTaint> wrapperTree = evalWrapperOrEnumCallTree(
+                            id.name(), c.args(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                        if (wrapperTree != null) {
+                            yield wrapperTree;
+                        }
+                    }
+                } else if (rawCallee instanceof FieldAccessExpr fa
+                    && unwrapParen(fa.object()) instanceof IdentExpr objId
+                    && !varTypes.containsKey(objId.name())
+                    && !varTrees.containsKey(objId.name())) {
+                    ValueTree<LeafTaint> qualifiedTree = evalQualifiedWrapperOrEnumCallTree(
+                        objId.name(), fa.fieldName(), c.args(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                    if (qualifiedTree != null) {
+                        yield qualifiedTree;
+                    }
+                }
+                boolean calleeUntrusted = treeAnyUntrusted(evalExprTree(c.callee(), untrustedVars, varTypes, validatedResultVars, varTrees));
+                boolean anyArgUntrusted = false;
+                for (var arg : c.args()) {
+                    if (treeAnyUntrusted(evalExprTree(arg, untrustedVars, varTypes, validatedResultVars, varTrees))) {
+                        anyArgUntrusted = true;
+                    }
+                }
+                TypeExpr retType = inferExprType(c, varTypes);
+                boolean isValCall = !isDirectResultOrValidatedConstructor(c)
+                    && !calleeUntrusted
+                    && isValidationResultType(retType);
+                if (isValCall) {
+                    yield ValueTree.ofLeaf(
+                        anyArgUntrusted ? LeafTaint.VALIDATED_RESULT_UNTRUSTED : LeafTaint.VALIDATED_RESULT_CLEAN
+                    );
+                }
+                if (calleeUntrusted || anyArgUntrusted || isUntrustedType(retType)) {
+                    yield ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+                }
+                yield treeFromType(retType, false);
+            }
+            case PropagateExpr p -> {
+                ValueTree<LeafTaint> innerTree = evalExprTree(p.inner(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                if (isValidationResultTree(innerTree)) {
+                    yield ValueTree.ofLeaf(LeafTaint.VALIDATED_SUCCESS);
+                }
+                if (innerTree instanceof ValueTree.Fields<LeafTaint> fields && fields.field(TAG_FIELD) != null) {
+                    boolean tagUntrusted = treeAnyUntrusted(fields.field(TAG_FIELD));
+                    ValueTree<LeafTaint> payload = fields.field("Some.value");
+                    if (payload == null) payload = fields.field("Ok.value");
+                    if (payload != null) {
+                        ValueTree<LeafTaint> refined = refineTreeWithType(payload, inferExprType(p, varTypes));
+                        yield tagUntrusted ? taintTree(refined) : refined;
+                    }
+                    if (tagUntrusted) {
+                        yield ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+                    }
+                    yield treeFromType(inferExprType(p, varTypes), false);
+                }
+                if (treeAnyUntrusted(innerTree)) {
+                    yield ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+                }
+                yield treeFromType(inferExprType(p, varTypes), false);
+            }
+            case BinaryExpr b -> {
+                boolean tainted = treeAnyUntrusted(evalExprTree(b.left(), untrustedVars, varTypes, validatedResultVars, varTrees))
+                    || treeAnyUntrusted(evalExprTree(b.right(), untrustedVars, varTypes, validatedResultVars, varTrees));
+                yield ValueTree.ofLeaf(tainted ? LeafTaint.UNTRUSTED : LeafTaint.CLEAN);
+            }
+            case UnaryExpr u -> {
+                boolean tainted = treeAnyUntrusted(evalExprTree(u.operand(), untrustedVars, varTypes, validatedResultVars, varTrees));
+                yield ValueTree.ofLeaf(tainted ? LeafTaint.UNTRUSTED : LeafTaint.CLEAN);
+            }
+            case IfExpr i -> {
+                boolean condUntrusted = treeAnyUntrusted(evalExprTree(i.condition(), untrustedVars, varTypes, validatedResultVars, varTrees));
+                ValueTree<LeafTaint> thenTree = evalBlockTree(i.thenBranch(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                ValueTree<LeafTaint> joined;
+                if (i.elseBranch() != null) {
+                    ValueTree<LeafTaint> elseTree = evalExprTree(i.elseBranch(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                    joined = joinTrees(thenTree, elseTree);
+                } else {
+                    joined = thenTree;
+                }
+                yield condUntrusted ? taintTree(joined) : joined;
+            }
+            case MatchExpr m -> {
+                ValueTree<LeafTaint> scrutTree = evalExprTree(m.scrutinee(), untrustedVars, varTypes, validatedResultVars, varTrees);
+                boolean validatedResult = isValidationResultTree(scrutTree);
+                boolean scrutUntrusted = treeAnyUntrusted(scrutTree);
+                TypeExpr scrutType = typedProgram.resolveAlias(inferExprType(m.scrutinee(), varTypes));
+                ValueTree<LeafTaint> acc = null;
                 for (var arm : m.arms()) {
                     boolean validatedOk = validatedResult && isOkConstructorPattern(arm.pattern());
                     if (validatedResult && !validatedOk && scrutUntrusted) {
                         if (!exprAlwaysReturns(arm.body())) {
-                            yield true;
+                            ValueTree<LeafTaint> failTree = ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+                            acc = acc == null ? failTree : joinTrees(acc, failTree);
                         }
                         continue;
                     }
+                    boolean branchesOnUntrusted = !validatedOk
+                        && armBranchesOnUntrusted(arm.pattern(), m.arms().size(), scrutType, scrutTree);
                     Set<String> armUntrusted = new LinkedHashSet<>(untrustedVars);
                     Set<String> armValidated = new LinkedHashSet<>(validatedResultVars);
                     Map<String, TypeExpr> armVarTypes = new LinkedHashMap<>(varTypes);
+                    Map<String, ValueTree<LeafTaint>> armVarTrees = new LinkedHashMap<>(varTrees);
                     Set<String> armDeclared = new LinkedHashSet<>();
-                    bindPatternTypes(arm.pattern(), scrutType, scrutUntrusted && !validatedOk, validatedOk, armUntrusted, armVarTypes, armDeclared);
-                    armValidated.removeAll(armDeclared);
-                    if (isExprUntrusted(arm.body(), armUntrusted, armVarTypes, armValidated)) {
-                        yield true;
+                    bindPatternTypes(
+                        arm.pattern(),
+                        scrutType,
+                        scrutTree,
+                        !validatedOk && branchesOnUntrusted,
+                        validatedOk,
+                        branchesOnUntrusted,
+                        armUntrusted,
+                        armVarTypes,
+                        armValidated,
+                        armVarTrees,
+                        armDeclared
+                    );
+                    ValueTree<LeafTaint> armTree = evalExprTree(arm.body(), armUntrusted, armVarTypes, armValidated, armVarTrees);
+                    if (branchesOnUntrusted) {
+                        armTree = taintTree(armTree);
                     }
+                    acc = acc == null ? armTree : joinTrees(acc, armTree);
                 }
-                yield false;
+                yield acc != null ? acc : ValueTree.ofLeaf(LeafTaint.CLEAN);
             }
-            case BlockExpr b -> isBlockUntrusted(b, untrustedVars, varTypes, validatedResultVars);
-            case ScopeExpr s -> isBlockUntrusted(s.body(), untrustedVars, varTypes, validatedResultVars);
-            case ForkExpr f -> isBlockUntrusted(f.body(), untrustedVars, varTypes, validatedResultVars);
-            case TupleExpr t -> {
-                for (var elem : t.elements()) {
-                    if (isExprUntrusted(elem, untrustedVars, varTypes, validatedResultVars)) yield true;
-                }
-                yield false;
-            }
-            case ConstructorExpr c -> {
-                for (var field : c.fields()) {
-                    if (isExprUntrusted(field.value(), untrustedVars, varTypes, validatedResultVars)) yield true;
-                }
-                yield false;
-            }
+            case BlockExpr b -> evalBlockTree(b, untrustedVars, varTypes, validatedResultVars, varTrees);
+            case ScopeExpr s -> evalBlockTree(s.body(), untrustedVars, varTypes, validatedResultVars, varTrees);
+            case ForkExpr f -> evalBlockTree(f.body(), untrustedVars, varTypes, validatedResultVars, varTrees);
             case ForExpr f -> {
-                if (isExprUntrusted(f.iterable(), untrustedVars, varTypes, validatedResultVars)) yield true;
-                yield isBlockUntrusted(f.body(), untrustedVars, varTypes, validatedResultVars);
+                if (treeAnyUntrusted(evalExprTree(f.iterable(), untrustedVars, varTypes, validatedResultVars, varTrees))) {
+                    yield ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+                }
+                yield evalBlockTree(f.body(), untrustedVars, varTypes, validatedResultVars, varTrees);
             }
-            case ConsumeExpr c -> isExprUntrusted(c.target(), untrustedVars, varTypes, validatedResultVars);
-            default -> false;
+            case LiteralExpr _, HoleExpr _, WhileExpr _, LambdaExpr _ -> ValueTree.ofLeaf(LeafTaint.CLEAN);
         };
     }
 
-    private boolean isBlockUntrusted(
+    private ValueTree<LeafTaint> evalWrapperOrEnumCallTree(
+        String name,
+        List<Expr> args,
+        Set<String> untrustedVars,
+        Map<String, TypeExpr> varTypes,
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
+    ) {
+        if ((name.equals("Some") || name.equals("Ok")) && args.size() == 1) {
+            ValueTree<LeafTaint> argTree = evalExprTree(args.get(0), untrustedVars, varTypes, validatedResultVars, varTrees);
+            Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+            fields.put(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN));
+            fields.put(name + ".value", argTree != null ? argTree : ValueTree.ofLeaf(LeafTaint.CLEAN));
+            return ValueTree.ofFields(fields);
+        }
+        if (name.equals("Err") && args.size() == 1) {
+            ValueTree<LeafTaint> argTree = evalExprTree(args.get(0), untrustedVars, varTypes, validatedResultVars, varTrees);
+            Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+            fields.put(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN));
+            fields.put("Err.error", argTree != null ? argTree : ValueTree.ofLeaf(LeafTaint.CLEAN));
+            return ValueTree.ofFields(fields);
+        }
+        if (name.equals("None") && args.isEmpty()) {
+            return ValueTree.ofFields(Map.of(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN)));
+        }
+        if (name.equals("Pair") && args.size() == 2) {
+            ValueTree<LeafTaint> t0 = evalExprTree(args.get(0), untrustedVars, varTypes, validatedResultVars, varTrees);
+            ValueTree<LeafTaint> t1 = evalExprTree(args.get(1), untrustedVars, varTypes, validatedResultVars, varTrees);
+            ValueTree<LeafTaint> tup = ValueTree.ofTuple(List.of(
+                t0 != null ? t0 : ValueTree.ofLeaf(LeafTaint.CLEAN),
+                t1 != null ? t1 : ValueTree.ofLeaf(LeafTaint.CLEAN)
+            ));
+            return tup != null ? tup : ValueTree.ofLeaf(LeafTaint.CLEAN);
+        }
+        EnumVariantMatch enumMatch = resolveEnumVariant(name, null);
+        if (enumMatch != null) {
+            return buildEnumVariantCallTree(enumMatch.variant(), args, untrustedVars, varTypes, validatedResultVars, varTrees);
+        }
+        return null;
+    }
+
+    private ValueTree<LeafTaint> evalQualifiedWrapperOrEnumCallTree(
+        String qualifier,
+        String member,
+        List<Expr> args,
+        Set<String> untrustedVars,
+        Map<String, TypeExpr> varTypes,
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
+    ) {
+        if (qualifier.equals("Option") && member.equals("Some") && args.size() == 1) {
+            ValueTree<LeafTaint> argTree = evalExprTree(args.get(0), untrustedVars, varTypes, validatedResultVars, varTrees);
+            Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+            fields.put(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN));
+            fields.put("Some.value", argTree != null ? argTree : ValueTree.ofLeaf(LeafTaint.CLEAN));
+            return ValueTree.ofFields(fields);
+        }
+        if (qualifier.equals("Option") && member.equals("None") && args.isEmpty()) {
+            return ValueTree.ofFields(Map.of(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN)));
+        }
+        if (qualifier.equals("Result") && member.equals("Ok") && args.size() == 1) {
+            ValueTree<LeafTaint> argTree = evalExprTree(args.get(0), untrustedVars, varTypes, validatedResultVars, varTrees);
+            Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+            fields.put(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN));
+            fields.put("Ok.value", argTree != null ? argTree : ValueTree.ofLeaf(LeafTaint.CLEAN));
+            return ValueTree.ofFields(fields);
+        }
+        if (qualifier.equals("Result") && member.equals("Err") && args.size() == 1) {
+            ValueTree<LeafTaint> argTree = evalExprTree(args.get(0), untrustedVars, varTypes, validatedResultVars, varTrees);
+            Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+            fields.put(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN));
+            fields.put("Err.error", argTree != null ? argTree : ValueTree.ofLeaf(LeafTaint.CLEAN));
+            return ValueTree.ofFields(fields);
+        }
+        EnumVariantMatch enumMatch = resolveEnumVariant(qualifier + "." + member, null);
+        if (enumMatch != null) {
+            return buildEnumVariantCallTree(enumMatch.variant(), args, untrustedVars, varTypes, validatedResultVars, varTrees);
+        }
+        return null;
+    }
+
+    private ValueTree<LeafTaint> buildEnumVariantCallTree(
+        Variant variant,
+        List<Expr> args,
+        Set<String> untrustedVars,
+        Map<String, TypeExpr> varTypes,
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
+    ) {
+        Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+        fields.put(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN));
+        List<FieldDecl> vFields = variant.fields();
+        for (int i = 0; i < args.size(); i++) {
+            ValueTree<LeafTaint> argTree = evalExprTree(args.get(i), untrustedVars, varTypes, validatedResultVars, varTrees);
+            if (i < vFields.size()) {
+                FieldDecl fd = vFields.get(i);
+                TypeExpr ft = typedProgram.resolveAlias(fd.type());
+                fields.put(variant.name() + "." + fd.name(), refineTreeWithType(argTree, ft));
+            } else {
+                fields.put(variant.name() + "." + i, argTree != null ? argTree : ValueTree.ofLeaf(LeafTaint.CLEAN));
+            }
+        }
+        ValueTree<LeafTaint> tree = ValueTree.ofFields(fields);
+        return tree != null ? tree : ValueTree.ofLeaf(LeafTaint.CLEAN);
+    }
+
+    private void evalLocalBinding(
+        String name,
+        TypeExpr explicitType,
+        Expr initializer,
+        boolean blockPcUntrusted,
+        Set<String> localUntrusted,
+        Map<String, TypeExpr> localTypes,
+        Set<String> localValidated,
+        Map<String, ValueTree<LeafTaint>> localTrees
+    ) {
+        TypeExpr t = explicitType != null
+            ? typedProgram.resolveAlias(explicitType)
+            : inferExprType(initializer, localTypes);
+        ValueTree<LeafTaint> initTree = evalExprTree(initializer, localUntrusted, localTypes, localValidated, localTrees);
+        initTree = applyTypeTaint(initTree, t);
+        if (blockPcUntrusted) {
+            initTree = taintTree(initTree);
+        }
+        bindVarState(name, t, initTree, localUntrusted, localTypes, localValidated, localTrees);
+    }
+
+    private ValueTree<LeafTaint> evalBlockTree(
         BlockExpr block,
         Set<String> untrustedVars,
         Map<String, TypeExpr> varTypes,
-        Set<String> validatedResultVars
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
     ) {
-        if (block == null) return false;
+        if (block == null) return ValueTree.ofLeaf(LeafTaint.CLEAN);
         Set<String> localUntrusted = new LinkedHashSet<>(untrustedVars);
         Set<String> localValidated = new LinkedHashSet<>(validatedResultVars);
         Map<String, TypeExpr> localTypes = new LinkedHashMap<>(varTypes);
+        Map<String, ValueTree<LeafTaint>> localTrees = new LinkedHashMap<>(varTrees);
+        ValueTree<LeafTaint> returnedAcc = null;
+        boolean blockPcUntrusted = false;
         for (var stmt : block.statements()) {
             switch (stmt) {
-                case ValStmt val -> {
-                    TypeExpr t = val.explicitType() != null ? resolveAlias(val.explicitType()) : inferExprType(val.initializer(), localTypes);
-                    boolean validatedSuccess = isValidatedSuccessExpr(val.initializer(), localUntrusted, localTypes, localValidated);
-                    boolean validatedResult = isValidationResultExpr(val.initializer(), localUntrusted, localTypes, localValidated);
-                    boolean initUntrusted = !validatedSuccess && isExprUntrusted(val.initializer(), localUntrusted, localTypes, localValidated);
-                    if (t != null) localTypes.put(val.name(), t);
-                    if (validatedSuccess) {
-                        localUntrusted.remove(val.name());
-                        localValidated.remove(val.name());
-                    } else {
-                        if (isUntrustedType(t) || initUntrusted) {
-                            localUntrusted.add(val.name());
-                        } else {
-                            localUntrusted.remove(val.name());
-                        }
-                        if (validatedResult) {
-                            localValidated.add(val.name());
-                        } else {
-                            localValidated.remove(val.name());
-                        }
-                    }
-                }
-                case LetStmt let -> {
-                    TypeExpr t = let.explicitType() != null ? resolveAlias(let.explicitType()) : inferExprType(let.initializer(), localTypes);
-                    boolean validatedSuccess = isValidatedSuccessExpr(let.initializer(), localUntrusted, localTypes, localValidated);
-                    boolean validatedResult = isValidationResultExpr(let.initializer(), localUntrusted, localTypes, localValidated);
-                    boolean initUntrusted = !validatedSuccess && isExprUntrusted(let.initializer(), localUntrusted, localTypes, localValidated);
-                    if (t != null) localTypes.put(let.name(), t);
-                    if (validatedSuccess) {
-                        localUntrusted.remove(let.name());
-                        localValidated.remove(let.name());
-                    } else {
-                        if (isUntrustedType(t) || initUntrusted) {
-                            localUntrusted.add(let.name());
-                        } else {
-                            localUntrusted.remove(let.name());
-                        }
-                        if (validatedResult) {
-                            localValidated.add(let.name());
-                        } else {
-                            localValidated.remove(let.name());
-                        }
-                    }
-                }
-                case VarStmt varStmt -> {
-                    TypeExpr t = varStmt.explicitType() != null ? resolveAlias(varStmt.explicitType()) : inferExprType(varStmt.initializer(), localTypes);
-                    boolean validatedSuccess = isValidatedSuccessExpr(varStmt.initializer(), localUntrusted, localTypes, localValidated);
-                    boolean validatedResult = isValidationResultExpr(varStmt.initializer(), localUntrusted, localTypes, localValidated);
-                    boolean initUntrusted = !validatedSuccess && isExprUntrusted(varStmt.initializer(), localUntrusted, localTypes, localValidated);
-                    if (t != null) localTypes.put(varStmt.name(), t);
-                    if (validatedSuccess) {
-                        localUntrusted.remove(varStmt.name());
-                        localValidated.remove(varStmt.name());
-                    } else {
-                        if (isUntrustedType(t) || initUntrusted) {
-                            localUntrusted.add(varStmt.name());
-                        } else {
-                            localUntrusted.remove(varStmt.name());
-                        }
-                        if (validatedResult) {
-                            localValidated.add(varStmt.name());
-                        } else {
-                            localValidated.remove(varStmt.name());
-                        }
-                    }
-                }
+                case ValStmt val -> evalLocalBinding(
+                    val.name(), val.explicitType(), val.initializer(), blockPcUntrusted,
+                    localUntrusted, localTypes, localValidated, localTrees
+                );
+                case LetStmt let -> evalLocalBinding(
+                    let.name(), let.explicitType(), let.initializer(), blockPcUntrusted,
+                    localUntrusted, localTypes, localValidated, localTrees
+                );
+                case VarStmt varStmt -> evalLocalBinding(
+                    varStmt.name(), varStmt.explicitType(), varStmt.initializer(), blockPcUntrusted,
+                    localUntrusted, localTypes, localValidated, localTrees
+                );
                 case AssignStmt assign -> {
-                    boolean validatedSuccess = isValidatedSuccessExpr(assign.value(), localUntrusted, localTypes, localValidated);
-                    boolean validatedResult = isValidationResultExpr(assign.value(), localUntrusted, localTypes, localValidated);
-                    if (!validatedSuccess && isExprUntrusted(assign.value(), localUntrusted, localTypes, localValidated)) {
+                    ValueTree<LeafTaint> rhsTree = evalExprTree(assign.value(), localUntrusted, localTypes, localValidated, localTrees);
+                    rhsTree = applyTypeTaint(rhsTree, localTypes.get(assign.name()));
+                    ValueTree<LeafTaint> nextTree = mergeAssignedTree(localTrees.get(assign.name()), rhsTree, blockPcUntrusted);
+                    localTrees.put(assign.name(), nextTree);
+                    if (blockPcUntrusted || (!isValidatedSuccessTree(nextTree) && treeAnyUntrusted(nextTree))) {
                         localUntrusted.add(assign.name());
                     }
-                    if (validatedResult) {
+                    if (!blockPcUntrusted && isValidationResultTree(nextTree)) {
                         localValidated.add(assign.name());
                     } else {
                         localValidated.remove(assign.name());
                     }
                 }
+                case TupleDestructureStmt td -> {
+                    Expr unwrappedInit = unwrapParen(td.initializer());
+                    TypeExpr initType = typedProgram.resolveAlias(inferExprType(td.initializer(), localTypes));
+                    TypeExpr initCarrier = typedProgram.normalizer().unwrapToCarrier(initType);
+                    TupleTypeExpr tupleType = initCarrier instanceof TupleTypeExpr tt ? tt : null;
+                    TupleExpr te = unwrappedInit instanceof TupleExpr t ? t : null;
+                    ValueTree<LeafTaint> initTree = evalExprTree(td.initializer(), localUntrusted, localTypes, localValidated, localTrees);
+                    List<ValueTree<LeafTaint>> initElemTrees = initTree instanceof ValueTree.Tuple<LeafTaint> tup
+                        ? tup.elements()
+                        : null;
+                    boolean wholeInitUntrusted = initTree instanceof ValueTree.Leaf<LeafTaint> lf && lf.value().untrusted();
+
+                    List<TypeExpr> inferredElems = new ArrayList<>(td.names().size());
+                    List<ValueTree<LeafTaint>> elemTrees = new ArrayList<>(td.names().size());
+                    for (int i = 0; i < td.names().size(); i++) {
+                        TypeExpr explicitType = i < td.explicitTypes().size() ? typedProgram.resolveAlias(td.explicitTypes().get(i)) : null;
+                        TypeExpr inferredElem = explicitType != null
+                            ? explicitType
+                            : (te != null && i < te.elements().size()
+                                ? inferExprType(te.elements().get(i), localTypes)
+                                : (tupleType != null && i < tupleType.elements().size()
+                                    ? typedProgram.resolveAlias(tupleType.elements().get(i))
+                                    : null));
+                        ValueTree<LeafTaint> elemTree;
+                        if (te != null && i < te.elements().size()) {
+                            elemTree = evalExprTree(te.elements().get(i), localUntrusted, localTypes, localValidated, localTrees);
+                        } else if (initElemTrees != null && i < initElemTrees.size()) {
+                            elemTree = initElemTrees.get(i);
+                        } else if (wholeInitUntrusted) {
+                            elemTree = ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+                        } else {
+                            elemTree = treeFromType(inferredElem, false);
+                        }
+                        elemTree = refineTreeWithType(elemTree, inferredElem);
+                        if (blockPcUntrusted) {
+                            elemTree = taintTree(elemTree);
+                        }
+                        inferredElems.add(inferredElem);
+                        elemTrees.add(elemTree);
+                    }
+                    for (int i = 0; i < td.names().size(); i++) {
+                        bindVarState(td.names().get(i), inferredElems.get(i), elemTrees.get(i),
+                            localUntrusted, localTypes, localValidated, localTrees);
+                    }
+                }
                 case ReturnStmt ret -> {
-                    if (ret.value() != null && isExprUntrusted(ret.value(), localUntrusted, localTypes, localValidated)) {
-                        return true;
+                    if (ret.value() != null) {
+                        ValueTree<LeafTaint> retTree = evalExprTree(ret.value(), localUntrusted, localTypes, localValidated, localTrees);
+                        if (blockPcUntrusted) {
+                            retTree = taintTree(retTree);
+                        }
+                        returnedAcc = returnedAcc == null ? retTree : joinTrees(returnedAcc, retTree);
                     }
                 }
                 case ExprStmt es -> {
                     if (es.expr() instanceof IfExpr || es.expr() instanceof MatchExpr || es.expr() instanceof BlockExpr) {
-                        if (isExprUntrusted(es.expr(), localUntrusted, localTypes, localValidated)) {
-                            return true;
+                        ValueTree<LeafTaint> stmtTree = evalExprTree(es.expr(), localUntrusted, localTypes, localValidated, localTrees);
+                        if (treeAnyUntrusted(stmtTree) && exprContainsReturn(es.expr())) {
+                            blockPcUntrusted = true;
+                            returnedAcc = returnedAcc == null ? stmtTree : joinTrees(returnedAcc, stmtTree);
                         }
                     }
                 }
-                default -> {}
+                case InvariantStmt _, ProofStmt _, AssumeStmt _ -> {}
             }
         }
-        return block.tailExpr() != null && isExprUntrusted(block.tailExpr(), localUntrusted, localTypes, localValidated);
+        ValueTree<LeafTaint> tailTree = block.tailExpr() != null
+            ? evalExprTree(block.tailExpr(), localUntrusted, localTypes, localValidated, localTrees)
+            : null;
+        if (tailTree != null && blockPcUntrusted) {
+            tailTree = taintTree(tailTree);
+        }
+        if (returnedAcc != null && tailTree != null) {
+            return joinTrees(returnedAcc, tailTree);
+        }
+        if (tailTree != null) {
+            return tailTree;
+        }
+        if (returnedAcc != null) {
+            return returnedAcc;
+        }
+        return blockPcUntrusted ? ValueTree.ofLeaf(LeafTaint.UNTRUSTED) : ValueTree.ofLeaf(LeafTaint.CLEAN);
+    }
+
+    private void bindVarState(
+        String name,
+        TypeExpr effectiveType,
+        ValueTree<LeafTaint> tree,
+        Set<String> untrustedVars,
+        Map<String, TypeExpr> varTypes,
+        Set<String> validatedResultVars,
+        Map<String, ValueTree<LeafTaint>> varTrees
+    ) {
+        if (effectiveType != null) {
+            varTypes.put(name, effectiveType);
+        } else {
+            varTypes.remove(name);
+        }
+        ValueTree<LeafTaint> effectiveTree = tree != null ? tree : treeFromType(effectiveType, false);
+        varTrees.put(name, effectiveTree);
+        if (isValidatedSuccessTree(effectiveTree)) {
+            untrustedVars.remove(name);
+            validatedResultVars.remove(name);
+        } else {
+            if (isUntrustedType(effectiveType) || treeAnyUntrusted(effectiveTree)) {
+                untrustedVars.add(name);
+            } else {
+                untrustedVars.remove(name);
+            }
+            if (isValidationResultTree(effectiveTree)) {
+                validatedResultVars.add(name);
+            } else {
+                validatedResultVars.remove(name);
+            }
+        }
+    }
+
+    private ValueTree<LeafTaint> mergeAssignedTree(
+        ValueTree<LeafTaint> prevTree,
+        ValueTree<LeafTaint> rhsTree,
+        boolean inUntrustedPc
+    ) {
+        ValueTree<LeafTaint> rhs = rhsTree != null ? rhsTree : ValueTree.ofLeaf(LeafTaint.CLEAN);
+        if (inUntrustedPc) {
+            return taintTree(rhs);
+        }
+        if (rhs instanceof ValueTree.Tuple<LeafTaint> || rhs instanceof ValueTree.Fields<LeafTaint>) {
+            return rhs;
+        }
+        if (isValidationResultTree(rhs) || isValidatedSuccessTree(rhs)) {
+            return rhs;
+        }
+        if (prevTree != null && treeAnyUntrusted(prevTree)) {
+            return ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+        }
+        return rhs;
+    }
+
+    private ValueTree<LeafTaint> treeFromType(TypeExpr type, boolean parentUntrusted) {
+        if (parentUntrusted || isUntrustedType(type)) {
+            return ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+        }
+        if (isValidatedValueType(type)) {
+            return ValueTree.ofLeaf(LeafTaint.VALIDATED_SUCCESS);
+        }
+        if (isValidationResultType(type)) {
+            return ValueTree.ofLeaf(LeafTaint.VALIDATED_RESULT_CLEAN);
+        }
+        TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(type);
+        if (carrier instanceof TupleTypeExpr tt && !tt.elements().isEmpty()) {
+            List<ValueTree<LeafTaint>> elems = new ArrayList<>(tt.elements().size());
+            for (var elem : tt.elements()) {
+                elems.add(treeFromType(elem, false));
+            }
+            ValueTree<LeafTaint> tup = ValueTree.ofTuple(elems);
+            return tup != null ? tup : ValueTree.ofLeaf(LeafTaint.CLEAN);
+        }
+        return ValueTree.ofLeaf(LeafTaint.CLEAN);
+    }
+
+    private ValueTree<LeafTaint> applyTypeTaint(ValueTree<LeafTaint> tree, TypeExpr type) {
+        if (type == null) {
+            return tree != null ? tree : ValueTree.ofLeaf(LeafTaint.CLEAN);
+        }
+        if (isUntrustedType(type)) {
+            return ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+        }
+        TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(type);
+        if (carrier instanceof TupleTypeExpr tt
+            && tree instanceof ValueTree.Tuple<LeafTaint> tup
+            && tt.elements().size() == tup.elements().size()) {
+            List<ValueTree<LeafTaint>> elems = new ArrayList<>(tt.elements().size());
+            for (int i = 0; i < tt.elements().size(); i++) {
+                elems.add(applyTypeTaint(tup.elements().get(i), tt.elements().get(i)));
+            }
+            ValueTree<LeafTaint> out = ValueTree.ofTuple(elems);
+            return out != null ? out : ValueTree.ofLeaf(LeafTaint.CLEAN);
+        }
+        if (carrier instanceof GenericTypeExpr g) {
+            if (g.name().equals("Pair")
+                && tree instanceof ValueTree.Tuple<LeafTaint> tup
+                && g.typeArgs().size() == tup.elements().size()) {
+                List<ValueTree<LeafTaint>> elems = new ArrayList<>(g.typeArgs().size());
+                for (int i = 0; i < g.typeArgs().size(); i++) {
+                    elems.add(applyTypeTaint(tup.elements().get(i), g.typeArgs().get(i)));
+                }
+                ValueTree<LeafTaint> out = ValueTree.ofTuple(elems);
+                return out != null ? out : ValueTree.ofLeaf(LeafTaint.CLEAN);
+            }
+            if (tree instanceof ValueTree.Fields<LeafTaint> fields) {
+                if (g.name().equals("Option") && !g.typeArgs().isEmpty() && fields.field("Some.value") != null) {
+                    Map<String, ValueTree<LeafTaint>> updated = new LinkedHashMap<>(fields.fields());
+                    updated.put("Some.value", applyTypeTaint(fields.field("Some.value"), g.typeArgs().get(0)));
+                    ValueTree<LeafTaint> out = ValueTree.ofFields(updated);
+                    return out != null ? out : ValueTree.ofLeaf(LeafTaint.CLEAN);
+                }
+                if (g.name().equals("Result")
+                    && (fields.field("Ok.value") != null || fields.field("Err.error") != null)) {
+                    Map<String, ValueTree<LeafTaint>> updated = new LinkedHashMap<>(fields.fields());
+                    if (!g.typeArgs().isEmpty() && fields.field("Ok.value") != null) {
+                        updated.put("Ok.value", applyTypeTaint(fields.field("Ok.value"), g.typeArgs().get(0)));
+                    }
+                    if (g.typeArgs().size() >= 2 && fields.field("Err.error") != null) {
+                        updated.put("Err.error", applyTypeTaint(fields.field("Err.error"), g.typeArgs().get(1)));
+                    }
+                    ValueTree<LeafTaint> out = ValueTree.ofFields(updated);
+                    return out != null ? out : ValueTree.ofLeaf(LeafTaint.CLEAN);
+                }
+            }
+        }
+        if (tree instanceof ValueTree.Fields<LeafTaint> fields) {
+            EnumDecl ed = resolveEnumDecl(carrier);
+            if (ed != null) {
+                Map<String, TypeExpr> subst = buildEnumSubst(ed, carrier);
+                Map<String, ValueTree<LeafTaint>> updated = new LinkedHashMap<>(fields.fields());
+                boolean changed = false;
+                for (Variant v : ed.variants()) {
+                    for (FieldDecl fd : v.fields()) {
+                        String key = v.name() + "." + fd.name();
+                        ValueTree<LeafTaint> fv = updated.get(key);
+                        if (fv != null) {
+                            TypeExpr ft = typedProgram.resolveAlias(TypeNormalizer.substituteTypeParams(fd.type(), subst));
+                            updated.put(key, applyTypeTaint(fv, ft));
+                            changed = true;
+                        }
+                    }
+                }
+                if (changed) {
+                    ValueTree<LeafTaint> out = ValueTree.ofFields(updated);
+                    return out != null ? out : ValueTree.ofLeaf(LeafTaint.CLEAN);
+                }
+            }
+        }
+        return tree != null ? tree : treeFromType(type, false);
+    }
+
+    private ValueTree<LeafTaint> refineTreeWithType(ValueTree<LeafTaint> tree, TypeExpr type) {
+        if (isUntrustedType(type)) {
+            return ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+        }
+        if (tree == null) {
+            return treeFromType(type, false);
+        }
+        if (tree instanceof ValueTree.Leaf<LeafTaint> lf) {
+            if (lf.value().untrusted() || lf.value().validatedResult() || lf.value().validatedSuccess()) {
+                return tree;
+            }
+            return treeFromType(type, false);
+        }
+        return applyTypeTaint(tree, type);
+    }
+
+    private static boolean treeAnyUntrusted(ValueTree<LeafTaint> tree) {
+        return tree != null && tree.anyLeaf(LeafTaint::untrusted);
+    }
+
+    private static boolean isValidationResultTree(ValueTree<LeafTaint> tree) {
+        return tree instanceof ValueTree.Leaf<LeafTaint> lf && lf.value().validatedResult();
+    }
+
+    private static boolean isValidatedSuccessTree(ValueTree<LeafTaint> tree) {
+        return tree instanceof ValueTree.Leaf<LeafTaint> lf && lf.value().validatedSuccess();
+    }
+
+    private static ValueTree<LeafTaint> taintTree(ValueTree<LeafTaint> tree) {
+        if (tree == null) return ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+        ValueTree<LeafTaint> mapped = tree.mapLeaves(l -> LeafTaint.UNTRUSTED);
+        return mapped != null ? mapped : ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+    }
+
+    private static ValueTree<LeafTaint> clearValidatedOnTree(ValueTree<LeafTaint> tree) {
+        if (tree == null) return ValueTree.ofLeaf(LeafTaint.CLEAN);
+        ValueTree<LeafTaint> mapped = tree.mapLeaves(l -> l.untrusted() ? LeafTaint.UNTRUSTED : LeafTaint.CLEAN);
+        return mapped != null ? mapped : ValueTree.ofLeaf(LeafTaint.CLEAN);
+    }
+
+    private static LeafTaint summarizeTree(ValueTree<LeafTaint> tree) {
+        if (tree == null) return LeafTaint.CLEAN;
+        if (tree instanceof ValueTree.Leaf<LeafTaint> lf) return lf.value();
+        return tree.anyLeaf(LeafTaint::untrusted) ? LeafTaint.UNTRUSTED : LeafTaint.CLEAN;
+    }
+
+    private static ValueTree<LeafTaint> joinWithClean(ValueTree<LeafTaint> tree) {
+        if (tree == null) return ValueTree.ofLeaf(LeafTaint.CLEAN);
+        ValueTree<LeafTaint> mapped = tree.mapLeaves(l -> LeafTaint.join(LeafTaint.CLEAN, l));
+        return mapped != null ? mapped : ValueTree.ofLeaf(LeafTaint.CLEAN);
+    }
+
+    private static ValueTree<LeafTaint> joinTrees(ValueTree<LeafTaint> a, ValueTree<LeafTaint> b) {
+        if (a == null && b == null) return ValueTree.ofLeaf(LeafTaint.CLEAN);
+        if (a == null) return joinWithClean(b);
+        if (b == null) return joinWithClean(a);
+        if (a instanceof ValueTree.Leaf<LeafTaint> la && b instanceof ValueTree.Leaf<LeafTaint> lb) {
+            return ValueTree.ofLeaf(LeafTaint.join(la.value(), lb.value()));
+        }
+        if (a instanceof ValueTree.Tuple<LeafTaint> ta
+            && b instanceof ValueTree.Tuple<LeafTaint> tb
+            && ta.elements().size() == tb.elements().size()) {
+            List<ValueTree<LeafTaint>> joined = new ArrayList<>(ta.elements().size());
+            for (int i = 0; i < ta.elements().size(); i++) {
+                joined.add(joinTrees(ta.elements().get(i), tb.elements().get(i)));
+            }
+            ValueTree<LeafTaint> tup = ValueTree.ofTuple(joined);
+            return tup != null ? tup : ValueTree.ofLeaf(LeafTaint.CLEAN);
+        }
+        if (a instanceof ValueTree.Fields<LeafTaint> fa && b instanceof ValueTree.Fields<LeafTaint> fb) {
+            Set<String> keys = new LinkedHashSet<>(fa.fields().keySet());
+            keys.addAll(fb.fields().keySet());
+            Map<String, ValueTree<LeafTaint>> joined = new LinkedHashMap<>();
+            for (String k : keys) {
+                joined.put(k, joinTrees(fa.field(k), fb.field(k)));
+            }
+            ValueTree<LeafTaint> fields = ValueTree.ofFields(joined);
+            return fields != null ? fields : ValueTree.ofLeaf(LeafTaint.CLEAN);
+        }
+        return ValueTree.ofLeaf(LeafTaint.join(summarizeTree(a), summarizeTree(b)));
+    }
+
+    private static Expr unwrapParen(Expr expr) {
+        Expr cur = expr;
+        while (cur instanceof ParenExpr p) {
+            cur = p.inner();
+        }
+        return cur;
+    }
+
+    private static Integer parseTupleIndex(String fieldName) {
+        if (fieldName == null || fieldName.isEmpty()) return null;
+        for (int i = 0; i < fieldName.length(); i++) {
+            char ch = fieldName.charAt(i);
+            if (ch < '0' || ch > '9') return null;
+        }
+        try {
+            return Integer.parseInt(fieldName);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 }

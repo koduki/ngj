@@ -5,6 +5,7 @@ import ngj.ast.*;
 import ngj.diagnostic.Diagnostic;
 import ngj.diagnostic.Severity;
 import ngj.diagnostic.SourceSpan;
+import ngj.typechecker.TypeNormalizer;
 
 import java.util.*;
 
@@ -16,14 +17,12 @@ public final class ObligationCollector {
 
     public List<Obligation> collect(List<CompilationUnit> units, List<Diagnostic> diagnostics) {
         List<Obligation> obligations = new ArrayList<>();
-        Map<String, TypeAliasDecl> aliases = new LinkedHashMap<>();
+        TypeNormalizer normalizer = TypeNormalizer.fromUnits(units);
         Set<String> protocols = new LinkedHashSet<>();
 
         for (var unit : units) {
             for (var decl : unit.declarations()) {
-                if (decl instanceof TypeAliasDecl ta) {
-                    aliases.put(ta.name(), ta);
-                } else if (decl instanceof ProtocolDecl proto) {
+                if (decl instanceof ProtocolDecl proto) {
                     protocols.add(proto.name());
                 }
             }
@@ -33,8 +32,8 @@ public final class ObligationCollector {
             String mod = unit.modulePath();
             for (var decl : unit.declarations()) {
                 switch (decl) {
-                    case FnDecl fn -> collectFnObligations(mod, fn, aliases, protocols, diagnostics, obligations);
-                    case RecordDecl rec -> collectRecordObligations(mod, rec, aliases, diagnostics, obligations);
+                    case FnDecl fn -> collectFnObligations(mod, fn, normalizer, protocols, diagnostics, obligations);
+                    case RecordDecl rec -> collectRecordObligations(mod, rec, normalizer, diagnostics, obligations);
                     case ProtocolDecl proto -> {
                         String symId = mod + "." + proto.name();
                         boolean failed = hasDiagnosticInSpanOrSymbol(diagnostics, proto.span(), symId, "NGJ-PROTO-");
@@ -74,7 +73,7 @@ public final class ObligationCollector {
                             ));
                         }
                     }
-                    default -> {}
+                    case DataDecl _, EnumDecl _, TypeAliasDecl _, SpecFnDecl _ -> {}
                 }
             }
         }
@@ -95,7 +94,7 @@ public final class ObligationCollector {
     private void collectFnObligations(
         String mod,
         FnDecl fn,
-        Map<String, TypeAliasDecl> aliases,
+        TypeNormalizer normalizer,
         Set<String> protocols,
         List<Diagnostic> diagnostics,
         List<Obligation> obligations
@@ -119,7 +118,7 @@ public final class ObligationCollector {
 
         for (var param : fn.params()) {
             String paramId = symId + "." + param.name();
-            TypeExpr resolvedType = resolveAlias(param.type(), aliases);
+            TypeExpr resolvedType = normalizer.resolve(param.type());
 
             if (isRefinedOrRange(resolvedType)) {
                 boolean failed = hasDiagnosticInSpanOrSymbol(diagnostics, fn.span(), symId, "NGJ-REF-", "NGJ-VERIFY-");
@@ -159,7 +158,7 @@ public final class ObligationCollector {
                 ));
             }
 
-            if (isProtocolParam(param.type(), protocols)) {
+            if (isProtocolParam(resolvedType, protocols)) {
                 boolean failed = hasDiagnosticInSpanOrSymbol(diagnostics, fn.span(), symId, "NGJ-PROTO-");
                 obligations.add(new Obligation(
                     "protocol_state:" + paramId,
@@ -173,7 +172,7 @@ public final class ObligationCollector {
         }
 
         if (fn.returnType() != null) {
-            TypeExpr resolvedRet = resolveAlias(fn.returnType(), aliases);
+            TypeExpr resolvedRet = normalizer.resolve(fn.returnType());
             if (isRefinedOrRange(resolvedRet)) {
                 boolean failed = hasDiagnosticInSpanOrSymbol(diagnostics, fn.span(), symId, "NGJ-REF-");
                 obligations.add(new Obligation(
@@ -223,19 +222,19 @@ public final class ObligationCollector {
         ));
 
         // Local val/var refinement annotations in body
-        collectLocalRefinements(symId, fn.body(), aliases, diagnostics, obligations);
+        collectLocalRefinements(symId, fn.body(), normalizer, diagnostics, obligations);
     }
 
     private void collectRecordObligations(
         String mod,
         RecordDecl rec,
-        Map<String, TypeAliasDecl> aliases,
+        TypeNormalizer normalizer,
         List<Diagnostic> diagnostics,
         List<Obligation> obligations
     ) {
         String symId = mod + "." + rec.name();
         for (var param : rec.params()) {
-            if (isRefinedOrRange(resolveAlias(param.type(), aliases))) {
+            if (isRefinedOrRange(normalizer.resolve(param.type()))) {
                 boolean failed = hasDiagnosticInSpanOrSymbol(diagnostics, rec.span(), symId, "NGJ-REF-");
                 obligations.add(new Obligation(
                     "refinement:" + symId + "." + param.name(),
@@ -252,7 +251,7 @@ public final class ObligationCollector {
     private void collectLocalRefinements(
         String symId,
         Expr expr,
-        Map<String, TypeAliasDecl> aliases,
+        TypeNormalizer normalizer,
         List<Diagnostic> diagnostics,
         List<Obligation> obligations
     ) {
@@ -260,7 +259,7 @@ public final class ObligationCollector {
         if (expr instanceof BlockExpr block) {
             for (var stmt : block.statements()) {
                 if (stmt instanceof ValStmt v && v.explicitType() != null) {
-                    if (isRefinedOrRange(resolveAlias(v.explicitType(), aliases))) {
+                    if (isRefinedOrRange(normalizer.resolve(v.explicitType()))) {
                         boolean failed = hasDiagnosticInSpanOrSymbol(diagnostics, v.span(), symId, "NGJ-REF-");
                         obligations.add(new Obligation(
                             "refinement:" + symId + "." + v.name(),
@@ -285,15 +284,6 @@ public final class ObligationCollector {
                 }
             }
         }
-    }
-
-    private TypeExpr resolveAlias(TypeExpr type, Map<String, TypeAliasDecl> aliases) {
-        Set<String> seen = new HashSet<>();
-        TypeExpr cur = type;
-        while (cur instanceof SimpleTypeExpr s && aliases.containsKey(s.name()) && seen.add(s.name())) {
-            cur = aliases.get(s.name()).targetType();
-        }
-        return cur;
     }
 
     private boolean isRefinedOrRange(TypeExpr type) {

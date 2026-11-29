@@ -883,7 +883,8 @@ public final class Compiler {
             switch (stmt) {
                 case ValStmt v -> {
                     boolean sec = SecretRedactor.isSecretVariableName(v.name())
-                        || isSecretTypeExpr(v.explicitType(), aliases, new LinkedHashSet<>());
+                        || isSecretTypeExpr(v.explicitType(), aliases, new LinkedHashSet<>())
+                        || isSecretScrutinee(v.initializer(), aliases, fnDecls, typeDecls, fnSecrets);
                     if (sec) {
                         fnSecrets.add(v.name());
                         allSecretKeys.add(v.name());
@@ -893,7 +894,8 @@ public final class Compiler {
                 }
                 case LetStmt l -> {
                     boolean sec = SecretRedactor.isSecretVariableName(l.name())
-                        || isSecretTypeExpr(l.explicitType(), aliases, new LinkedHashSet<>());
+                        || isSecretTypeExpr(l.explicitType(), aliases, new LinkedHashSet<>())
+                        || isSecretScrutinee(l.initializer(), aliases, fnDecls, typeDecls, fnSecrets);
                     if (sec) {
                         fnSecrets.add(l.name());
                         allSecretKeys.add(l.name());
@@ -903,7 +905,8 @@ public final class Compiler {
                 }
                 case VarStmt v -> {
                     boolean sec = SecretRedactor.isSecretVariableName(v.name())
-                        || isSecretTypeExpr(v.explicitType(), aliases, new LinkedHashSet<>());
+                        || isSecretTypeExpr(v.explicitType(), aliases, new LinkedHashSet<>())
+                        || isSecretScrutinee(v.initializer(), aliases, fnDecls, typeDecls, fnSecrets);
                     if (sec) {
                         fnSecrets.add(v.name());
                         allSecretKeys.add(v.name());
@@ -941,7 +944,9 @@ public final class Compiler {
                     }
                 }
                 case ExprStmt es -> collectSecretsInExpr(es.expr(), aliases, fnDecls, typeDecls, fnSecrets, secretReturn, allSecretKeys, secretLiterals, secretValueSpans);
-                default -> {}
+                case InvariantStmt inv -> collectSecretsInExpr(inv.condition(), aliases, fnDecls, typeDecls, fnSecrets, secretReturn, allSecretKeys, secretLiterals, secretValueSpans);
+                case ProofStmt p -> collectSecretsInBlock(p.body(), aliases, fnDecls, typeDecls, new LinkedHashSet<>(fnSecrets), false, allSecretKeys, secretLiterals, secretValueSpans);
+                case AssumeStmt a -> collectSecretsInExpr(a.condition(), aliases, fnDecls, typeDecls, fnSecrets, secretReturn, allSecretKeys, secretLiterals, secretValueSpans);
             }
         }
         if (block.tailExpr() != null) {
@@ -1016,8 +1021,11 @@ public final class Compiler {
             }
             case MatchExpr m -> {
                 collectSecretsInExpr(m.scrutinee(), aliases, fnDecls, typeDecls, fnSecrets, false, allSecretKeys, secretLiterals, secretValueSpans);
+                boolean scrutineeSecret = isSecretScrutinee(m.scrutinee(), aliases, fnDecls, typeDecls, fnSecrets);
                 for (var arm : m.arms()) {
-                    collectSecretsInExpr(arm.body(), aliases, fnDecls, typeDecls, fnSecrets, false, allSecretKeys, secretLiterals, secretValueSpans);
+                    Set<String> armSecrets = new LinkedHashSet<>(fnSecrets);
+                    collectSecretsInPattern(arm.pattern(), scrutineeSecret, aliases, typeDecls, armSecrets, allSecretKeys);
+                    collectSecretsInExpr(arm.body(), aliases, fnDecls, typeDecls, armSecrets, false, allSecretKeys, secretLiterals, secretValueSpans);
                 }
             }
             case WhileExpr w -> {
@@ -1045,8 +1053,252 @@ public final class Compiler {
                     collectSecretsInExpr(e, aliases, fnDecls, typeDecls, fnSecrets, false, allSecretKeys, secretLiterals, secretValueSpans);
                 }
             }
-            default -> {}
+            case LiteralExpr _, IdentExpr _, HoleExpr _ -> {}
         }
+    }
+
+    private void collectSecretsInPattern(
+        Pattern pattern,
+        boolean matchesSecret,
+        Map<String, TypeAliasDecl> aliases,
+        Map<String, TopLevelDecl> typeDecls,
+        Set<String> armSecrets,
+        Set<String> allSecretKeys
+    ) {
+        if (pattern == null) return;
+        switch (pattern) {
+            case BindingPattern bp -> {
+                if (matchesSecret || SecretRedactor.isSecretVariableName(bp.name())) {
+                    armSecrets.add(bp.name());
+                    allSecretKeys.add(bp.name());
+                }
+            }
+            case ConstructorPattern cp -> {
+                String shortCtor = cp.typePath().contains(".")
+                    ? cp.typePath().substring(cp.typePath().lastIndexOf('.') + 1)
+                    : cp.typePath();
+                for (int i = 0; i < cp.fields().size(); i++) {
+                    var f = cp.fields().get(i);
+                    boolean fieldIsSecret = isConstructorPatternFieldSecret(
+                        cp.typePath(), shortCtor, f.name(), i, matchesSecret, aliases, typeDecls
+                    );
+                    if (f.pattern() != null) {
+                        collectSecretsInPattern(
+                            f.pattern(),
+                            fieldIsSecret,
+                            aliases,
+                            typeDecls,
+                            armSecrets,
+                            allSecretKeys
+                        );
+                    } else if (f.name() != null && (fieldIsSecret || SecretRedactor.isSecretVariableName(f.name()))) {
+                        armSecrets.add(f.name());
+                        allSecretKeys.add(f.name());
+                    }
+                }
+            }
+            case WildcardPattern _, LiteralPattern _ -> {}
+        }
+    }
+
+    private boolean isSecretScrutinee(
+        Expr expr,
+        Map<String, TypeAliasDecl> aliases,
+        Map<String, FnDecl> fnDecls,
+        Map<String, TopLevelDecl> typeDecls,
+        Set<String> fnSecrets
+    ) {
+        if (expr == null) return false;
+        return switch (expr) {
+            case IdentExpr id -> fnSecrets.contains(id.name()) || SecretRedactor.isSecretVariableName(id.name());
+            case ParenExpr p -> isSecretScrutinee(p.inner(), aliases, fnDecls, typeDecls, fnSecrets);
+            case ConsumeExpr c -> isSecretScrutinee(c.target(), aliases, fnDecls, typeDecls, fnSecrets);
+            case PropagateExpr p -> isSecretScrutinee(p.inner(), aliases, fnDecls, typeDecls, fnSecrets);
+            case FieldAccessExpr fa -> SecretRedactor.isSecretVariableName(fa.fieldName())
+                || isSecretScrutinee(fa.object(), aliases, fnDecls, typeDecls, fnSecrets)
+                || isSecretFieldInAnyDecl(fa.fieldName(), typeDecls, aliases);
+            case CallExpr c -> {
+                if (c.callee() instanceof FieldAccessExpr fa
+                    && fa.object() instanceof IdentExpr obj
+                    && obj.name().equals("Secret")
+                    && (fa.fieldName().equals("of") || fa.fieldName().equals("map") || fa.fieldName().equals("expose"))) {
+                    yield true;
+                }
+                if (c.callee() instanceof IdentExpr id) {
+                    FnDecl fn = fnDecls.get(id.name());
+                    if (fn != null && isSecretTypeExpr(fn.returnType(), aliases, new LinkedHashSet<>())) {
+                        yield true;
+                    }
+                    if ((id.name().equals("Some") || id.name().equals("Ok") || id.name().equals("Err"))
+                        && c.args().stream().anyMatch(a -> isSecretScrutinee(a, aliases, fnDecls, typeDecls, fnSecrets))) {
+                        yield true;
+                    }
+                }
+                yield false;
+            }
+            case IfExpr i -> isSecretScrutinee(i.thenBranch(), aliases, fnDecls, typeDecls, fnSecrets)
+                || isSecretScrutinee(i.elseBranch(), aliases, fnDecls, typeDecls, fnSecrets);
+            case BlockExpr b -> b.tailExpr() != null
+                && isSecretScrutinee(b.tailExpr(), aliases, fnDecls, typeDecls, fnSecrets);
+            case MatchExpr m -> m.arms().stream().anyMatch(a ->
+                isSecretScrutinee(a.body(), aliases, fnDecls, typeDecls, fnSecrets));
+            case ScopeExpr s -> s.body() != null && s.body().tailExpr() != null
+                && isSecretScrutinee(s.body().tailExpr(), aliases, fnDecls, typeDecls, fnSecrets);
+            case BinaryExpr _, UnaryExpr _, ConstructorExpr _, WhileExpr _, ForExpr _,
+                 ForkExpr _, LambdaExpr _, TupleExpr _, LiteralExpr _, HoleExpr _ -> false;
+        };
+    }
+
+    private boolean isConstructorPatternFieldSecret(
+        String typePath,
+        String shortCtor,
+        String fieldName,
+        int index,
+        boolean matchesSecret,
+        Map<String, TypeAliasDecl> aliases,
+        Map<String, TopLevelDecl> typeDecls
+    ) {
+        if (shortCtor.equals("Secret")) {
+            return true;
+        }
+        if (typePath != null && typePath.contains(".")) {
+            String prefix = typePath.substring(0, typePath.lastIndexOf('.'));
+            String enumName = prefix.contains(".")
+                ? prefix.substring(prefix.lastIndexOf('.') + 1)
+                : prefix;
+            TopLevelDecl td = typeDecls.get(enumName);
+            if (td instanceof EnumDecl e) {
+                for (var v : e.variants()) {
+                    if (v.name().equals(shortCtor)) {
+                        return isVariantFieldSecret(v, e.typeParams(), fieldName, index, matchesSecret, aliases);
+                    }
+                }
+            }
+        }
+        TopLevelDecl direct = typeDecls.get(shortCtor);
+        if (direct instanceof RecordDecl r) {
+            return isSecretTypeExpr(resolveRecordParamType(r, fieldName, index), aliases, new LinkedHashSet<>());
+        }
+        if (direct instanceof DataDecl d) {
+            return isSecretTypeExpr(resolveDataFieldType(d, fieldName, index), aliases, new LinkedHashSet<>());
+        }
+        for (var td : typeDecls.values()) {
+            if (td instanceof EnumDecl e) {
+                for (var v : e.variants()) {
+                    if (v.name().equals(shortCtor)
+                        && isVariantFieldSecret(v, e.typeParams(), fieldName, index, matchesSecret, aliases)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return matchesSecret && (shortCtor.equals("Some") || shortCtor.equals("Ok") || shortCtor.equals("Err"));
+    }
+
+    private boolean isVariantFieldSecret(
+        Variant v,
+        List<String> typeParams,
+        String fieldName,
+        int index,
+        boolean matchesSecret,
+        Map<String, TypeAliasDecl> aliases
+    ) {
+        TypeExpr ft = null;
+        if (fieldName != null) {
+            for (var f : v.fields()) {
+                if (f.name().equals(fieldName)) {
+                    ft = f.type();
+                    break;
+                }
+            }
+        }
+        if (ft == null && index >= 0 && index < v.fields().size()) {
+            ft = v.fields().get(index).type();
+        }
+        if (ft == null) {
+            return false;
+        }
+        if (isSecretTypeExpr(ft, aliases, new LinkedHashSet<>())) {
+            return true;
+        }
+        return matchesSecret && !typeParams.isEmpty() && typeExprUsesAnyTypeParam(ft, typeParams, aliases);
+    }
+
+    private TypeExpr resolveRecordParamType(RecordDecl r, String fieldName, int index) {
+        if (fieldName != null) {
+            for (var p : r.params()) {
+                if (p.name().equals(fieldName)) {
+                    return p.type();
+                }
+            }
+        }
+        return (index >= 0 && index < r.params().size()) ? r.params().get(index).type() : null;
+    }
+
+    private TypeExpr resolveDataFieldType(DataDecl d, String fieldName, int index) {
+        if (fieldName != null) {
+            for (var f : d.fields()) {
+                if (f.name().equals(fieldName)) {
+                    return f.type();
+                }
+            }
+        }
+        return (index >= 0 && index < d.fields().size()) ? d.fields().get(index).type() : null;
+    }
+
+    private boolean isSecretFieldInAnyDecl(
+        String fieldName,
+        Map<String, TopLevelDecl> typeDecls,
+        Map<String, TypeAliasDecl> aliases
+    ) {
+        if (fieldName == null) return false;
+        boolean foundSecret = false;
+        for (var td : typeDecls.values()) {
+            if (td instanceof RecordDecl r) {
+                for (var p : r.params()) {
+                    if (p.name().equals(fieldName)) {
+                        if (isSecretTypeExpr(p.type(), aliases, new LinkedHashSet<>())) {
+                            foundSecret = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+            } else if (td instanceof DataDecl d) {
+                for (var f : d.fields()) {
+                    if (f.name().equals(fieldName)) {
+                        if (isSecretTypeExpr(f.type(), aliases, new LinkedHashSet<>())) {
+                            foundSecret = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return foundSecret;
+    }
+
+    private boolean typeExprUsesAnyTypeParam(
+        TypeExpr type,
+        List<String> typeParams,
+        Map<String, TypeAliasDecl> aliases
+    ) {
+        if (type == null || typeParams.isEmpty()) return false;
+        TypeExpr resolved = TypeNormalizer.ofAliases(aliases).resolve(type);
+        if (resolved == null) return false;
+        return switch (resolved) {
+            case SimpleTypeExpr s -> typeParams.contains(s.name());
+            case GenericTypeExpr g -> typeParams.contains(g.name())
+                || g.typeArgs().stream().anyMatch(arg -> typeExprUsesAnyTypeParam(arg, typeParams, aliases));
+            case CapabilityTypeExpr c -> typeExprUsesAnyTypeParam(c.inner(), typeParams, aliases);
+            case RefinedTypeExpr r -> typeExprUsesAnyTypeParam(r.baseType(), typeParams, aliases);
+            case RangeTypeExpr r -> typeExprUsesAnyTypeParam(r.baseType(), typeParams, aliases);
+            case TupleTypeExpr t -> t.elements().stream().anyMatch(e -> typeExprUsesAnyTypeParam(e, typeParams, aliases));
+            case FunctionTypeExpr f -> f.paramTypes().stream().anyMatch(p -> typeExprUsesAnyTypeParam(p, typeParams, aliases))
+                || typeExprUsesAnyTypeParam(f.returnType(), typeParams, aliases);
+            case UnitTypeExpr _, CaptureSetTypeExpr _ -> false;
+        };
     }
 
     private boolean isSecretField(TopLevelDecl td, String fieldName, Map<String, TypeAliasDecl> aliases) {
@@ -1100,54 +1352,17 @@ public final class Compiler {
 
     private boolean isSecretTypeExpr(TypeExpr type, Map<String, TypeAliasDecl> aliases, Set<String> seen) {
         if (type == null) return false;
-        return switch (type) {
-            case SimpleTypeExpr s -> {
-                if (s.name().equals("Secret")) yield true;
-                if (aliases.containsKey(s.name()) && seen.add(s.name())) {
-                    boolean res = isSecretTypeExpr(aliases.get(s.name()).targetType(), aliases, seen);
-                    seen.remove(s.name());
-                    yield res;
-                }
-                yield false;
-            }
-            case GenericTypeExpr g -> {
-                if (g.name().equals("Secret")) yield true;
-                if (aliases.containsKey(g.name()) && seen.add(g.name())) {
-                    TypeAliasDecl alias = aliases.get(g.name());
-                    Map<String, TypeExpr> subst = new HashMap<>();
-                    for (int i = 0; i < Math.min(alias.typeParams().size(), g.typeArgs().size()); i++) {
-                        subst.put(alias.typeParams().get(i), g.typeArgs().get(i));
-                    }
-                    TypeExpr substituted = substituteAliasTypeParams(alias.targetType(), subst);
-                    boolean res = isSecretTypeExpr(substituted, aliases, seen);
-                    seen.remove(g.name());
-                    yield res;
-                }
-                for (var arg : g.typeArgs()) {
-                    if (isSecretTypeExpr(arg, aliases, seen)) yield true;
-                }
-                yield false;
-            }
+        TypeExpr resolved = TypeNormalizer.ofAliases(aliases).resolve(type);
+        if (resolved == null) return false;
+        return switch (resolved) {
+            case SimpleTypeExpr s -> s.name().equals("Secret");
+            case GenericTypeExpr g -> g.name().equals("Secret")
+                || g.typeArgs().stream().anyMatch(arg -> isSecretTypeExpr(arg, aliases, seen));
             case CapabilityTypeExpr c -> isSecretTypeExpr(c.inner(), aliases, seen);
             case RefinedTypeExpr r -> isSecretTypeExpr(r.baseType(), aliases, seen);
             case RangeTypeExpr r -> isSecretTypeExpr(r.baseType(), aliases, seen);
-            default -> false;
-        };
-    }
-
-    private TypeExpr substituteAliasTypeParams(TypeExpr type, Map<String, TypeExpr> subst) {
-        if (type == null || subst.isEmpty()) return type;
-        return switch (type) {
-            case SimpleTypeExpr s -> subst.getOrDefault(s.name(), s);
-            case GenericTypeExpr g -> new GenericTypeExpr(
-                g.name(),
-                g.typeArgs().stream().map(a -> substituteAliasTypeParams(a, subst)).toList(),
-                g.span()
-            );
-            case CapabilityTypeExpr c -> new CapabilityTypeExpr(c.mode(), substituteAliasTypeParams(c.inner(), subst), c.span());
-            case RefinedTypeExpr r -> new RefinedTypeExpr(r.binderName(), substituteAliasTypeParams(r.baseType(), subst), r.predicate(), r.span());
-            case RangeTypeExpr r -> new RangeTypeExpr(substituteAliasTypeParams(r.baseType(), subst), r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
-            default -> type;
+            case TupleTypeExpr t -> t.elements().stream().anyMatch(e -> isSecretTypeExpr(e, aliases, seen));
+            case FunctionTypeExpr _, UnitTypeExpr _, CaptureSetTypeExpr _ -> false;
         };
     }
 

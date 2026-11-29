@@ -16,7 +16,23 @@ public final class VcGenerator {
     private final Map<String, TypeAliasDecl> typeAliases;
     private final Map<String, FnDecl> fnDecls;
     private final Map<String, TopLevelDecl> typeDecls;
+    private final TypeNormalizer typeNormalizer;
+    private final TypedProgram typedProgram;
     private int alphaCounter = 0;
+
+    public VcGenerator(TypedProgram typedProgram) {
+        TypedProgram tp = typedProgram != null ? typedProgram : TypedProgram.empty();
+        this.specFns = tp.specFnDecls();
+        this.typeAliases = tp.typeAliases();
+        this.fnDecls = tp.fnDecls();
+        Map<String, TopLevelDecl> decls = new LinkedHashMap<>();
+        decls.putAll(tp.recordDecls());
+        decls.putAll(tp.dataDecls());
+        decls.putAll(tp.enumDecls());
+        this.typeDecls = Collections.unmodifiableMap(decls);
+        this.typeNormalizer = tp.normalizer();
+        this.typedProgram = tp;
+    }
 
     public VcGenerator(Map<String, SpecFnDecl> specFns) {
         this(specFns, Map.of(), Map.of(), Map.of());
@@ -40,10 +56,24 @@ public final class VcGenerator {
         Map<String, FnDecl> fnDecls,
         Map<String, TopLevelDecl> typeDecls
     ) {
+        this(specFns, typeAliases, fnDecls, typeDecls, null);
+    }
+
+    public VcGenerator(
+        Map<String, SpecFnDecl> specFns,
+        Map<String, TypeAliasDecl> typeAliases,
+        Map<String, FnDecl> fnDecls,
+        Map<String, TopLevelDecl> typeDecls,
+        TypedProgram typedProgram
+    ) {
         this.specFns = specFns != null ? specFns : Map.of();
         this.typeAliases = typeAliases != null ? typeAliases : Map.of();
         this.fnDecls = fnDecls != null ? fnDecls : Map.of();
         this.typeDecls = typeDecls != null ? typeDecls : Map.of();
+        this.typedProgram = typedProgram;
+        this.typeNormalizer = typedProgram != null
+            ? typedProgram.normalizer()
+            : TypeNormalizer.fromDecls(this.typeAliases, this.typeDecls);
     }
 
     private String freshAlphaName(String base) {
@@ -115,7 +145,7 @@ public final class VcGenerator {
             case LiteralExpr lit -> switch (lit.kind()) {
                 case INT, LONG -> SmtExpr.intConst(((Number) lit.value()).longValue());
                 case BOOL -> SmtExpr.boolConst((Boolean) lit.value());
-                default -> new SmtExpr.UnsupportedExpr("Unsupported literal: " + lit.kind());
+                case STRING, UNIT -> new SmtExpr.UnsupportedExpr("Unsupported literal: " + lit.kind());
             };
             case IdentExpr id -> {
                 String ssaName = ssaEnv.getOrDefault(id.name(), id.name());
@@ -265,7 +295,10 @@ public final class VcGenerator {
                 );
             }
             case HoleExpr h -> new SmtExpr.UnsupportedExpr("Hole present: ?" + h.name());
-            default -> new SmtExpr.UnsupportedExpr("Unsupported AST node in VC: " + expr.getClass().getSimpleName());
+            case ConstructorExpr _, MatchExpr _, BlockExpr _, PropagateExpr _,
+                 ForExpr _, WhileExpr _, LambdaExpr _, ScopeExpr _, ForkExpr _,
+                 ConsumeExpr _, TupleExpr _ ->
+                new SmtExpr.UnsupportedExpr("Unsupported AST node in VC: " + expr.getClass().getSimpleName());
         };
     }
 
@@ -542,7 +575,7 @@ public final class VcGenerator {
                 }
                 return translateBlockResult(stmts, idx + 1, tailExpr, sorts, premises, ssaEnv, ssaCounter, longVars, varTypes);
             }
-            default -> {
+            case InvariantStmt _, ProofStmt _ -> {
                 return translateBlockResult(stmts, idx + 1, tailExpr, sorts, premises, ssaEnv, ssaCounter, longVars, varTypes);
             }
         }
@@ -683,7 +716,10 @@ public final class VcGenerator {
                 }
                 yield containsNonTailReturn(b.tailExpr());
             }
-            default -> containsReturn(expr);
+            case LiteralExpr _, IdentExpr _, HoleExpr _, BinaryExpr _, UnaryExpr _,
+                 CallExpr _, FieldAccessExpr _, ConstructorExpr _, MatchExpr _,
+                 PropagateExpr _, ForExpr _, WhileExpr _, LambdaExpr _, ScopeExpr _,
+                 ForkExpr _, ConsumeExpr _, TupleExpr _ -> containsReturn(expr);
         };
     }
 
@@ -723,7 +759,7 @@ public final class VcGenerator {
             case CallExpr c -> containsReturn(c.callee()) || c.args().stream().anyMatch(this::containsReturn);
             case TupleExpr t -> t.elements().stream().anyMatch(this::containsReturn);
             case ConstructorExpr c -> c.fields().stream().anyMatch(f -> containsReturn(f.value()));
-            default -> false;
+            case LiteralExpr _, IdentExpr _, HoleExpr _, LambdaExpr _ -> false;
         };
     }
 
@@ -763,7 +799,7 @@ public final class VcGenerator {
             case CallExpr c -> containsMutationOrWhile(c.callee()) || c.args().stream().anyMatch(this::containsMutationOrWhile);
             case TupleExpr t -> t.elements().stream().anyMatch(this::containsMutationOrWhile);
             case ConstructorExpr c -> c.fields().stream().anyMatch(f -> containsMutationOrWhile(f.value()));
-            default -> false;
+            case LiteralExpr _, IdentExpr _, HoleExpr _, LambdaExpr _ -> false;
         };
     }
 
@@ -800,50 +836,20 @@ public final class VcGenerator {
     }
 
     public Sort sortOf(TypeExpr type) {
-        return sortOfType(resolveAlias(type, new LinkedHashSet<>()));
+        return sortOfType(typeNormalizer.resolve(type));
     }
 
     public boolean isLong(TypeExpr type) {
-        return isLongType(resolveAlias(type, new LinkedHashSet<>()));
+        return isLongType(typeNormalizer.resolve(type));
     }
 
     public boolean isIntOrLong(TypeExpr type) {
-        TypeExpr resolved = resolveAlias(type, new LinkedHashSet<>());
+        TypeExpr resolved = typeNormalizer.unwrapToCarrier(type);
         return resolved instanceof SimpleTypeExpr s && (s.name().equals("Int") || s.name().equals("Long"));
     }
 
     public TypeExpr resolveAliasType(TypeExpr type) {
-        return resolveAlias(type, new LinkedHashSet<>());
-    }
-
-    private TypeExpr resolveAlias(TypeExpr type, Set<String> seen) {
-        if (type == null) return null;
-        if (type instanceof SimpleTypeExpr s && typeAliases.containsKey(s.name()) && seen.add(s.name())) {
-            TypeExpr resolved = resolveAlias(typeAliases.get(s.name()).targetType(), seen);
-            seen.remove(s.name());
-            return resolved;
-        }
-        if (type instanceof GenericTypeExpr g && typeAliases.containsKey(g.name()) && seen.add(g.name())) {
-            TypeAliasDecl alias = typeAliases.get(g.name());
-            Map<String, TypeExpr> subst = new HashMap<>();
-            for (int i = 0; i < Math.min(alias.typeParams().size(), g.typeArgs().size()); i++) {
-                subst.put(alias.typeParams().get(i), g.typeArgs().get(i));
-            }
-            TypeExpr substituted = substituteTypeParams(alias.targetType(), subst);
-            TypeExpr resolved = resolveAlias(substituted, seen);
-            seen.remove(g.name());
-            return resolved;
-        }
-        if (type instanceof RefinedTypeExpr r) {
-            return resolveAlias(r.baseType(), seen);
-        }
-        if (type instanceof RangeTypeExpr r) {
-            return resolveAlias(r.baseType(), seen);
-        }
-        if (type instanceof CapabilityTypeExpr c) {
-            return resolveAlias(c.inner(), seen);
-        }
-        return type;
+        return typeNormalizer.unwrapToCarrier(type);
     }
 
     static boolean isLocalBinding(
@@ -892,62 +898,23 @@ public final class VcGenerator {
         return sb.toString();
     }
 
-    private TypeExpr substituteTypeParams(TypeExpr type, Map<String, TypeExpr> subst) {
-        if (type == null || subst.isEmpty()) return type;
-        return switch (type) {
-            case SimpleTypeExpr s -> subst.getOrDefault(s.name(), s);
-            case GenericTypeExpr g -> new GenericTypeExpr(
-                g.name(),
-                g.typeArgs().stream().map(a -> substituteTypeParams(a, subst)).toList(),
-                g.span()
-            );
-            case CapabilityTypeExpr c -> new CapabilityTypeExpr(c.mode(), substituteTypeParams(c.inner(), subst), c.span());
-            case RefinedTypeExpr r -> new RefinedTypeExpr(r.binderName(), substituteTypeParams(r.baseType(), subst), r.predicate(), r.span());
-            case RangeTypeExpr r -> new RangeTypeExpr(substituteTypeParams(r.baseType(), subst), r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
-            case TupleTypeExpr t -> new TupleTypeExpr(t.elements().stream().map(e -> substituteTypeParams(e, subst)).toList(), t.span());
-            case FunctionTypeExpr f -> new FunctionTypeExpr(
-                f.paramTypes().stream().map(p -> substituteTypeParams(p, subst)).toList(),
-                substituteTypeParams(f.returnType(), subst),
-                f.effects(),
-                f.captureBounds(),
-                f.span()
-            );
-            default -> type;
-        };
-    }
-
     public TypeExpr resolveFieldType(TypeExpr ownerType, String fieldName) {
-        TypeExpr resolved = resolveAliasType(ownerType);
-        if (resolved == null || fieldName == null) return null;
-        if (resolved instanceof TupleTypeExpr tup) {
-            try {
-                int idx = Integer.parseInt(fieldName);
-                if (idx >= 0 && idx < tup.elements().size()) {
-                    return resolveAliasType(tup.elements().get(idx));
-                }
-            } catch (NumberFormatException ignored) {}
-            return null;
+        if (ownerType == null || fieldName == null) return null;
+        TypeExpr direct = typeNormalizer.resolveFieldType(ownerType, fieldName);
+        if (direct != null) {
+            return resolveAliasType(direct);
         }
+        TypeExpr resolved = resolveAliasType(ownerType);
+        if (resolved == null) return null;
         String ownerName = switch (resolved) {
             case SimpleTypeExpr s -> s.name();
             case GenericTypeExpr g -> g.name();
-            default -> null;
+            case UnitTypeExpr _, CapabilityTypeExpr _, CaptureSetTypeExpr _,
+                 RefinedTypeExpr _, RangeTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> null;
         };
         if (ownerName == null) return null;
         TopLevelDecl decl = typeDecls.get(ownerName);
-        if (decl instanceof RecordDecl r) {
-            for (var p : r.params()) {
-                if (p.name().equals(fieldName)) {
-                    return resolveAliasType(p.type());
-                }
-            }
-        } else if (decl instanceof DataDecl d) {
-            for (var f : d.fields()) {
-                if (f.name().equals(fieldName)) {
-                    return resolveAliasType(f.type());
-                }
-            }
-        } else if (decl instanceof EnumDecl e) {
+        if (decl instanceof EnumDecl e) {
             Map<String, TypeExpr> subst = new HashMap<>();
             if (resolved instanceof GenericTypeExpr g && g.name().equals(e.name())) {
                 for (int i = 0; i < Math.min(e.typeParams().size(), g.typeArgs().size()); i++) {
@@ -957,7 +924,7 @@ public final class VcGenerator {
             for (var v : e.variants()) {
                 for (var f : v.fields()) {
                     if (f.name().equals(fieldName)) {
-                        return resolveAliasType(substituteTypeParams(f.type(), subst));
+                        return resolveAliasType(TypeNormalizer.substituteTypeParams(f.type(), subst));
                     }
                 }
             }
@@ -967,13 +934,19 @@ public final class VcGenerator {
 
     public TypeExpr inferExprType(Expr expr, Map<String, TypeExpr> varTypes, Map<String, String> ssaEnv) {
         if (expr == null) return null;
+        if (typedProgram != null) {
+            TypeExpr recorded = resolveAliasType(typedProgram.typeOf(expr));
+            if (recorded != null && !(recorded instanceof SimpleTypeExpr s && s.name().equals("_"))) {
+                return recorded;
+            }
+        }
         return switch (expr) {
             case LiteralExpr lit -> switch (lit.kind()) {
                 case INT -> new SimpleTypeExpr("Int", lit.span());
                 case LONG -> new SimpleTypeExpr("Long", lit.span());
                 case BOOL -> new SimpleTypeExpr("Bool", lit.span());
                 case STRING -> new SimpleTypeExpr("String", lit.span());
-                default -> null;
+                case UNIT -> null;
             };
             case IdentExpr id -> {
                 String resolvedName = ssaEnv != null ? ssaEnv.getOrDefault(id.name(), id.name()) : id.name();
@@ -993,7 +966,7 @@ public final class VcGenerator {
                     if (isLong(rt)) yield rt;
                     yield lt != null ? lt : rt;
                 }
-                default -> new SimpleTypeExpr("Bool", b.span());
+                case EQ, NE, LT, LE, GT, GE, AND, OR -> new SimpleTypeExpr("Bool", b.span());
             };
             case CallExpr c -> {
                 if (c.callee() instanceof FieldAccessExpr fa && fa.fieldName().equals("toLong")) {
@@ -1078,13 +1051,15 @@ public final class VcGenerator {
                             TypeExpr rt = inferExprType(r.value(), localTypes, localSsa);
                             if (rt != null) retType = rt;
                         }
-                        default -> {}
+                        case AssignStmt _, ExprStmt _, TupleDestructureStmt _,
+                             InvariantStmt _, ProofStmt _, AssumeStmt _ -> {}
                     }
                 }
                 TypeExpr tailT = inferExprType(b.tailExpr(), localTypes, localSsa);
                 yield tailT != null ? tailT : retType;
             }
-            default -> null;
+            case HoleExpr _, MatchExpr _, PropagateExpr _, ForExpr _,
+                 WhileExpr _, LambdaExpr _, ScopeExpr _, ForkExpr _ -> null;
         };
     }
 
@@ -1105,7 +1080,8 @@ public final class VcGenerator {
             case RefinedTypeExpr r -> isLongType(r.baseType());
             case RangeTypeExpr r -> isLongType(r.baseType());
             case CapabilityTypeExpr c -> isLongType(c.inner());
-            default -> false;
+            case GenericTypeExpr _, UnitTypeExpr _, CaptureSetTypeExpr _,
+                 FunctionTypeExpr _, TupleTypeExpr _ -> false;
         };
     }
 
@@ -1120,6 +1096,9 @@ public final class VcGenerator {
         Map<String, TypeExpr> varTypes
     ) {
         if (expr == null) return false;
+        if (typedProgram != null && isLong(typedProgram.typeOf(expr))) {
+            return true;
+        }
         if (varTypes != null && !varTypes.isEmpty() && isLong(inferExprType(expr, varTypes, ssaEnv))) {
             return true;
         }
@@ -1136,7 +1115,7 @@ public final class VcGenerator {
             case UnaryExpr u -> u.op() == UnaryExpr.UnaryOp.NEG && isLongExpr(u.operand(), longVars, ssaEnv, varTypes);
             case BinaryExpr b -> switch (b.op()) {
                 case ADD, SUB, MUL, DIV, MOD -> isLongExpr(b.left(), longVars, ssaEnv, varTypes) || isLongExpr(b.right(), longVars, ssaEnv, varTypes);
-                default -> false;
+                case EQ, NE, LT, LE, GT, GE, AND, OR -> false;
             };
             case IfExpr i -> isLongExpr(i.thenBranch(), longVars, ssaEnv, varTypes) || isLongExpr(i.elseBranch(), longVars, ssaEnv, varTypes);
             case BlockExpr b -> {
@@ -1178,7 +1157,8 @@ public final class VcGenerator {
                         case ReturnStmt r -> {
                             if (isLongExpr(r.value(), localLong, localSsa, localTypes)) yield true;
                         }
-                        default -> {}
+                        case AssignStmt _, ExprStmt _, TupleDestructureStmt _,
+                             InvariantStmt _, ProofStmt _, AssumeStmt _ -> {}
                     }
                 }
                 yield isLongExpr(b.tailExpr(), localLong, localSsa, localTypes);
@@ -1197,7 +1177,8 @@ public final class VcGenerator {
                 }
                 yield false;
             }
-            default -> false;
+            case HoleExpr _, ConstructorExpr _, MatchExpr _, ForExpr _,
+                 WhileExpr _, LambdaExpr _, ScopeExpr _, ForkExpr _, TupleExpr _ -> false;
         };
     }
 
@@ -1209,7 +1190,7 @@ public final class VcGenerator {
             case SmtExpr.Var v -> v.sort();
             case SmtExpr.UfApp u -> u.sort();
             case SmtExpr.Ite i -> inferSort(i.thenExpr());
-            default -> Sort.INT;
+            case SmtExpr.IntConst _, SmtExpr.Add _, SmtExpr.Sub _, SmtExpr.Mul _, SmtExpr.UnsupportedExpr _ -> Sort.INT;
         };
     }
 
@@ -1227,7 +1208,9 @@ public final class VcGenerator {
                 }
                 yield false;
             }
-            default -> false;
+            case LiteralExpr _, IdentExpr _, HoleExpr _, FieldAccessExpr _, ConstructorExpr _,
+                 MatchExpr _, PropagateExpr _, ForExpr _, WhileExpr _, LambdaExpr _,
+                 ScopeExpr _, ForkExpr _, ConsumeExpr _, TupleExpr _ -> false;
         };
     }
 
@@ -1241,7 +1224,7 @@ public final class VcGenerator {
                 case AssignStmt a -> containsNeg(a.value());
                 case ReturnStmt r -> containsNeg(r.value());
                 case ExprStmt es -> containsNeg(es.expr());
-                default -> false;
+                case TupleDestructureStmt _, InvariantStmt _, ProofStmt _, AssumeStmt _ -> false;
             };
             if (found) return true;
         }
@@ -1277,7 +1260,8 @@ public final class VcGenerator {
             case RefinedTypeExpr r -> sortOfType(r.baseType());
             case RangeTypeExpr r -> sortOfType(r.baseType());
             case CapabilityTypeExpr c -> sortOfType(c.inner());
-            default -> Sort.INT;
+            case GenericTypeExpr _, UnitTypeExpr _, CaptureSetTypeExpr _,
+                 FunctionTypeExpr _, TupleTypeExpr _ -> Sort.INT;
         };
     }
 
@@ -1328,7 +1312,7 @@ public final class VcGenerator {
             );
             case ScopeExpr s -> new ScopeExpr(substituteBlock(s.body(), subst), s.span());
             case ForkExpr f -> new ForkExpr(substituteBlock(f.body(), subst), f.span());
-            default -> expr;
+            case LiteralExpr _, HoleExpr _, ForExpr _, WhileExpr _, LambdaExpr _ -> expr;
         };
     }
 
@@ -1410,7 +1394,7 @@ public final class VcGenerator {
                 }
                 yield new ConstructorPattern(cp.typePath(), fields, cp.span());
             }
-            default -> pattern;
+            case WildcardPattern _, LiteralPattern _ -> pattern;
         };
     }
 
@@ -1451,7 +1435,8 @@ public final class VcGenerator {
                     }
                     return translateExpr(substituteExpr(r.value(), localSubst), varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, true);
                 }
-                default -> {
+                case VarStmt _, AssignStmt _, ExprStmt _, TupleDestructureStmt _,
+                     InvariantStmt _, ProofStmt _, AssumeStmt _ -> {
                     return new SmtExpr.UnsupportedExpr("Non-expression statement in if branch");
                 }
             }

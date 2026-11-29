@@ -19,12 +19,12 @@ public final class CapabilityChecker {
     private final List<Diagnostic> diagnostics = new ArrayList<>();
     private final Map<String, FnDecl> fnDecls = new HashMap<>();
     private final Map<String, ProtocolDecl> protocols = new HashMap<>();
-    private final Map<String, TypeAliasDecl> typeAliases = new HashMap<>();
     private final Map<String, TopLevelDecl> typeDecls = new HashMap<>();
     private final Map<String, Set<String>> fnConsumedParamPaths = new HashMap<>();
     private final Set<String> computingConsumedParams = new LinkedHashSet<>();
     private final String profile;
     private final Set<String> trustedAllowlist;
+    private TypedProgram typedProgram = TypedProgram.empty();
 
     public CapabilityChecker() {
         this("standard", Set.of());
@@ -40,9 +40,13 @@ public final class CapabilityChecker {
     }
 
     public void checkAll(List<CompilationUnit> units) {
+        checkAll(units, TypedProgram.fromUnits(units));
+    }
+
+    public void checkAll(List<CompilationUnit> units, TypedProgram typedProgram) {
+        this.typedProgram = typedProgram != null ? typedProgram : TypedProgram.fromUnits(units);
         fnDecls.clear();
         protocols.clear();
-        typeAliases.clear();
         typeDecls.clear();
         fnConsumedParamPaths.clear();
         computingConsumedParams.clear();
@@ -53,8 +57,6 @@ public final class CapabilityChecker {
                     fnDecls.put(fn.name(), fn);
                 } else if (decl instanceof ProtocolDecl proto) {
                     protocols.put(proto.name(), proto);
-                } else if (decl instanceof TypeAliasDecl ta) {
-                    typeAliases.put(ta.name(), ta);
                 } else if (decl instanceof RecordDecl r) {
                     typeDecls.put(r.name(), r);
                 } else if (decl instanceof DataDecl d) {
@@ -71,7 +73,7 @@ public final class CapabilityChecker {
                     case FnDecl fn -> checkFn(fn);
                     case RecordDecl rec -> checkAnnotationsSafeMode(rec.annotations(), rec.span());
                     case EnumDecl en -> checkAnnotationsSafeMode(en.annotations(), en.span());
-                    default -> {}
+                    case DataDecl _, TypeAliasDecl _, ProtocolDecl _, SpecFnDecl _, LemmaDecl _ -> {}
                 }
             }
         }
@@ -115,7 +117,7 @@ public final class CapabilityChecker {
     private CapEnv createFnEnv(FnDecl fn) {
         CapEnv env = new CapEnv(fn.effects(), fn.captureBounds());
         for (var param : fn.params()) {
-            TypeExpr resolvedParamType = resolveTypeAlias(param.type());
+            TypeExpr resolvedParamType = typedProgram.resolveAlias(param.type());
             VarMode mode = modeFromType(resolvedParamType, param.isConsume());
             boolean isSecret = isSecretType(resolvedParamType);
             boolean isLinear = isLinearType(resolvedParamType) || param.isConsume();
@@ -187,41 +189,51 @@ public final class CapabilityChecker {
             case ValStmt val -> {
                 checkExpr(val.initializer(), env);
                 TypeExpr effectiveType = val.explicitType() != null
-                    ? resolveTypeAlias(val.explicitType())
+                    ? typedProgram.resolveAlias(val.explicitType())
                     : inferResourceType(val.initializer(), env);
                 VarMode mode = modeFromType(effectiveType, false);
                 boolean isSecret = isSecretType(effectiveType) || isSecretExpr(val.initializer(), env);
                 boolean isLinear = isLinearType(effectiveType) || isLinearExpr(val.initializer(), env);
-                env.declare(val.name(), effectiveType, mode, isLinear, isSecret, env.depth);
-                linkAliasOrView(val.name(), val.initializer(), env);
+                rebindVarWithAliasOrView(val.name(), effectiveType, mode, isLinear, isSecret, val.initializer(), env);
                 checkBudgetLiteralInit(val.name(), val.initializer(), env);
             }
             case LetStmt let -> {
                 checkExpr(let.initializer(), env);
                 TypeExpr effectiveType = let.explicitType() != null
-                    ? resolveTypeAlias(let.explicitType())
+                    ? typedProgram.resolveAlias(let.explicitType())
                     : inferResourceType(let.initializer(), env);
                 VarMode mode = modeFromType(effectiveType, false);
                 boolean isSecret = isSecretType(effectiveType) || isSecretExpr(let.initializer(), env);
                 boolean isLinear = isLinearType(effectiveType) || isLinearExpr(let.initializer(), env);
-                env.declare(let.name(), effectiveType, mode, isLinear, isSecret, env.depth);
-                linkAliasOrView(let.name(), let.initializer(), env);
+                rebindVarWithAliasOrView(let.name(), effectiveType, mode, isLinear, isSecret, let.initializer(), env);
             }
             case VarStmt varStmt -> {
                 checkExpr(varStmt.initializer(), env);
                 TypeExpr effectiveType = varStmt.explicitType() != null
-                    ? resolveTypeAlias(varStmt.explicitType())
+                    ? typedProgram.resolveAlias(varStmt.explicitType())
                     : inferResourceType(varStmt.initializer(), env);
                 VarMode mode = VarMode.UPDATE;
                 boolean isSecret = isSecretType(effectiveType) || isSecretExpr(varStmt.initializer(), env);
-                boolean isLinear = isLinearType(effectiveType);
-                env.declare(varStmt.name(), effectiveType, mode, isLinear, isSecret, env.depth);
-                linkAliasOrView(varStmt.name(), varStmt.initializer(), env);
+                boolean isLinear = isLinearType(effectiveType) || isLinearExpr(varStmt.initializer(), env);
+                rebindVarWithAliasOrView(varStmt.name(), effectiveType, mode, isLinear, isSecret, varStmt.initializer(), env);
             }
             case AssignStmt assign -> {
                 checkExpr(assign.value(), env);
                 recordAccess(assign.name(), VarMode.UPDATE, env, assign.span());
-                linkAliasOrView(assign.name(), assign.value(), env);
+                AliasGraph newGraph = computeAliasGraph(assign.value(), env, Map.of());
+                Set<String> newViewOwners = new LinkedHashSet<>();
+                collectViewOwners(assign.value(), env, new LinkedHashMap<>(), newViewOwners);
+                env.clearOwnershipLinks(assign.name());
+                env.budgetLimits.remove(assign.name());
+                if (env.states.containsKey(assign.name())) {
+                    env.states.put(assign.name(), CapState.ALIVE);
+                    if (env.declDepths.getOrDefault(assign.name(), 0) > 0
+                        && env.modes.get(assign.name()) == VarMode.READ) {
+                        env.modes.put(assign.name(), VarMode.UPDATE);
+                    }
+                }
+                bindAliasGraphAndViews(assign.name(), newGraph, newViewOwners, env);
+                checkBudgetLiteralInit(assign.name(), assign.value(), env);
             }
             case ReturnStmt ret -> {
                 if (ret.value() != null) {
@@ -237,28 +249,51 @@ public final class CapabilityChecker {
                 while (unwrappedInit instanceof ParenExpr p) unwrappedInit = p.inner();
                 TupleExpr tupleInit = unwrappedInit instanceof TupleExpr te ? te : null;
                 AliasGraph initGraph = !isBudgetSplit ? computeAliasGraph(td.initializer(), env, Map.of()) : AliasGraph.EMPTY;
-                for (int i = 0; i < td.names().size(); i++) {
-                    String elemName = td.names().get(i);
+                int count = td.names().size();
+                List<TypeExpr> elemTypes = new ArrayList<>(count);
+                List<Boolean> elemLinears = new ArrayList<>(count);
+                List<Boolean> elemSecrets = new ArrayList<>(count);
+                List<AliasGraph> elemGraphs = new ArrayList<>(count);
+                List<Set<String>> elemViews = new ArrayList<>(count);
+                for (int i = 0; i < count; i++) {
                     Expr compInit = (tupleInit != null && i < tupleInit.elements().size()) ? tupleInit.elements().get(i) : null;
-                    TypeExpr t = i < td.explicitTypes().size() ? resolveTypeAlias(td.explicitTypes().get(i)) : null;
+                    TypeExpr t = i < td.explicitTypes().size() ? typedProgram.resolveAlias(td.explicitTypes().get(i)) : null;
                     if (t == null && isBudgetSplit) {
                         t = new SimpleTypeExpr("Budget", td.span());
                     } else if (t == null && compInit != null) {
                         t = inferResourceType(compInit, env);
                     }
-                    AliasGraph elemGraph = !isBudgetSplit ? initGraph.elementAt(i) : AliasGraph.EMPTY;
+                    AliasGraph elemGraph = !isBudgetSplit
+                        ? (compInit != null ? computeAliasGraph(compInit, env, Map.of()) : initGraph.elementAt(i))
+                        : AliasGraph.EMPTY;
+                    Set<String> views = new LinkedHashSet<>();
+                    if (!isBudgetSplit && compInit != null) {
+                        collectViewOwners(compInit, env, new LinkedHashMap<>(), views);
+                    }
                     boolean isLin = isLinearType(t)
                         || (!isBudgetSplit && compInit != null && isLinearExpr(compInit, env))
                         || (!isBudgetSplit && elemGraph.directRoots().stream().anyMatch(env::isLinear));
                     boolean isSec = isSecretType(t)
                         || (compInit != null && isSecretExpr(compInit, env))
                         || elemGraph.directRoots().stream().anyMatch(env::isSecret);
+                    elemTypes.add(t);
+                    elemLinears.add(isLin);
+                    elemSecrets.add(isSec);
+                    elemGraphs.add(elemGraph);
+                    elemViews.add(views);
+                }
+                for (int i = 0; i < count; i++) {
+                    String elemName = td.names().get(i);
+                    TypeExpr t = elemTypes.get(i);
+                    boolean isLin = elemLinears.get(i);
+                    boolean isSec = elemSecrets.get(i);
+                    AliasGraph elemGraph = elemGraphs.get(i);
+                    Set<String> views = elemViews.get(i);
+                    env.clearOwnershipLinks(elemName);
                     env.declare(elemName, t, modeFromType(t, false), isLin, isSec, env.depth);
                     if (!isBudgetSplit) {
-                        if (compInit != null) {
-                            linkAliasOrView(elemName, compInit, env);
-                        } else if (!elemGraph.isEmpty()) {
-                            bindAliasGraph(elemName, elemGraph, env);
+                        if (!elemGraph.isEmpty() || !views.isEmpty()) {
+                            bindAliasGraphAndViews(elemName, elemGraph, views, env);
                         } else if (!initGraph.directRoots().isEmpty()
                             && (isLin || isSec || env.isCapabilityOrBorrowed(elemName))) {
                             bindAliasGraph(elemName, new AliasGraph(initGraph.directRoots(), Map.of(), Map.of()), env);
@@ -319,7 +354,10 @@ public final class CapabilityChecker {
             }
             case UnaryExpr un -> checkExpr(un.operand(), env);
             case ParenExpr par -> checkExpr(par.inner(), env);
-            case PropagateExpr prop -> checkExpr(prop.inner(), env);
+            case PropagateExpr prop -> {
+                checkExpr(prop.inner(), env);
+                checkPropagateOwnership(prop, env);
+            }
             case TupleExpr tup -> {
                 for (var e : tup.elements()) checkExpr(e, env);
             }
@@ -358,9 +396,12 @@ public final class CapabilityChecker {
             }
             case MatchExpr matchExpr -> {
                 checkExpr(matchExpr.scrutinee(), env);
+                AliasGraph scrutGraph = computeAliasGraph(matchExpr.scrutinee(), env, Map.of());
+                TypeExpr scrutType = typedProgram.resolveAlias(inferExprType(matchExpr.scrutinee(), env));
                 List<CapEnv> armEnvs = new ArrayList<>();
                 for (var arm : matchExpr.arms()) {
                     CapEnv armEnv = env.copy();
+                    bindMatchPattern(arm.pattern(), scrutGraph, scrutType, armEnv);
                     checkExpr(arm.body(), armEnv);
                     if (!exprAlwaysReturns(arm.body())) {
                         armEnvs.add(armEnv);
@@ -404,7 +445,7 @@ public final class CapabilityChecker {
                     checkFork(fork, env);
                 }
             }
-            default -> {}
+            case LiteralExpr _, HoleExpr _ -> {}
         }
     }
 
@@ -504,6 +545,15 @@ public final class CapabilityChecker {
                     checkProtocolTransitionEffects(objTypeName, method, List.of(), env, call.span());
                 }
             }
+            TypeExpr fieldCalleeType = typedProgram.normalizer().unwrapToCarrier(inferExprType(fa, env));
+            if (fieldCalleeType instanceof FunctionTypeExpr fnType) {
+                for (var eff : fnType.effects()) {
+                    requireEffect(eff, env, call.span());
+                }
+                checkExpr(fa, env);
+                checkFunctionTypeCallArgs(fnType, call.args(), env, call.span());
+                return;
+            }
             checkExpr(fa.object(), env);
             for (var arg : call.args()) checkExpr(arg, env);
             return;
@@ -514,7 +564,10 @@ public final class CapabilityChecker {
             if (name.equals("declassify")) {
                 requireEffect("Declassify", env, call.span());
             }
-            var fn = fnDecls.get(name);
+            TypeExpr localCalleeType = env.types.containsKey(name)
+                ? typedProgram.normalizer().unwrapToCarrier(env.types.get(name))
+                : null;
+            var fn = localCalleeType instanceof FunctionTypeExpr ? null : fnDecls.get(name);
             if (fn != null) {
                 for (var eff : fn.effects()) {
                     requireEffect(eff, env, call.span());
@@ -534,28 +587,9 @@ public final class CapabilityChecker {
                         }
                     } else {
                         checkExpr(arg, env);
-                        if (resolveTypeAlias(p.type()) instanceof CapabilityTypeExpr cap
+                        if (typedProgram.resolveAlias(p.type()) instanceof CapabilityTypeExpr cap
                             && cap.mode() == CapabilityTypeExpr.CapabilityMode.UPDATE) {
-                            Expr unwrapped = arg;
-                            while (unwrapped instanceof ParenExpr pe) unwrapped = pe.inner();
-                            Set<String> targets = resolveOwnershipTargets(unwrapped, env);
-                            for (String target : targets) {
-                                boolean hasReadRoot = env.modes.get(target) == VarMode.READ;
-                                for (String root : env.resolveAllRoots(target)) {
-                                    if (env.modes.get(root) == VarMode.READ) {
-                                        hasReadRoot = true;
-                                        break;
-                                    }
-                                }
-                                if (hasReadRoot) {
-                                    diagnostics.add(Diagnostic.error(
-                                        "NGJ-SEP-001",
-                                        "Cannot pass 'read' capability '" + target + "' to 'update' parameter '" + p.name() + "'",
-                                        arg.span() != null ? arg.span() : call.span()
-                                    ));
-                                }
-                                recordAccess(target, VarMode.UPDATE, env, arg.span());
-                            }
+                            checkUpdateCapabilityArg(arg, p.name(), env, arg.span() != null ? arg.span() : call.span());
                         }
                         if (!calleeConsumed.isEmpty()) {
                             if (calleeConsumed.contains(p.name())) {
@@ -576,14 +610,237 @@ public final class CapabilityChecker {
             }
         }
 
-        TypeExpr calleeType = resolveTypeAlias(inferExprType(call.callee(), env));
+        TypeExpr calleeType = typedProgram.normalizer().unwrapToCarrier(inferExprType(call.callee(), env));
+        checkExpr(call.callee(), env);
         if (calleeType instanceof FunctionTypeExpr fnType) {
             for (var eff : fnType.effects()) {
                 requireEffect(eff, env, call.span());
             }
+            checkFunctionTypeCallArgs(fnType, call.args(), env, call.span());
+            return;
         }
-        checkExpr(call.callee(), env);
         for (var arg : call.args()) checkExpr(arg, env);
+    }
+
+    private void checkUpdateCapabilityArg(Expr arg, String paramLabel, CapEnv env, SourceSpan argSpan) {
+        Expr unwrapped = arg;
+        while (unwrapped instanceof ParenExpr pe) unwrapped = pe.inner();
+        Set<String> targets = resolveOwnershipTargets(unwrapped, env);
+        for (String target : targets) {
+            boolean hasReadRoot = env.modes.get(target) == VarMode.READ;
+            for (String root : env.resolveAllRoots(target)) {
+                if (env.modes.get(root) == VarMode.READ) {
+                    hasReadRoot = true;
+                    break;
+                }
+            }
+            if (hasReadRoot) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-SEP-001",
+                    "Cannot pass 'read' capability '" + target + "' to 'update' parameter '" + paramLabel + "'",
+                    argSpan
+                ));
+            }
+            recordAccess(target, VarMode.UPDATE, env, argSpan);
+        }
+    }
+
+    private void checkFunctionTypeCallArgs(
+        FunctionTypeExpr fnType,
+        List<Expr> args,
+        CapEnv env,
+        SourceSpan callSpan
+    ) {
+        List<TypeExpr> paramTypes = fnType.paramTypes();
+        for (int i = 0; i < args.size(); i++) {
+            Expr arg = args.get(i);
+            SourceSpan argSpan = arg.span() != null ? arg.span() : callSpan;
+            TypeExpr resolvedParam = i < paramTypes.size()
+                ? typedProgram.resolveAlias(paramTypes.get(i))
+                : null;
+            checkFunctionTypeCallArg(resolvedParam, arg, "#" + (i + 1), env, argSpan);
+        }
+    }
+
+    private void checkFunctionTypeCallArg(
+        TypeExpr resolvedParam,
+        Expr arg,
+        String paramLabel,
+        CapEnv env,
+        SourceSpan argSpan
+    ) {
+        Expr unwrappedArg = arg;
+        while (unwrappedArg instanceof ParenExpr pe) unwrappedArg = pe.inner();
+        if (resolvedParam instanceof CapabilityTypeExpr cap) {
+            checkExpr(arg, env);
+            if (cap.mode() == CapabilityTypeExpr.CapabilityMode.UPDATE) {
+                checkUpdateCapabilityArg(arg, paramLabel, env, argSpan);
+            }
+            return;
+        }
+        if (resolvedParam instanceof TupleTypeExpr tt && unwrappedArg instanceof TupleExpr te) {
+            for (int j = 0; j < te.elements().size(); j++) {
+                Expr elemExpr = te.elements().get(j);
+                TypeExpr elemParam = j < tt.elements().size()
+                    ? typedProgram.resolveAlias(tt.elements().get(j))
+                    : null;
+                checkFunctionTypeCallArg(elemParam, elemExpr, paramLabel + "." + j, env,
+                    elemExpr.span() != null ? elemExpr.span() : argSpan);
+            }
+            return;
+        }
+        if (unwrappedArg instanceof CallExpr wrapperCall) {
+            String wrapper = resolveWrapperConstructorName(wrapperCall, env, Map.of());
+            if (wrapper != null) {
+                TypeExpr carrier = resolvedParam != null ? typedProgram.normalizer().unwrapToCarrier(resolvedParam) : null;
+                GenericTypeExpr gen = carrier instanceof GenericTypeExpr g ? g : null;
+                if (wrapper.equals("Some") && wrapperCall.args().size() == 1) {
+                    TypeExpr innerParam = (gen != null && gen.name().equals("Option") && !gen.typeArgs().isEmpty())
+                        ? typedProgram.resolveAlias(gen.typeArgs().get(0))
+                        : null;
+                    Expr a0 = wrapperCall.args().get(0);
+                    checkFunctionTypeCallArg(innerParam, a0, paramLabel + ".value", env,
+                        a0.span() != null ? a0.span() : argSpan);
+                    return;
+                }
+                if (wrapper.equals("Ok") && wrapperCall.args().size() == 1) {
+                    TypeExpr innerParam = (gen != null && gen.name().equals("Result") && !gen.typeArgs().isEmpty())
+                        ? typedProgram.resolveAlias(gen.typeArgs().get(0))
+                        : null;
+                    Expr a0 = wrapperCall.args().get(0);
+                    checkFunctionTypeCallArg(innerParam, a0, paramLabel + ".value", env,
+                        a0.span() != null ? a0.span() : argSpan);
+                    return;
+                }
+                if (wrapper.equals("Err") && wrapperCall.args().size() == 1) {
+                    TypeExpr innerParam = (gen != null && gen.name().equals("Result") && gen.typeArgs().size() >= 2)
+                        ? typedProgram.resolveAlias(gen.typeArgs().get(1))
+                        : null;
+                    Expr a0 = wrapperCall.args().get(0);
+                    checkFunctionTypeCallArg(innerParam, a0, paramLabel + ".error", env,
+                        a0.span() != null ? a0.span() : argSpan);
+                    return;
+                }
+                if (wrapper.equals("Pair") && wrapperCall.args().size() == 2) {
+                    TypeExpr firstParam = (gen != null && gen.name().equals("Pair") && gen.typeArgs().size() >= 1)
+                        ? typedProgram.resolveAlias(gen.typeArgs().get(0))
+                        : null;
+                    TypeExpr secondParam = (gen != null && gen.name().equals("Pair") && gen.typeArgs().size() >= 2)
+                        ? typedProgram.resolveAlias(gen.typeArgs().get(1))
+                        : null;
+                    Expr a0 = wrapperCall.args().get(0);
+                    Expr a1 = wrapperCall.args().get(1);
+                    checkFunctionTypeCallArg(firstParam, a0, paramLabel + ".0", env,
+                        a0.span() != null ? a0.span() : argSpan);
+                    checkFunctionTypeCallArg(secondParam, a1, paramLabel + ".1", env,
+                        a1.span() != null ? a1.span() : argSpan);
+                    return;
+                }
+            }
+        }
+        if (resolvedParam != null && typeContainsOwnedLinear(resolvedParam, new LinkedHashSet<>())) {
+            if (unwrappedArg instanceof ConsumeExpr) {
+                checkExpr(arg, env);
+            } else if (unwrappedArg instanceof IdentExpr argId) {
+                consumeVariable(argId.name(), env, argSpan);
+            } else if (unwrappedArg instanceof ConstructorExpr ctor) {
+                Map<String, TypeExpr> fieldTypes = resolveRecordOrDataFieldTypes(resolvedParam);
+                for (var f : ctor.fields()) {
+                    TypeExpr ft = fieldTypes.get(f.name());
+                    checkFunctionTypeCallArg(ft != null ? typedProgram.resolveAlias(ft) : null,
+                        f.value(), paramLabel + "." + f.name(), env,
+                        f.span() != null ? f.span() : argSpan);
+                }
+            } else if (unwrappedArg instanceof CallExpr ctorCall
+                && ctorCall.callee() instanceof IdentExpr ctorId
+                && (typeDecls.get(ctorId.name()) instanceof RecordDecl || typeDecls.get(ctorId.name()) instanceof DataDecl)) {
+                List<TypeExpr> fieldTypes = resolveRecordOrDataFieldList(typeDecls.get(ctorId.name()));
+                for (int j = 0; j < ctorCall.args().size(); j++) {
+                    Expr fArg = ctorCall.args().get(j);
+                    TypeExpr ft = j < fieldTypes.size() ? typedProgram.resolveAlias(fieldTypes.get(j)) : null;
+                    checkFunctionTypeCallArg(ft, fArg, paramLabel + "." + j, env,
+                        fArg.span() != null ? fArg.span() : argSpan);
+                }
+            } else {
+                checkExpr(arg, env);
+                consumeExprTargets(unwrappedArg, env, argSpan);
+            }
+            return;
+        }
+        checkExpr(arg, env);
+    }
+
+    private Map<String, TypeExpr> resolveRecordOrDataFieldTypes(TypeExpr type) {
+        TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(type);
+        String name = carrier instanceof SimpleTypeExpr s ? s.name()
+            : carrier instanceof GenericTypeExpr g ? g.name() : null;
+        if (name == null) return Map.of();
+        TopLevelDecl td = typeDecls.get(name);
+        Map<String, TypeExpr> map = new LinkedHashMap<>();
+        if (td instanceof RecordDecl r) {
+            for (Param p : r.params()) map.put(p.name(), p.type());
+        } else if (td instanceof DataDecl d) {
+            for (FieldDecl f : d.fields()) map.put(f.name(), f.type());
+        }
+        return map;
+    }
+
+    private List<TypeExpr> resolveRecordOrDataFieldList(TopLevelDecl td) {
+        if (td instanceof RecordDecl r) {
+            return r.params().stream().map(Param::type).toList();
+        }
+        if (td instanceof DataDecl d) {
+            return d.fields().stream().map(FieldDecl::type).toList();
+        }
+        return List.of();
+    }
+
+    private boolean typeContainsOwnedLinear(TypeExpr type, Set<String> visiting) {
+        TypeExpr resolved = typedProgram.resolveAlias(type);
+        if (resolved == null) return false;
+        return switch (resolved) {
+            case CapabilityTypeExpr _ -> false;
+            case SimpleTypeExpr s -> isOwnedLinearNamedType(s.name(), List.of(), visiting);
+            case GenericTypeExpr g -> {
+                if (isOwnedLinearNamedType(g.name(), g.typeArgs(), visiting)) yield true;
+                if (g.name().equals("Option") || g.name().equals("Result") || g.name().equals("Pair")) {
+                    yield g.typeArgs().stream().anyMatch(a -> typeContainsOwnedLinear(a, visiting));
+                }
+                yield false;
+            }
+            case TupleTypeExpr tt -> tt.elements().stream().anyMatch(e -> typeContainsOwnedLinear(e, visiting));
+            case RefinedTypeExpr r -> typeContainsOwnedLinear(r.baseType(), visiting);
+            case RangeTypeExpr r -> typeContainsOwnedLinear(r.baseType(), visiting);
+            case UnitTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _ -> false;
+        };
+    }
+
+    private boolean isOwnedLinearNamedType(String name, List<TypeExpr> typeArgs, Set<String> visiting) {
+        if (name.equals("Arena") || name.equals("OwnedBytes") || name.equals("Budget")) {
+            return true;
+        }
+        TopLevelDecl td = typeDecls.get(name);
+        if (td instanceof RecordDecl r && visiting.add(name)) {
+            boolean found = r.params().stream().anyMatch(p -> typeContainsOwnedLinear(p.type(), visiting));
+            visiting.remove(name);
+            return found;
+        }
+        if (td instanceof DataDecl d && visiting.add(name)) {
+            boolean found = d.fields().stream().anyMatch(f -> typeContainsOwnedLinear(f.type(), visiting));
+            visiting.remove(name);
+            return found;
+        }
+        if (td instanceof EnumDecl e && visiting.add(name)) {
+            Map<String, TypeExpr> subst = new LinkedHashMap<>();
+            for (int i = 0; i < Math.min(e.typeParams().size(), typeArgs.size()); i++) {
+                subst.put(e.typeParams().get(i), typeArgs.get(i));
+            }
+            boolean found = e.variants().stream().anyMatch(v -> v.fields().stream().anyMatch(
+                f -> typeContainsOwnedLinear(TypeNormalizer.substituteTypeParams(f.type(), subst), visiting)));
+            visiting.remove(name);
+            return found;
+        }
+        return false;
     }
 
     private void checkBudgetOp(CallExpr call, CapEnv env) {
@@ -667,8 +924,18 @@ public final class CapabilityChecker {
         CapEnv lambdaEnv = env.copy();
         lambdaEnv.depth++;
         for (var p : lambda.params()) {
-            lambdaEnv.declare(p.name(), p.type(), modeFromType(p.type(), p.isConsume()),
-                isLinearType(p.type()), isSecretType(p.type()), lambdaEnv.depth);
+            TypeExpr resolvedParamType = typedProgram.resolveAlias(p.type());
+            VarMode mode = modeFromType(resolvedParamType, p.isConsume());
+            boolean isLinear = isLinearType(resolvedParamType) || p.isConsume();
+            boolean isSecret = isSecretType(resolvedParamType);
+            lambdaEnv.clearOwnershipLinks(p.name());
+            lambdaEnv.declare(p.name(), resolvedParamType, mode, isLinear, isSecret, lambdaEnv.depth);
+            if (p.isConsume()) {
+                lambdaEnv.consumeParams.add(p.name());
+            } else {
+                lambdaEnv.consumeParams.remove(p.name());
+            }
+            linkCaptureTargets(p.name(), resolvedParamType, lambdaEnv);
         }
         if (requireLocalPure) {
             checkLocalPurity(lambda.body(), env.declaredVarsSnapshot(), env, lambda.span());
@@ -694,8 +961,10 @@ public final class CapabilityChecker {
                     if (ret.value() != null) checkExprLocalPurity(ret.value(), outerVars, env, contextSpan);
                 }
                 case ValStmt v -> checkExprLocalPurity(v.initializer(), outerVars, env, contextSpan);
+                case LetStmt l -> checkExprLocalPurity(l.initializer(), outerVars, env, contextSpan);
                 case VarStmt v -> checkExprLocalPurity(v.initializer(), outerVars, env, contextSpan);
-                default -> {}
+                case TupleDestructureStmt td -> checkExprLocalPurity(td.initializer(), outerVars, env, contextSpan);
+                case InvariantStmt _, ProofStmt _, AssumeStmt _ -> {}
             }
         }
         if (block.tailExpr() != null) {
@@ -759,13 +1028,58 @@ public final class CapabilityChecker {
             }
             case UnaryExpr u -> checkExprLocalPurity(u.operand(), outerVars, env, contextSpan);
             case ParenExpr p -> checkExprLocalPurity(p.inner(), outerVars, env, contextSpan);
+            case PropagateExpr p -> checkExprLocalPurity(p.inner(), outerVars, env, contextSpan);
+            case TupleExpr t -> {
+                for (var e : t.elements()) checkExprLocalPurity(e, outerVars, env, contextSpan);
+            }
+            case ConstructorExpr c -> {
+                for (var f : c.fields()) checkExprLocalPurity(f.value(), outerVars, env, contextSpan);
+            }
             case BlockExpr b -> checkLocalPurity(b, outerVars, env, contextSpan);
             case IfExpr i -> {
                 checkExprLocalPurity(i.condition(), outerVars, env, contextSpan);
                 checkLocalPurity(i.thenBranch(), outerVars, env, contextSpan);
                 if (i.elseBranch() != null) checkExprLocalPurity(i.elseBranch(), outerVars, env, contextSpan);
             }
-            default -> {}
+            case MatchExpr m -> {
+                checkExprLocalPurity(m.scrutinee(), outerVars, env, contextSpan);
+                for (var arm : m.arms()) {
+                    Set<String> armOuter = new LinkedHashSet<>(outerVars);
+                    removePatternBindings(arm.pattern(), armOuter);
+                    checkExprLocalPurity(arm.body(), armOuter, env, contextSpan);
+                }
+            }
+            case WhileExpr w -> {
+                checkExprLocalPurity(w.condition(), outerVars, env, contextSpan);
+                checkLocalPurity(w.body(), outerVars, env, contextSpan);
+            }
+            case ForExpr f -> {
+                checkExprLocalPurity(f.iterable(), outerVars, env, contextSpan);
+                Set<String> loopOuter = new LinkedHashSet<>(outerVars);
+                loopOuter.remove(f.varName());
+                checkLocalPurity(f.body(), loopOuter, env, contextSpan);
+            }
+            case LambdaExpr l -> {
+                Set<String> innerOuter = new LinkedHashSet<>(outerVars);
+                for (var p : l.params()) innerOuter.remove(p.name());
+                checkLocalPurity(l.body(), innerOuter, env, contextSpan);
+            }
+            case ScopeExpr s -> checkLocalPurity(s.body(), outerVars, env, contextSpan);
+            case ForkExpr f -> checkLocalPurity(f.body(), outerVars, env, contextSpan);
+            case LiteralExpr _, HoleExpr _ -> {}
+        }
+    }
+
+    private void removePatternBindings(Pattern pattern, Set<String> names) {
+        if (pattern == null) return;
+        switch (pattern) {
+            case BindingPattern bp -> names.remove(bp.name());
+            case ConstructorPattern cp -> {
+                for (var f : cp.fields()) {
+                    removePatternBindings(f.pattern(), names);
+                }
+            }
+            case WildcardPattern _, LiteralPattern _ -> {}
         }
     }
 
@@ -833,9 +1147,28 @@ public final class CapabilityChecker {
     private void consumeVariable(String name, CapEnv env, SourceSpan span) {
         CapState state = env.states.get(name);
         if (state == null) return;
-        Set<String> targets = new LinkedHashSet<>();
-        targets.add(name);
-        targets.addAll(env.resolveAllRoots(name));
+        Set<String> directTargets = new LinkedHashSet<>();
+        directTargets.add(name);
+        directTargets.addAll(env.resolveAllRoots(name));
+
+        Set<String> nestedOwnedTargets = new LinkedHashSet<>();
+        for (String dt : directTargets) {
+            AliasGraph stored = env.aliasGraphs.get(dt);
+            if (stored != null && !stored.isEmpty()) {
+                for (String nested : stored.nestedRoots()) {
+                    for (String root : env.resolveAllRoots(nested)) {
+                        if (!directTargets.contains(root)
+                            && env.states.containsKey(root)
+                            && isOwnedOrCapRoot(root, env)) {
+                            nestedOwnedTargets.add(root);
+                        }
+                    }
+                }
+            }
+        }
+
+        Set<String> targets = new LinkedHashSet<>(directTargets);
+        targets.addAll(nestedOwnedTargets);
 
         for (String target : targets) {
             if (env.modes.get(target) == VarMode.READ) {
@@ -894,6 +1227,22 @@ public final class CapabilityChecker {
         }
         env.markConsumed(name);
         recordAccess(name, VarMode.UPDATE, env, span);
+        for (String nt : nestedOwnedTargets) {
+            env.markConsumed(nt);
+            recordAccess(nt, VarMode.UPDATE, env, span);
+        }
+    }
+
+    private boolean isOwnedOrCapRoot(String root, CapEnv env) {
+        if (env.isLinear(root) || env.isCapabilityOrBorrowed(root)) {
+            return true;
+        }
+        TypeExpr t = env.types.get(root);
+        if (t != null && typeContainsOwnedLinear(t, new LinkedHashSet<>())) {
+            return true;
+        }
+        AliasGraph stored = env.aliasGraphs.get(root);
+        return stored != null && containsResourceOwnership(stored, env);
     }
 
     private void checkFieldAccessOwnership(FieldAccessExpr fa, CapEnv env) {
@@ -911,6 +1260,29 @@ public final class CapabilityChecker {
         }
     }
 
+    private void checkPropagateOwnership(PropagateExpr prop, CapEnv env) {
+        Expr unwrappedInner = prop.inner();
+        while (unwrappedInner instanceof ParenExpr p) unwrappedInner = p.inner();
+        if (unwrappedInner instanceof IdentExpr id) {
+            CapState innerState = env.states.get(id.name());
+            if (innerState == CapState.CONSUMED || innerState == CapState.MAYBE_CONSUMED) {
+                return; // Already reported by checkExpr(prop.inner())
+            }
+        }
+        AliasGraph graph = computeAliasGraph(prop, env, Map.of());
+        for (String root : graph.directRoots()) {
+            CapState state = env.states.get(root);
+            if (state == CapState.CONSUMED || state == CapState.MAYBE_CONSUMED) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-CAP-002",
+                    "Use of consumed or potentially consumed resource '" + root + "'",
+                    prop.span()
+                ));
+                return;
+            }
+        }
+    }
+
     private Set<String> resolveOwnershipTargets(Expr expr, CapEnv env) {
         if (expr == null) return Set.of();
         Expr unwrapped = expr;
@@ -919,8 +1291,8 @@ public final class CapabilityChecker {
             return env.states.containsKey(id.name()) ? Set.of(id.name()) : Set.of();
         }
         AliasGraph graph = computeAliasGraph(unwrapped, env, Map.of());
+        Set<String> existing = new LinkedHashSet<>();
         if (!graph.directRoots().isEmpty()) {
-            Set<String> existing = new LinkedHashSet<>();
             for (String root : graph.directRoots()) {
                 if (env.states.containsKey(root)) {
                     existing.add(root);
@@ -930,7 +1302,14 @@ public final class CapabilityChecker {
                 return existing;
             }
         }
-        return Set.of();
+        for (String nested : graph.nestedRoots()) {
+            for (String root : env.resolveAllRoots(nested)) {
+                if (env.states.containsKey(root) && isOwnedOrCapRoot(root, env)) {
+                    existing.add(root);
+                }
+            }
+        }
+        return existing;
     }
 
     private void consumeExprTargets(Expr target, CapEnv env, SourceSpan span) {
@@ -1041,12 +1420,238 @@ public final class CapabilityChecker {
         }
     }
 
-    private void linkAliasOrView(String varName, Expr init, CapEnv env) {
-        AliasGraph graph = computeAliasGraph(init, env, Map.of());
-        if (!graph.isEmpty()) {
+    private void rebindVarWithAliasOrView(
+        String varName,
+        TypeExpr effectiveType,
+        VarMode mode,
+        boolean isLinear,
+        boolean isSecret,
+        Expr init,
+        CapEnv env
+    ) {
+        AliasGraph initGraph = computeAliasGraph(init, env, Map.of());
+        Set<String> initViewOwners = new LinkedHashSet<>();
+        collectViewOwners(init, env, new LinkedHashMap<>(), initViewOwners);
+        env.clearOwnershipLinks(varName);
+        env.declare(varName, effectiveType, mode, isLinear, isSecret, env.depth);
+        bindAliasGraphAndViews(varName, initGraph, initViewOwners, env);
+    }
+
+    private void bindAliasGraphAndViews(String varName, AliasGraph graph, Set<String> viewOwners, CapEnv env) {
+        if (graph != null && !graph.isEmpty()) {
             bindAliasGraph(varName, graph, env);
         }
-        linkViewCalls(varName, init, env, new LinkedHashMap<>());
+        if (viewOwners != null) {
+            for (String ownerRoot : viewOwners) {
+                if (!ownerRoot.equals(varName)) {
+                    env.viewOf.put(varName, ownerRoot);
+                    env.views.computeIfAbsent(ownerRoot, k -> new LinkedHashSet<>()).add(varName);
+                }
+            }
+        }
+    }
+
+    private String resolveWrapperConstructorName(CallExpr call, CapEnv env, Map<String, AliasGraph> localGraphs) {
+        Expr rawCallee = call.callee();
+        while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
+        if (rawCallee instanceof IdentExpr id) {
+            String n = id.name();
+            if (!localGraphs.containsKey(n) && !env.states.containsKey(n)
+                && !fnDecls.containsKey(n) && !typeDecls.containsKey(n)
+                && (n.equals("Some") || n.equals("Ok") || n.equals("Err") || n.equals("Pair"))) {
+                return n;
+            }
+            return null;
+        }
+        if (rawCallee instanceof FieldAccessExpr fa) {
+            Expr obj = fa.object();
+            while (obj instanceof ParenExpr p) obj = p.inner();
+            if (obj instanceof IdentExpr objId
+                && !localGraphs.containsKey(objId.name())
+                && !env.states.containsKey(objId.name())) {
+                if (objId.name().equals("Option") && fa.fieldName().equals("Some")) return "Some";
+                if (objId.name().equals("Result")
+                    && (fa.fieldName().equals("Ok") || fa.fieldName().equals("Err"))) {
+                    return fa.fieldName();
+                }
+            }
+        }
+        return null;
+    }
+
+    private void bindMatchPattern(Pattern pattern, AliasGraph scrutGraph, TypeExpr scrutType, CapEnv armEnv) {
+        if (pattern == null) return;
+        TypeExpr resolvedScrut = typedProgram.resolveAlias(scrutType);
+        switch (pattern) {
+            case BindingPattern bp -> {
+                boolean isLin = isLinearType(resolvedScrut)
+                    || scrutGraph.directRoots().stream().anyMatch(armEnv::isLinear);
+                boolean isSec = isSecretType(resolvedScrut)
+                    || scrutGraph.directRoots().stream().anyMatch(armEnv::isSecret);
+                armEnv.clearOwnershipLinks(bp.name());
+                armEnv.declare(bp.name(), resolvedScrut, modeFromType(resolvedScrut, false), isLin, isSec, armEnv.depth);
+                if (!scrutGraph.isEmpty()) {
+                    bindAliasGraph(bp.name(), scrutGraph, armEnv);
+                }
+            }
+            case ConstructorPattern cp -> {
+                String path = cp.typePath();
+                String shortCtor = path.contains(".") ? path.substring(path.lastIndexOf('.') + 1) : path;
+                for (int i = 0; i < cp.fields().size(); i++) {
+                    var pf = cp.fields().get(i);
+                    TypeExpr fieldType = resolvePatternFieldType(shortCtor, resolvedScrut, pf.name(), i);
+                    AliasGraph fieldGraph = resolvePatternFieldGraph(shortCtor, scrutGraph, pf.name(), i, fieldType, armEnv);
+                    if (pf.pattern() != null) {
+                        bindMatchPattern(pf.pattern(), fieldGraph, fieldType, armEnv);
+                    } else if (pf.name() != null) {
+                        boolean isLin = isLinearType(fieldType)
+                            || fieldGraph.directRoots().stream().anyMatch(armEnv::isLinear);
+                        boolean isSec = isSecretType(fieldType)
+                            || fieldGraph.directRoots().stream().anyMatch(armEnv::isSecret);
+                        armEnv.clearOwnershipLinks(pf.name());
+                        armEnv.declare(pf.name(), fieldType, modeFromType(fieldType, false), isLin, isSec, armEnv.depth);
+                        if (!fieldGraph.isEmpty()) {
+                            bindAliasGraph(pf.name(), fieldGraph, armEnv);
+                        }
+                    }
+                }
+            }
+            case WildcardPattern _, LiteralPattern _ -> {}
+        }
+    }
+
+    private void bindMatchPatternLocal(
+        Pattern pattern,
+        AliasGraph scrutGraph,
+        TypeExpr scrutType,
+        Map<String, AliasGraph> localGraphs,
+        Map<String, TypeExpr> localTypes,
+        CapEnv env
+    ) {
+        if (pattern == null) return;
+        TypeExpr resolvedScrut = typedProgram.resolveAlias(scrutType);
+        switch (pattern) {
+            case BindingPattern bp -> {
+                localGraphs.put(bp.name(), scrutGraph);
+                if (resolvedScrut != null) {
+                    localTypes.put(bp.name(), resolvedScrut);
+                }
+            }
+            case ConstructorPattern cp -> {
+                String path = cp.typePath();
+                String shortCtor = path.contains(".") ? path.substring(path.lastIndexOf('.') + 1) : path;
+                for (int i = 0; i < cp.fields().size(); i++) {
+                    var pf = cp.fields().get(i);
+                    TypeExpr fieldType = resolvePatternFieldType(shortCtor, resolvedScrut, pf.name(), i);
+                    AliasGraph fieldGraph = resolvePatternFieldGraph(shortCtor, scrutGraph, pf.name(), i, fieldType, env);
+                    if (pf.pattern() != null) {
+                        bindMatchPatternLocal(pf.pattern(), fieldGraph, fieldType, localGraphs, localTypes, env);
+                    } else if (pf.name() != null) {
+                        localGraphs.put(pf.name(), fieldGraph);
+                        if (fieldType != null) {
+                            localTypes.put(pf.name(), fieldType);
+                        }
+                    }
+                }
+            }
+            case WildcardPattern _, LiteralPattern _ -> {}
+        }
+    }
+
+    private TypeExpr resolvePatternFieldType(String shortCtor, TypeExpr scrutType, String fieldName, int index) {
+        TypeExpr carrier = scrutType != null ? typedProgram.normalizer().unwrapToCarrier(scrutType) : null;
+        if (shortCtor.equals("Some") && carrier instanceof GenericTypeExpr g
+            && g.name().equals("Option") && !g.typeArgs().isEmpty()) {
+            return typedProgram.resolveAlias(g.typeArgs().get(0));
+        }
+        if (shortCtor.equals("Ok") && carrier instanceof GenericTypeExpr g
+            && g.name().equals("Result") && !g.typeArgs().isEmpty()) {
+            return typedProgram.resolveAlias(g.typeArgs().get(0));
+        }
+        if (shortCtor.equals("Err") && carrier instanceof GenericTypeExpr g
+            && g.name().equals("Result") && g.typeArgs().size() >= 2) {
+            return typedProgram.resolveAlias(g.typeArgs().get(1));
+        }
+        if (shortCtor.equals("Pair") && carrier instanceof GenericTypeExpr g
+            && g.name().equals("Pair") && index < g.typeArgs().size()) {
+            return typedProgram.resolveAlias(g.typeArgs().get(index));
+        }
+        TopLevelDecl td = typeDecls.get(shortCtor);
+        if (td instanceof RecordDecl r) {
+            if (fieldName != null) {
+                for (Param p : r.params()) {
+                    if (p.name().equals(fieldName)) return typedProgram.resolveAlias(p.type());
+                }
+            }
+            if (index < r.params().size()) return typedProgram.resolveAlias(r.params().get(index).type());
+        } else if (td instanceof DataDecl d) {
+            if (fieldName != null) {
+                for (FieldDecl f : d.fields()) {
+                    if (f.name().equals(fieldName)) return typedProgram.resolveAlias(f.type());
+                }
+            }
+            if (index < d.fields().size()) return typedProgram.resolveAlias(d.fields().get(index).type());
+        }
+        return null;
+    }
+
+    private AliasGraph resolvePatternFieldGraph(
+        String shortCtor,
+        AliasGraph scrutGraph,
+        String fieldName,
+        int index,
+        TypeExpr fieldType,
+        CapEnv env
+    ) {
+        if (scrutGraph == null || scrutGraph.isEmpty()) return AliasGraph.EMPTY;
+        if (shortCtor.equals("Some") || shortCtor.equals("Ok")) {
+            AliasGraph fg = scrutGraph.fieldAt("value");
+            if (!fg.isEmpty()) return fg;
+            AliasGraph eg = scrutGraph.elementAt(index);
+            if (!eg.isEmpty()) return eg;
+        } else if (shortCtor.equals("Err")) {
+            AliasGraph fg = scrutGraph.fieldAt("error");
+            if (!fg.isEmpty()) return fg;
+            AliasGraph eg = scrutGraph.elementAt(index);
+            if (!eg.isEmpty()) return eg;
+        } else if (shortCtor.equals("Pair")) {
+            String pField = index == 0 ? "first" : (index == 1 ? "second" : null);
+            if (pField != null) {
+                AliasGraph fg = scrutGraph.fieldAt(pField);
+                if (!fg.isEmpty()) return fg;
+            }
+            AliasGraph eg = scrutGraph.elementAt(index);
+            if (!eg.isEmpty()) return eg;
+        } else {
+            String declaredName = fieldName;
+            TopLevelDecl td = typeDecls.get(shortCtor);
+            if (td instanceof RecordDecl r && index < r.params().size()) {
+                boolean matchesParam = fieldName != null && r.params().stream().anyMatch(p -> p.name().equals(fieldName));
+                if (!matchesParam) declaredName = r.params().get(index).name();
+            } else if (td instanceof DataDecl d && index < d.fields().size()) {
+                boolean matchesField = fieldName != null && d.fields().stream().anyMatch(f -> f.name().equals(fieldName));
+                if (!matchesField) declaredName = d.fields().get(index).name();
+            }
+            if (declaredName != null) {
+                AliasGraph fg = scrutGraph.fieldAt(declaredName);
+                if (!fg.isEmpty()) return fg;
+            }
+            AliasGraph eg = scrutGraph.elementAt(index);
+            if (!eg.isEmpty()) return eg;
+        }
+        if (!scrutGraph.directRoots().isEmpty() && !isPrimitiveValueType(fieldType)) {
+            String synthField = fieldName != null ? fieldName : String.valueOf(index);
+            Set<String> synthRoots = new LinkedHashSet<>();
+            for (String owner : scrutGraph.directRoots()) {
+                if (env.states.containsKey(owner)) {
+                    synthRoots.add(registerSyntheticField(owner, synthField, fieldType, env));
+                }
+            }
+            if (!synthRoots.isEmpty()) {
+                return new AliasGraph(synthRoots, Map.of(), Map.of());
+            }
+        }
+        return AliasGraph.EMPTY;
     }
 
     private void bindAliasGraph(String varName, AliasGraph graph, CapEnv env) {
@@ -1097,7 +1702,21 @@ public final class CapabilityChecker {
         return switch (init) {
             case ConsumeExpr _ -> AliasGraph.EMPTY; // Ownership transferred; source already consumed
             case ParenExpr p -> computeAliasGraph(p.inner(), env, localGraphs, localTypes, inCalleeBody, visitingFns);
-            case PropagateExpr p -> computeAliasGraph(p.inner(), env, localGraphs, localTypes, inCalleeBody, visitingFns);
+            case PropagateExpr p -> {
+                AliasGraph inner = computeAliasGraph(p.inner(), env, localGraphs, localTypes, inCalleeBody, visitingFns);
+                AliasGraph unwrapped = inner.fieldAt("value");
+                if (!unwrapped.isEmpty()) {
+                    yield unwrapped;
+                }
+                if (inner.fieldElems().containsKey("error") && !inner.fieldElems().containsKey("value")) {
+                    yield AliasGraph.EMPTY;
+                }
+                AliasGraph elem0 = inner.elementAt(0);
+                if (!elem0.isEmpty()) {
+                    yield elem0;
+                }
+                yield inner;
+            }
             case IdentExpr id -> {
                 if (localGraphs.containsKey(id.name())) {
                     yield localGraphs.get(id.name());
@@ -1137,6 +1756,35 @@ public final class CapabilityChecker {
             case CallExpr c -> {
                 Expr rawCallee = c.callee();
                 while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
+                String wrapper = resolveWrapperConstructorName(c, env, localGraphs);
+                if (wrapper != null) {
+                    if ((wrapper.equals("Some") || wrapper.equals("Ok")) && !c.args().isEmpty()) {
+                        AliasGraph g0 = computeAliasGraph(c.args().get(0), env, localGraphs, localTypes, inCalleeBody, visitingFns);
+                        yield g0.isEmpty() ? AliasGraph.EMPTY
+                            : new AliasGraph(Set.of(), Map.of(0, g0), Map.of("value", g0));
+                    }
+                    if (wrapper.equals("Err") && !c.args().isEmpty()) {
+                        AliasGraph g0 = computeAliasGraph(c.args().get(0), env, localGraphs, localTypes, inCalleeBody, visitingFns);
+                        yield g0.isEmpty() ? AliasGraph.EMPTY
+                            : new AliasGraph(Set.of(), Map.of(0, g0), Map.of("error", g0));
+                    }
+                    if (wrapper.equals("Pair") && !c.args().isEmpty()) {
+                        Map<Integer, AliasGraph> elems = new LinkedHashMap<>();
+                        Map<String, AliasGraph> fields = new LinkedHashMap<>();
+                        for (int i = 0; i < c.args().size(); i++) {
+                            AliasGraph gi = computeAliasGraph(c.args().get(i), env, localGraphs, localTypes, inCalleeBody, visitingFns);
+                            if (!gi.isEmpty()) {
+                                elems.put(i, gi);
+                                if (i == 0) fields.put("first", gi);
+                                else if (i == 1) fields.put("second", gi);
+                            }
+                        }
+                        yield (elems.isEmpty() && fields.isEmpty())
+                            ? AliasGraph.EMPTY
+                            : new AliasGraph(Set.of(), elems, fields);
+                    }
+                    yield AliasGraph.EMPTY;
+                }
                 if (rawCallee instanceof IdentExpr id) {
                     TopLevelDecl td = typeDecls.get(id.name());
                     if (td instanceof RecordDecl r) {
@@ -1168,7 +1816,7 @@ public final class CapabilityChecker {
                                 Set<String> calleeConsumed = getConsumedParamPaths(fn);
                                 for (int i = 0; i < fn.params().size(); i++) {
                                     Param p = fn.params().get(i);
-                                    TypeExpr pt = resolveTypeAlias(p.type());
+                                    TypeExpr pt = typedProgram.resolveAlias(p.type());
                                     if (pt != null) {
                                         paramTypes.put(p.name(), pt);
                                     }
@@ -1187,7 +1835,7 @@ public final class CapabilityChecker {
                             }
                         }
                         // Recursive call fallback: conservatively preserve non-consumed resource args if returning non-primitive
-                        TypeExpr retType = resolveTypeAlias(fn.returnType());
+                        TypeExpr retType = typedProgram.resolveAlias(fn.returnType());
                         if (!isPrimitiveValueType(retType)) {
                             AliasGraph merged = AliasGraph.EMPTY;
                             for (int i = 0; i < Math.min(fn.params().size(), c.args().size()); i++) {
@@ -1207,8 +1855,8 @@ public final class CapabilityChecker {
                     yield AliasGraph.EMPTY;
                 }
                 // Higher-order callback or opaque function call returning a non-primitive value
-                TypeExpr calleeType = resolveTypeAlias(inferExprType(rawCallee, env, localTypes, inCalleeBody));
-                TypeExpr retType = calleeType instanceof FunctionTypeExpr ft ? resolveTypeAlias(ft.returnType()) : null;
+                TypeExpr calleeType = typedProgram.resolveAlias(inferExprType(rawCallee, env, localTypes, inCalleeBody));
+                TypeExpr retType = calleeType instanceof FunctionTypeExpr ft ? typedProgram.resolveAlias(ft.returnType()) : null;
                 if (retType == null || !isPrimitiveValueType(retType)) {
                     AliasGraph merged = AliasGraph.EMPTY;
                     for (var arg : c.args()) {
@@ -1232,7 +1880,7 @@ public final class CapabilityChecker {
                     AliasGraph elemGraph = objGraph.elementAt(idx);
                     if (!elemGraph.isEmpty()) yield elemGraph;
                 } catch (NumberFormatException ignored) {}
-                TypeExpr fieldType = resolveFieldType(inferExprType(fa.object(), env, localTypes, inCalleeBody), fa.fieldName());
+                TypeExpr fieldType = typedProgram.resolveFieldType(inferExprType(fa.object(), env, localTypes, inCalleeBody), fa.fieldName());
                 if (!objGraph.directRoots().isEmpty() && !isPrimitiveValueType(fieldType)) {
                     Set<String> synthRoots = new LinkedHashSet<>();
                     for (String owner : objGraph.directRoots()) {
@@ -1254,9 +1902,14 @@ public final class CapabilityChecker {
                 yield AliasGraph.merge(thenG, elseG);
             }
             case MatchExpr m -> {
+                AliasGraph scrutG = computeAliasGraph(m.scrutinee(), env, localGraphs, localTypes, inCalleeBody, visitingFns);
+                TypeExpr scrutT = inferExprType(m.scrutinee(), env, localTypes, inCalleeBody);
                 AliasGraph acc = AliasGraph.EMPTY;
                 for (var arm : m.arms()) {
-                    acc = AliasGraph.merge(acc, computeAliasGraph(arm.body(), env, localGraphs, localTypes, inCalleeBody, visitingFns));
+                    Map<String, AliasGraph> armGraphs = new LinkedHashMap<>(localGraphs);
+                    Map<String, TypeExpr> armTypes = new LinkedHashMap<>(localTypes);
+                    bindMatchPatternLocal(arm.pattern(), scrutG, scrutT, armGraphs, armTypes, env);
+                    acc = AliasGraph.merge(acc, computeAliasGraph(arm.body(), env, armGraphs, armTypes, inCalleeBody, visitingFns));
                 }
                 yield acc;
             }
@@ -1267,17 +1920,17 @@ public final class CapabilityChecker {
                     switch (st) {
                         case ValStmt v -> {
                             inner.put(v.name(), computeAliasGraph(v.initializer(), env, inner, innerTypes, inCalleeBody, visitingFns));
-                            TypeExpr vt = v.explicitType() != null ? resolveTypeAlias(v.explicitType()) : inferExprType(v.initializer(), env, innerTypes, inCalleeBody);
+                            TypeExpr vt = v.explicitType() != null ? typedProgram.resolveAlias(v.explicitType()) : inferExprType(v.initializer(), env, innerTypes, inCalleeBody);
                             if (vt != null) innerTypes.put(v.name(), vt);
                         }
                         case LetStmt l -> {
                             inner.put(l.name(), computeAliasGraph(l.initializer(), env, inner, innerTypes, inCalleeBody, visitingFns));
-                            TypeExpr lt = l.explicitType() != null ? resolveTypeAlias(l.explicitType()) : inferExprType(l.initializer(), env, innerTypes, inCalleeBody);
+                            TypeExpr lt = l.explicitType() != null ? typedProgram.resolveAlias(l.explicitType()) : inferExprType(l.initializer(), env, innerTypes, inCalleeBody);
                             if (lt != null) innerTypes.put(l.name(), lt);
                         }
                         case VarStmt v -> {
                             inner.put(v.name(), computeAliasGraph(v.initializer(), env, inner, innerTypes, inCalleeBody, visitingFns));
-                            TypeExpr vt = v.explicitType() != null ? resolveTypeAlias(v.explicitType()) : inferExprType(v.initializer(), env, innerTypes, inCalleeBody);
+                            TypeExpr vt = v.explicitType() != null ? typedProgram.resolveAlias(v.explicitType()) : inferExprType(v.initializer(), env, innerTypes, inCalleeBody);
                             if (vt != null) innerTypes.put(v.name(), vt);
                         }
                         case AssignStmt a -> inner.put(a.name(), computeAliasGraph(a.value(), env, inner, innerTypes, inCalleeBody, visitingFns));
@@ -1285,18 +1938,18 @@ public final class CapabilityChecker {
                             AliasGraph tg = computeAliasGraph(td.initializer(), env, inner, innerTypes, inCalleeBody, visitingFns);
                             for (int i = 0; i < td.names().size(); i++) {
                                 inner.put(td.names().get(i), tg.elementAt(i));
-                                TypeExpr et = i < td.explicitTypes().size() ? resolveTypeAlias(td.explicitTypes().get(i)) : null;
+                                TypeExpr et = i < td.explicitTypes().size() ? typedProgram.resolveAlias(td.explicitTypes().get(i)) : null;
                                 if (et != null) innerTypes.put(td.names().get(i), et);
                             }
                         }
-                        default -> {}
+                        case ExprStmt _, ReturnStmt _, InvariantStmt _, ProofStmt _, AssumeStmt _ -> {}
                     }
                 }
                 yield b.tailExpr() != null ? computeAliasGraph(b.tailExpr(), env, inner, innerTypes, inCalleeBody, visitingFns) : AliasGraph.EMPTY;
             }
             case ScopeExpr s -> computeAliasGraph(s.body(), env, localGraphs, localTypes, inCalleeBody, visitingFns);
             case ForkExpr f -> computeAliasGraph(f.body(), env, localGraphs, localTypes, inCalleeBody, visitingFns);
-            default -> AliasGraph.EMPTY;
+            case LiteralExpr _, HoleExpr _, BinaryExpr _, UnaryExpr _, ForExpr _, WhileExpr _, LambdaExpr _ -> AliasGraph.EMPTY;
         };
     }
 
@@ -1316,19 +1969,19 @@ public final class CapabilityChecker {
                 case ValStmt v -> {
                     acc = AliasGraph.merge(acc, collectExprReturnAliasGraph(v.initializer(), env, inner, innerTypes, visitingFns));
                     inner.put(v.name(), computeAliasGraph(v.initializer(), env, inner, innerTypes, true, visitingFns));
-                    TypeExpr vt = v.explicitType() != null ? resolveTypeAlias(v.explicitType()) : inferExprType(v.initializer(), env, innerTypes, true);
+                    TypeExpr vt = v.explicitType() != null ? typedProgram.resolveAlias(v.explicitType()) : inferExprType(v.initializer(), env, innerTypes, true);
                     if (vt != null) innerTypes.put(v.name(), vt);
                 }
                 case LetStmt l -> {
                     acc = AliasGraph.merge(acc, collectExprReturnAliasGraph(l.initializer(), env, inner, innerTypes, visitingFns));
                     inner.put(l.name(), computeAliasGraph(l.initializer(), env, inner, innerTypes, true, visitingFns));
-                    TypeExpr lt = l.explicitType() != null ? resolveTypeAlias(l.explicitType()) : inferExprType(l.initializer(), env, innerTypes, true);
+                    TypeExpr lt = l.explicitType() != null ? typedProgram.resolveAlias(l.explicitType()) : inferExprType(l.initializer(), env, innerTypes, true);
                     if (lt != null) innerTypes.put(l.name(), lt);
                 }
                 case VarStmt v -> {
                     acc = AliasGraph.merge(acc, collectExprReturnAliasGraph(v.initializer(), env, inner, innerTypes, visitingFns));
                     inner.put(v.name(), computeAliasGraph(v.initializer(), env, inner, innerTypes, true, visitingFns));
-                    TypeExpr vt = v.explicitType() != null ? resolveTypeAlias(v.explicitType()) : inferExprType(v.initializer(), env, innerTypes, true);
+                    TypeExpr vt = v.explicitType() != null ? typedProgram.resolveAlias(v.explicitType()) : inferExprType(v.initializer(), env, innerTypes, true);
                     if (vt != null) innerTypes.put(v.name(), vt);
                 }
                 case AssignStmt a -> {
@@ -1340,7 +1993,7 @@ public final class CapabilityChecker {
                     AliasGraph tg = computeAliasGraph(td.initializer(), env, inner, innerTypes, true, visitingFns);
                     for (int i = 0; i < td.names().size(); i++) {
                         inner.put(td.names().get(i), tg.elementAt(i));
-                        TypeExpr et = i < td.explicitTypes().size() ? resolveTypeAlias(td.explicitTypes().get(i)) : null;
+                        TypeExpr et = i < td.explicitTypes().size() ? typedProgram.resolveAlias(td.explicitTypes().get(i)) : null;
                         if (et != null) innerTypes.put(td.names().get(i), et);
                     }
                 }
@@ -1351,7 +2004,7 @@ public final class CapabilityChecker {
                     }
                 }
                 case ExprStmt es -> acc = AliasGraph.merge(acc, collectExprReturnAliasGraph(es.expr(), env, inner, innerTypes, visitingFns));
-                default -> {}
+                case InvariantStmt _, ProofStmt _, AssumeStmt _ -> {}
             }
         }
         if (block.tailExpr() != null) {
@@ -1424,8 +2077,7 @@ public final class CapabilityChecker {
                 }
                 yield acc;
             }
-            case LambdaExpr _, ForkExpr _ -> AliasGraph.EMPTY;
-            default -> AliasGraph.EMPTY;
+            case LambdaExpr _, ForkExpr _, LiteralExpr _, IdentExpr _, HoleExpr _ -> AliasGraph.EMPTY;
         };
     }
 
@@ -1445,23 +2097,21 @@ public final class CapabilityChecker {
         return false;
     }
 
-    private void linkViewCalls(String varName, Expr init, CapEnv env, Map<String, Expr> localBindings) {
+    private void collectViewOwners(Expr init, CapEnv env, Map<String, Expr> localBindings, Set<String> out) {
         if (init == null) return;
         switch (init) {
-            case ParenExpr p -> linkViewCalls(varName, p.inner(), env, localBindings);
-            case PropagateExpr p -> linkViewCalls(varName, p.inner(), env, localBindings);
+            case ParenExpr p -> collectViewOwners(p.inner(), env, localBindings, out);
+            case PropagateExpr p -> collectViewOwners(p.inner(), env, localBindings, out);
             case IdentExpr id -> {
                 if (localBindings.containsKey(id.name())) {
                     Expr target = localBindings.get(id.name());
                     Map<String, Expr> next = new LinkedHashMap<>(localBindings);
                     next.remove(id.name());
-                    linkViewCalls(varName, target, env, next);
+                    collectViewOwners(target, env, next, out);
                     return;
                 }
                 if (env.viewOf.containsKey(id.name())) {
-                    String viewOwner = env.viewOf.get(id.name());
-                    env.viewOf.put(varName, viewOwner);
-                    env.views.computeIfAbsent(viewOwner, k -> new LinkedHashSet<>()).add(varName);
+                    out.add(env.viewOf.get(id.name()));
                 }
             }
             case CallExpr c -> {
@@ -1470,22 +2120,19 @@ public final class CapabilityChecker {
                     if ((m.equals("slice") || m.equals("sliceExact") || m.equals("alloc")
                         || m.equals("borrow") || m.equals("asBytes"))
                         && fa.object() instanceof IdentExpr ownerId) {
-                        for (String ownerRoot : env.resolveAllRoots(ownerId.name())) {
-                            env.viewOf.put(varName, ownerRoot);
-                            env.views.computeIfAbsent(ownerRoot, k -> new LinkedHashSet<>()).add(varName);
-                        }
+                        out.addAll(env.resolveAllRoots(ownerId.name()));
                     }
                 }
             }
             case IfExpr i -> {
-                linkViewCalls(varName, i.thenBranch(), env, localBindings);
+                collectViewOwners(i.thenBranch(), env, localBindings, out);
                 if (i.elseBranch() != null) {
-                    linkViewCalls(varName, i.elseBranch(), env, localBindings);
+                    collectViewOwners(i.elseBranch(), env, localBindings, out);
                 }
             }
             case MatchExpr m -> {
                 for (var arm : m.arms()) {
-                    linkViewCalls(varName, arm.body(), env, localBindings);
+                    collectViewOwners(arm.body(), env, localBindings, out);
                 }
             }
             case BlockExpr b -> {
@@ -1496,16 +2143,18 @@ public final class CapabilityChecker {
                         case LetStmt l -> inner.put(l.name(), l.initializer());
                         case VarStmt v -> inner.put(v.name(), v.initializer());
                         case AssignStmt a -> inner.put(a.name(), a.value());
-                        default -> {}
+                        case ExprStmt _, ReturnStmt _, TupleDestructureStmt _, InvariantStmt _, ProofStmt _, AssumeStmt _ -> {}
                     }
                 }
                 if (b.tailExpr() != null) {
-                    linkViewCalls(varName, b.tailExpr(), env, inner);
+                    collectViewOwners(b.tailExpr(), env, inner, out);
                 }
             }
-            case ScopeExpr s -> linkViewCalls(varName, s.body(), env, localBindings);
-            case ForkExpr f -> linkViewCalls(varName, f.body(), env, localBindings);
-            default -> {}
+            case ScopeExpr s -> collectViewOwners(s.body(), env, localBindings, out);
+            case ForkExpr f -> collectViewOwners(f.body(), env, localBindings, out);
+            case LiteralExpr _, HoleExpr _, BinaryExpr _, UnaryExpr _,
+                 FieldAccessExpr _, ConstructorExpr _, ForExpr _, WhileExpr _,
+                 LambdaExpr _, ConsumeExpr _, TupleExpr _ -> {}
         }
     }
 
@@ -1521,7 +2170,7 @@ public final class CapabilityChecker {
 
     private VarMode modeFromType(TypeExpr t, boolean isConsume) {
         if (isConsume) return VarMode.OWNED;
-        TypeExpr resolved = resolveTypeAlias(t);
+        TypeExpr resolved = typedProgram.resolveAlias(t);
         if (resolved instanceof CapabilityTypeExpr cap) {
             return cap.mode() == CapabilityTypeExpr.CapabilityMode.READ ? VarMode.READ : VarMode.UPDATE;
         }
@@ -1537,7 +2186,7 @@ public final class CapabilityChecker {
         return switch (expr) {
             case IdentExpr id -> env.isSecret(id.name());
             case FieldAccessExpr fa -> isSecretExpr(fa.object(), env)
-                || isSecretType(resolveFieldType(inferExprType(fa.object(), env), fa.fieldName()));
+                || isSecretType(typedProgram.resolveFieldType(inferExprType(fa.object(), env), fa.fieldName()));
             case CallExpr c -> {
                 if (c.callee() instanceof FieldAccessExpr fa
                     && fa.object() instanceof IdentExpr obj
@@ -1558,7 +2207,9 @@ public final class CapabilityChecker {
             case IfExpr i -> isSecretExpr(i.thenBranch(), env) || isSecretExpr(i.elseBranch(), env);
             case BlockExpr b -> isSecretExpr(b.tailExpr(), env);
             case MatchExpr m -> m.arms().stream().anyMatch(a -> isSecretExpr(a.body(), env));
-            default -> false;
+            case LiteralExpr _, HoleExpr _, BinaryExpr _, UnaryExpr _,
+                 ConstructorExpr _, ForExpr _, WhileExpr _, LambdaExpr _,
+                 ScopeExpr _, ForkExpr _, ConsumeExpr _, TupleExpr _ -> false;
         };
     }
 
@@ -1568,30 +2219,92 @@ public final class CapabilityChecker {
 
     private TypeExpr inferExprType(Expr expr, CapEnv env, Map<String, TypeExpr> localTypes, boolean inCalleeBody) {
         if (expr == null) return null;
+        Expr unwrapped = expr;
+        while (unwrapped instanceof ParenExpr p) unwrapped = p.inner();
+        if (unwrapped instanceof LambdaExpr l) {
+            return new FunctionTypeExpr(
+                l.params().stream().map(p -> typedProgram.resolveAlias(p.type())).toList(),
+                typedProgram.typeOf(l),
+                List.of(),
+                List.of(),
+                l.span()
+            );
+        }
+        if (!inCalleeBody && unwrapped instanceof IdentExpr id && !localTypes.containsKey(id.name())) {
+            TypeExpr envType = typedProgram.resolveAlias(env.types.get(id.name()));
+            if (envType instanceof FunctionTypeExpr) {
+                return envType;
+            }
+        }
+        if (!inCalleeBody && !(expr instanceof IdentExpr id && localTypes.containsKey(id.name()))) {
+            TypeExpr recorded = typedProgram.typeOf(expr);
+            if (recorded != null) {
+                return recorded;
+            }
+        }
         return switch (expr) {
             case IdentExpr id -> {
                 if (localTypes.containsKey(id.name())) {
-                    yield resolveTypeAlias(localTypes.get(id.name()));
+                    yield typedProgram.resolveAlias(localTypes.get(id.name()));
                 }
                 if (inCalleeBody) {
                     yield null;
                 }
-                yield resolveTypeAlias(env.types.get(id.name()));
+                TypeExpr vt = typedProgram.resolveAlias(env.types.get(id.name()));
+                if (vt != null) {
+                    yield vt;
+                }
+                FnDecl fn = fnDecls.get(id.name());
+                if (fn != null) {
+                    yield new FunctionTypeExpr(
+                        fn.params().stream().map(p -> typedProgram.resolveAlias(p.type())).toList(),
+                        typedProgram.resolveAlias(fn.returnType()),
+                        fn.effects(),
+                        fn.captureBounds(),
+                        fn.span()
+                    );
+                }
+                yield null;
             }
             case ParenExpr p -> inferExprType(p.inner(), env, localTypes, inCalleeBody);
             case ConsumeExpr c -> inferExprType(c.target(), env, localTypes, inCalleeBody);
-            case FieldAccessExpr fa -> resolveFieldType(inferExprType(fa.object(), env, localTypes, inCalleeBody), fa.fieldName());
+            case FieldAccessExpr fa -> typedProgram.resolveFieldType(inferExprType(fa.object(), env, localTypes, inCalleeBody), fa.fieldName());
             case CallExpr c -> {
                 Expr rawCallee = c.callee();
                 while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
+                String wrapper = resolveWrapperConstructorName(c, env, Map.of());
+                if (wrapper != null) {
+                    if (wrapper.equals("Some") && c.args().size() == 1) {
+                        TypeExpr a0 = inferExprType(c.args().get(0), env, localTypes, inCalleeBody);
+                        yield new GenericTypeExpr("Option",
+                            List.of(a0 != null ? a0 : new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                    if (wrapper.equals("Ok") && c.args().size() == 1) {
+                        TypeExpr a0 = inferExprType(c.args().get(0), env, localTypes, inCalleeBody);
+                        yield new GenericTypeExpr("Result",
+                            List.of(a0 != null ? a0 : new SimpleTypeExpr("_", c.span()), new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                    if (wrapper.equals("Err") && c.args().size() == 1) {
+                        TypeExpr a0 = inferExprType(c.args().get(0), env, localTypes, inCalleeBody);
+                        yield new GenericTypeExpr("Result",
+                            List.of(new SimpleTypeExpr("_", c.span()), a0 != null ? a0 : new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                    if (wrapper.equals("Pair") && c.args().size() == 2) {
+                        TypeExpr a0 = inferExprType(c.args().get(0), env, localTypes, inCalleeBody);
+                        TypeExpr a1 = inferExprType(c.args().get(1), env, localTypes, inCalleeBody);
+                        yield new GenericTypeExpr("Pair",
+                            List.of(a0 != null ? a0 : new SimpleTypeExpr("_", c.span()),
+                                a1 != null ? a1 : new SimpleTypeExpr("_", c.span())), c.span());
+                    }
+                }
                 if (rawCallee instanceof IdentExpr id) {
                     FnDecl fn = fnDecls.get(id.name());
-                    if (fn != null) yield resolveTypeAlias(fn.returnType());
+                    if (fn != null) yield typedProgram.resolveAlias(fn.returnType());
                     if (typeDecls.containsKey(id.name())) yield new SimpleTypeExpr(id.name(), c.span());
                 }
-                TypeExpr calleeT = resolveTypeAlias(inferExprType(rawCallee, env, localTypes, inCalleeBody));
+                TypeExpr calleeT = typedProgram.resolveAlias(inferExprType(rawCallee, env, localTypes, inCalleeBody));
                 if (calleeT instanceof FunctionTypeExpr ft) {
-                    yield resolveTypeAlias(ft.returnType());
+                    yield typedProgram.resolveAlias(ft.returnType());
                 }
                 yield null;
             }
@@ -1613,27 +2326,17 @@ public final class CapabilityChecker {
                 yield null;
             }
             case BlockExpr b -> inferExprType(b.tailExpr(), env, localTypes, inCalleeBody);
-            default -> null;
+            case LambdaExpr l -> new FunctionTypeExpr(
+                l.params().stream().map(p -> typedProgram.resolveAlias(p.type())).toList(),
+                typedProgram.typeOf(l),
+                List.of(),
+                List.of(),
+                l.span()
+            );
+            case LiteralExpr _, HoleExpr _, BinaryExpr _, UnaryExpr _,
+                 PropagateExpr _, ForExpr _, WhileExpr _,
+                 ScopeExpr _, ForkExpr _, TupleExpr _ -> null;
         };
-    }
-
-    private TypeExpr resolveFieldType(TypeExpr ownerType, String fieldName) {
-        TypeExpr resolved = resolveTypeAlias(ownerType);
-        if (resolved == null || fieldName == null) return null;
-        if (resolved instanceof CapabilityTypeExpr c) return resolveFieldType(c.inner(), fieldName);
-        if (resolved instanceof RefinedTypeExpr r) return resolveFieldType(r.baseType(), fieldName);
-        String ownerName = typeName(resolved);
-        TopLevelDecl decl = typeDecls.get(ownerName);
-        if (decl instanceof RecordDecl r) {
-            for (var p : r.params()) {
-                if (p.name().equals(fieldName)) return resolveTypeAlias(p.type());
-            }
-        } else if (decl instanceof DataDecl d) {
-            for (var f : d.fields()) {
-                if (f.name().equals(fieldName)) return resolveTypeAlias(f.type());
-            }
-        }
-        return null;
     }
 
     private boolean isLinearType(TypeExpr t) {
@@ -1651,7 +2354,10 @@ public final class CapabilityChecker {
             case IfExpr i -> isLinearExpr(i.thenBranch(), env) || isLinearExpr(i.elseBranch(), env);
             case BlockExpr b -> isLinearExpr(b.tailExpr(), env);
             case MatchExpr m -> m.arms().stream().anyMatch(a -> isLinearExpr(a.body(), env));
-            default -> false;
+            case LiteralExpr _, HoleExpr _, BinaryExpr _, UnaryExpr _,
+                 CallExpr _, FieldAccessExpr _, ConstructorExpr _, ForExpr _,
+                 WhileExpr _, LambdaExpr _, ScopeExpr _, ForkExpr _,
+                 ConsumeExpr _, TupleExpr _ -> false;
         };
     }
 
@@ -1777,50 +2483,8 @@ public final class CapabilityChecker {
         return t != null && typeName(t).equals("Budget");
     }
 
-    private TypeExpr resolveTypeAlias(TypeExpr type) {
-        return resolveTypeAlias(type, new LinkedHashSet<>());
-    }
-
-    private TypeExpr resolveTypeAlias(TypeExpr type, Set<String> seen) {
-        if (type == null) return null;
-        if (type instanceof SimpleTypeExpr s && typeAliases.containsKey(s.name()) && seen.add(s.name())) {
-            TypeExpr resolved = resolveTypeAlias(typeAliases.get(s.name()).targetType(), seen);
-            seen.remove(s.name());
-            return resolved;
-        }
-        if (type instanceof GenericTypeExpr g && typeAliases.containsKey(g.name()) && seen.add(g.name())) {
-            TypeAliasDecl alias = typeAliases.get(g.name());
-            Map<String, TypeExpr> subst = new HashMap<>();
-            for (int i = 0; i < Math.min(alias.typeParams().size(), g.typeArgs().size()); i++) {
-                subst.put(alias.typeParams().get(i), g.typeArgs().get(i));
-            }
-            TypeExpr substituted = substituteTypeParams(alias.targetType(), subst);
-            TypeExpr resolved = resolveTypeAlias(substituted, seen);
-            seen.remove(g.name());
-            return resolved;
-        }
-        return type;
-    }
-
-    private TypeExpr substituteTypeParams(TypeExpr type, Map<String, TypeExpr> subst) {
-        if (type == null || subst.isEmpty()) return type;
-        return switch (type) {
-            case SimpleTypeExpr s -> subst.getOrDefault(s.name(), s);
-            case GenericTypeExpr g -> new GenericTypeExpr(
-                g.name(),
-                g.typeArgs().stream().map(a -> substituteTypeParams(a, subst)).toList(),
-                g.span()
-            );
-            case CapabilityTypeExpr c -> new CapabilityTypeExpr(c.mode(), substituteTypeParams(c.inner(), subst), c.span());
-            case RefinedTypeExpr r -> new RefinedTypeExpr(r.binderName(), substituteTypeParams(r.baseType(), subst), r.predicate(), r.span());
-            case RangeTypeExpr r -> new RangeTypeExpr(substituteTypeParams(r.baseType(), subst), r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
-            case TupleTypeExpr t -> new TupleTypeExpr(t.elements().stream().map(e -> substituteTypeParams(e, subst)).toList(), t.span());
-            default -> type;
-        };
-    }
-
     private String typeName(TypeExpr t) {
-        TypeExpr resolved = resolveTypeAlias(t);
+        TypeExpr resolved = typedProgram.resolveAlias(t);
         if (resolved == null) return "";
         return switch (resolved) {
             case SimpleTypeExpr s -> s.name();
@@ -1828,7 +2492,7 @@ public final class CapabilityChecker {
             case CapabilityTypeExpr c -> typeName(c.inner());
             case RefinedTypeExpr r -> typeName(r.baseType());
             case RangeTypeExpr r -> typeName(r.baseType());
-            default -> "";
+            case UnitTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> "";
         };
     }
 
@@ -1836,17 +2500,26 @@ public final class CapabilityChecker {
         if (block == null) return false;
         for (var st : block.statements()) {
             if (st instanceof ReturnStmt) return true;
+            if (st instanceof ExprStmt es && exprAlwaysReturns(es.expr())) return true;
         }
         return block.tailExpr() != null && exprAlwaysReturns(block.tailExpr());
     }
 
     private boolean exprAlwaysReturns(Expr expr) {
+        if (expr == null) return false;
         return switch (expr) {
             case BlockExpr b -> blockAlwaysReturns(b);
+            case ScopeExpr s -> blockAlwaysReturns(s.body());
             case IfExpr i -> i.elseBranch() != null
                 && blockAlwaysReturns(i.thenBranch())
                 && exprAlwaysReturns(i.elseBranch());
-            default -> false;
+            case MatchExpr m -> !m.arms().isEmpty()
+                && m.arms().stream().allMatch(arm -> exprAlwaysReturns(arm.body()));
+            case ParenExpr p -> exprAlwaysReturns(p.inner());
+            case LiteralExpr _, IdentExpr _, HoleExpr _, BinaryExpr _, UnaryExpr _,
+                 CallExpr _, FieldAccessExpr _, ConstructorExpr _, PropagateExpr _,
+                 ForExpr _, WhileExpr _, LambdaExpr _, ForkExpr _, ConsumeExpr _,
+                 TupleExpr _ -> false;
         };
     }
 
@@ -1886,6 +2559,27 @@ public final class CapabilityChecker {
 
         AliasGraph fieldAt(String field) {
             return fieldElems.getOrDefault(field, EMPTY);
+        }
+
+        Set<String> nestedRoots() {
+            Set<String> out = new LinkedHashSet<>();
+            for (AliasGraph sub : tupleElems.values()) {
+                sub.collectAllRoots(out);
+            }
+            for (AliasGraph sub : fieldElems.values()) {
+                sub.collectAllRoots(out);
+            }
+            return out;
+        }
+
+        private void collectAllRoots(Set<String> out) {
+            out.addAll(directRoots);
+            for (AliasGraph sub : tupleElems.values()) {
+                sub.collectAllRoots(out);
+            }
+            for (AliasGraph sub : fieldElems.values()) {
+                sub.collectAllRoots(out);
+            }
         }
 
         AliasGraph filterOuter(Set<String> outerVars) {
@@ -1966,12 +2660,73 @@ public final class CapabilityChecker {
         }
 
         void declare(String name, TypeExpr type, VarMode mode, boolean isLinear, boolean isSecret, int depth) {
-            if (type != null) types.put(name, type);
+            if (type != null) {
+                types.put(name, type);
+            } else {
+                types.remove(name);
+            }
             modes.put(name, mode);
             states.put(name, CapState.ALIVE);
             declDepths.put(name, depth);
-            if (isLinear) linearVars.add(name);
-            if (isSecret) secretVars.add(name);
+            if (isLinear) linearVars.add(name); else linearVars.remove(name);
+            if (isSecret) secretVars.add(name); else secretVars.remove(name);
+            consumeParams.remove(name);
+            budgetLimits.remove(name);
+        }
+
+        void clearOwnershipLinks(String varName) {
+            aliasOf.remove(varName);
+            aliasRoots.remove(varName);
+            aliasGraphs.remove(varName);
+            viewOf.remove(varName);
+            for (var it = aliases.entrySet().iterator(); it.hasNext(); ) {
+                var entry = it.next();
+                entry.getValue().remove(varName);
+                if (entry.getValue().isEmpty()) {
+                    it.remove();
+                }
+            }
+            for (var it = views.entrySet().iterator(); it.hasNext(); ) {
+                var entry = it.next();
+                entry.getValue().remove(varName);
+                if (entry.getValue().isEmpty()) {
+                    it.remove();
+                }
+            }
+            Set<String> synth = syntheticChildren.remove(varName);
+            Set<String> children = aliases.remove(varName);
+            if (children != null && !children.isEmpty()) {
+                List<String> detachedOrphans = new ArrayList<>();
+                for (String child : children) {
+                    if (synth != null && synth.contains(child)) continue;
+                    Set<String> childRoots = aliasRoots.get(child);
+                    if (childRoots != null) {
+                        childRoots.remove(varName);
+                        if (childRoots.isEmpty()) {
+                            aliasRoots.remove(child);
+                        }
+                    }
+                    if (varName.equals(aliasOf.get(child))) {
+                        if (childRoots != null && !childRoots.isEmpty()) {
+                            aliasOf.put(child, childRoots.iterator().next());
+                        } else {
+                            aliasOf.remove(child);
+                        }
+                    }
+                    if (!aliasOf.containsKey(child) && !aliasRoots.containsKey(child)) {
+                        detachedOrphans.add(child);
+                    }
+                }
+                if (detachedOrphans.size() >= 2) {
+                    String newAnchor = detachedOrphans.get(0);
+                    for (int i = 1; i < detachedOrphans.size(); i++) {
+                        String sibling = detachedOrphans.get(i);
+                        aliasOf.put(sibling, newAnchor);
+                        aliasRoots.computeIfAbsent(sibling, k -> new LinkedHashSet<>()).add(newAnchor);
+                        aliases.computeIfAbsent(newAnchor, k -> new LinkedHashSet<>()).add(sibling);
+                    }
+                }
+            }
         }
 
         boolean isSecret(String name) { return secretVars.contains(name); }
