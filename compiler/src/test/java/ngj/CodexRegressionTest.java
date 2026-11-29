@@ -4326,4 +4326,73 @@ class CodexRegressionTest {
         assertEquals(1, propCode, "Abandoning @must_resolve token unwrapped via openOrFail()? must fail with NGJ-PROTO-002: " + propStdout);
         assertTrue(propStdout.contains("NGJ-PROTO-002"), "Expected NGJ-PROTO-002: " + propStdout);
     }
+
+    @Test
+    void mismatchedBudgetKindAssignabilityIsRejected() throws Exception {
+        Path file = tempDir.resolve("budget_kind_mismatch.ngj");
+        Files.writeString(file, """
+            package test.codex;
+
+            public fn convert(b: Budget<Retries>) -> Budget<Payment> effects() {
+                return b;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", file.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "Assigning Budget<Retries> to Budget<Payment> must fail with NGJ-TYPE-001/002: " + stdout);
+        assertTrue(stdout.contains("NGJ-TYPE-"), "Expected NGJ-TYPE-* error: " + stdout);
+    }
+
+    @Test
+    void functionTypeWithExtraEffectsOrDifferentSignatureCannotBeAssignedToPureFunctionType() throws Exception {
+        Path effFile = tempDir.resolve("fn_type_effect_launder.ngj");
+        Files.writeString(effFile, """
+            package test.codex;
+
+            public fn bad(action: () -> Unit effects(PaymentWrite)) -> Unit effects() {
+                val pure: () -> Unit effects() = action;
+                pure();
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream effOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream effErr = new ByteArrayOutputStream();
+        int effCode = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", effFile.toString()},
+            new PrintStream(effOut, true, StandardCharsets.UTF_8),
+            new PrintStream(effErr, true, StandardCharsets.UTF_8)
+        );
+        String effStdout = effOut.toString(StandardCharsets.UTF_8);
+        assertEquals(1, effCode, "Assigning effectful function value to pure FunctionTypeExpr must fail: " + effStdout);
+        assertTrue(effStdout.contains("NGJ-TYPE-"), "Expected NGJ-TYPE-* error: " + effStdout);
+
+        Path sigFile = tempDir.resolve("fn_type_sig_mismatch.ngj");
+        Files.writeString(sigFile, """
+            package test.codex;
+
+            public fn badSig(f: (Int) -> Int effects()) -> Unit effects() {
+                val g: (String) -> Bool effects() = f;
+                return ();
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream sigOut = new ByteArrayOutputStream();
+        ByteArrayOutputStream sigErr = new ByteArrayOutputStream();
+        int sigCode = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", sigFile.toString()},
+            new PrintStream(sigOut, true, StandardCharsets.UTF_8),
+            new PrintStream(sigErr, true, StandardCharsets.UTF_8)
+        );
+        String sigStdout = sigOut.toString(StandardCharsets.UTF_8);
+        assertEquals(1, sigCode, "Assigning (Int) -> Int to (String) -> Bool must fail: " + sigStdout);
+        assertTrue(sigStdout.contains("NGJ-TYPE-"), "Expected NGJ-TYPE-* error: " + sigStdout);
+    }
 }

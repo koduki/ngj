@@ -2308,8 +2308,29 @@ public final class TypeChecker {
             return true;
         }
 
+        if (expTarget instanceof FunctionTypeExpr targetFn && expSource instanceof FunctionTypeExpr sourceFn) {
+            if (targetFn.paramTypes().size() != sourceFn.paramTypes().size()) {
+                return false;
+            }
+            for (int i = 0; i < targetFn.paramTypes().size(); i++) {
+                if (!isAssignable(sourceFn.paramTypes().get(i), targetFn.paramTypes().get(i))) {
+                    return false;
+                }
+            }
+            if (!isAssignable(targetFn.returnType(), sourceFn.returnType())) {
+                return false;
+            }
+            Set<String> allowedEffects = new HashSet<>(targetFn.effects());
+            for (String eff : sourceFn.effects()) {
+                if (!allowedEffects.contains(eff)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         if (targetName.equals(sourceName)) {
-            if (targetName.equals("Budget") || targetName.equals("Bytes")) {
+            if (targetName.equals("Bytes") && (expTarget instanceof SimpleTypeExpr || expSource instanceof SimpleTypeExpr)) {
                 return true;
             }
             if (expTarget instanceof GenericTypeExpr targetGen && expSource instanceof GenericTypeExpr sourceGen) {
