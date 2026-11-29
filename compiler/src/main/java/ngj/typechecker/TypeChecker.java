@@ -2101,9 +2101,15 @@ public final class TypeChecker {
         }
         if (staticTarget.equals("Budget")) {
             if (method.equals("split")) {
-                TypeExpr firstArgType = !argTypes.isEmpty() ? argTypes.get(0) : null;
+                TypeExpr firstArgType = !argTypes.isEmpty() && argTypes.get(0) != null
+                    ? normalizer.unwrapToCarrier(argTypes.get(0)) : null;
                 TypeExpr bType = firstArgType != null ? firstArgType : new SimpleTypeExpr("Budget", call.span());
                 return new GenericTypeExpr("Pair", List.of(bType, bType), call.span());
+            }
+            if (method.equals("spend")) {
+                TypeExpr firstArgType = !argTypes.isEmpty() && argTypes.get(0) != null
+                    ? normalizer.unwrapToCarrier(argTypes.get(0)) : null;
+                return firstArgType != null ? firstArgType : new SimpleTypeExpr("Budget", call.span());
             }
             if (method.equals("mint")) {
                 TypeExpr kind = !call.typeArgs().isEmpty() ? call.typeArgs().get(0) : new SimpleTypeExpr("_", call.span());
@@ -2220,8 +2226,11 @@ public final class TypeChecker {
                 List.of(g.typeArgs().get(0), new SimpleTypeExpr("TaskError", call.span())),
                 call.span());
         }
+        if (method.equals("spend") && objTypeName.equals("Budget")) {
+            return resolvedObjType;
+        }
         if (method.equals("split") && objTypeName.equals("Budget")) {
-            return new GenericTypeExpr("Pair", List.of(objType, objType), call.span());
+            return new GenericTypeExpr("Pair", List.of(resolvedObjType, resolvedObjType), call.span());
         }
         if (objType != null && !objTypeName.isEmpty()) {
             var typeInfo = typeEnv.get(objTypeName);

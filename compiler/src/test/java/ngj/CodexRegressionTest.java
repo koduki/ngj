@@ -4395,4 +4395,65 @@ class CodexRegressionTest {
         assertEquals(1, sigCode, "Assigning (Int) -> Int to (String) -> Bool must fail: " + sigStdout);
         assertTrue(sigStdout.contains("NGJ-TYPE-"), "Expected NGJ-TYPE-* error: " + sigStdout);
     }
+
+    @Test
+    void budgetSpendAndSplitPreserveConcreteBudgetKind() throws Exception {
+        Path badInstanceSpend = tempDir.resolve("budget_instance_spend_kind_mismatch.ngj");
+        Files.writeString(badInstanceSpend, """
+            package test.codex;
+
+            public fn convert(b: Budget<Retries>) -> Budget<Payment> effects() {
+                return b.spend(1L);
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out1 = new ByteArrayOutputStream();
+        ByteArrayOutputStream err1 = new ByteArrayOutputStream();
+        int code1 = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", badInstanceSpend.toString()},
+            new PrintStream(out1, true, StandardCharsets.UTF_8),
+            new PrintStream(err1, true, StandardCharsets.UTF_8)
+        );
+        String stdout1 = out1.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code1, "Returning b.spend(1L) on Budget<Retries> as Budget<Payment> must fail: " + stdout1);
+        assertTrue(stdout1.contains("NGJ-TYPE-"), "Expected NGJ-TYPE-* error: " + stdout1);
+
+        Path badStaticSpend = tempDir.resolve("budget_static_spend_kind_mismatch.ngj");
+        Files.writeString(badStaticSpend, """
+            package test.codex;
+
+            public fn convertStatic(b: Budget<Retries>) -> Budget<Payment> effects() {
+                return Budget.spend(b, 1L);
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out2 = new ByteArrayOutputStream();
+        ByteArrayOutputStream err2 = new ByteArrayOutputStream();
+        int code2 = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", badStaticSpend.toString()},
+            new PrintStream(out2, true, StandardCharsets.UTF_8),
+            new PrintStream(err2, true, StandardCharsets.UTF_8)
+        );
+        String stdout2 = out2.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code2, "Returning Budget.spend(b, 1L) on Budget<Retries> as Budget<Payment> must fail: " + stdout2);
+        assertTrue(stdout2.contains("NGJ-TYPE-"), "Expected NGJ-TYPE-* error: " + stdout2);
+
+        Path okSpend = tempDir.resolve("budget_spend_same_kind_ok.ngj");
+        Files.writeString(okSpend, """
+            package test.codex;
+
+            public fn ok(consume b: Budget<Fuel>) -> Budget<Fuel> effects() {
+                return b.spend(1L);
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out3 = new ByteArrayOutputStream();
+        ByteArrayOutputStream err3 = new ByteArrayOutputStream();
+        int code3 = Main.run(
+            new String[]{"check", "--format=json", "--diagnostic-detail=agent", okSpend.toString()},
+            new PrintStream(out3, true, StandardCharsets.UTF_8),
+            new PrintStream(err3, true, StandardCharsets.UTF_8)
+        );
+        assertEquals(0, code3, "Returning b.spend(1L) on Budget<Fuel> as Budget<Fuel> must pass: " + out3.toString(StandardCharsets.UTF_8));
+    }
 }
