@@ -18,6 +18,7 @@ their implementation status, and explicit exclusions.
 | Wildcard import `*` | **No - Reject** | ✅ | Produces `NGJ-PARSE-001` |
 | `public` visibility | Yes | ✅ | Public vs module-private |
 | Multi-file name resolution | Yes | ✅ | Cross-module references via `NameResolver.resolveAll` |
+| Cross-module codegen | Yes | ✅ | Qualified `package.Symbol` resolution in typechecker & codegen |
 | Legacy `module`/`pub` | **No - Reject** | ✅ | Migration diagnostic `NGJ-MIGRATE-001`/`003` |
 
 ### Basic Types
@@ -126,16 +127,27 @@ their implementation status, and explicit exclusions.
 | Integer overflow fault | Yes | ✅ | Runtime check via `Math.xxxExact` |
 | Short-circuit evaluation | Yes | ✅ | Left-to-right |
 
+### Java Interop
+
+| Feature | MVP Required | Status | Notes |
+|---------|-------------|--------|-------|
+| `@java_adapter` / `extern fn` | Yes | ✅ | Static Java adapter boundary (`NGJ-INTEROP-001`/`002`/`003`), `null -> Option.None()`, `Result<T, AdapterError>` |
+| `@trusted_pure` + `--trusted-allowlist` | Yes | ✅ | Required for pure `effects()` `extern fn` declarations |
+
 ## CLI Coverage
 
 | Command | MVP Required | Status | Notes |
 |---------|-------------|--------|-------|
-| `ngjc check` | Yes | ✅ | Validate source |
+| `ngjc check` | Yes | ✅ | Validate source (files or recursive directory walk) |
 | `ngjc context` | Yes | ✅ | Hole context retrieval |
 | `ngjc inspect` | Yes | ✅ | Symbol information |
 | `ngjc build` | Yes | ✅ | Generate class files |
 | `--format=json` | Yes | ✅ | Machine-readable output |
 | `--revision=<hash>` | Yes | ✅ | Source digest validation |
+| `--out=<dir>` | Yes | ✅ | Output directory for generated `.class` files (default: `build/classes`) |
+| `--classpath=<cp>` | Yes | ✅ | Classpath entries for `@java_adapter` Java signature verification |
+| `--target=java25` / `valhalla-compat` / `valhalla` | Yes | ✅ | `java25`/`valhalla-compat` emit major `69` w/ `ACC_IDENTITY`; `valhalla` emits major `72` preview |
+| Recursive directory input | Yes | ✅ | Deterministic sorted `*.ngj` discovery for `check`/`build` |
 
 ### Exit Codes
 
@@ -182,9 +194,8 @@ The following features remain excluded and must be rejected with
 - Closures / lambdas (typed lambdas in sequential profile)
 
 ### Java Interop
-- Direct Java method calls
+- Direct Java method calls (outside `@java_adapter` / `extern fn`)
 - `unsafe` blocks
-- Adapter declarations
 
 ### Other (Pre-Valhalla Migration)
 - ~~Valhalla backend~~ → **Valhalla is now the foundation, not optional**
@@ -209,7 +220,7 @@ The following features remain excluded and must be rejected with
 - [x] Enhance match exhaustiveness diagnostics (include missing variant names in `NGJ-MATCH-001`)
 - [x] Verify `Int`/`Long`/`Bool` behave as value types
 - [ ] Add `identity class` syntax support (staged feature)
-- [ ] Add Java interop tests for null → Option conversion (staged feature)
+- [x] Add Java interop tests for null → Option conversion (`@java_adapter` / `extern fn`)
 
 ### Enum Algebraic Data Type Support
 

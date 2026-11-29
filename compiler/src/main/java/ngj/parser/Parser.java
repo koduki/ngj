@@ -103,7 +103,8 @@ public final class Parser {
                type == TokenType.FOR || type == TokenType.YIELD ||
                type == TokenType.WHILE || type == TokenType.CASE ||
                type == TokenType.EFFECTS || type == TokenType.IDENTITY ||
-               type == TokenType.CLASS || type == TokenType.MUT;
+               type == TokenType.CLASS || type == TokenType.MUT ||
+               type == TokenType.EXTERN;
     }
     
     private ImportDecl parseImportDecl() throws ParseException {
@@ -173,8 +174,10 @@ public final class Parser {
             isPublic = true;
         }
         
-        if (check(TokenType.FN)) {
-            return parseFnDecl(isPublic, annotations);
+        if (check(TokenType.EXTERN)) {
+            return parseFnDecl(isPublic, true, annotations);
+        } else if (check(TokenType.FN)) {
+            return parseFnDecl(isPublic, false, annotations);
         } else if (check(TokenType.RECORD)) {
             return parseRecordDecl(isPublic, annotations);
         } else if (check(TokenType.DATA)) {
@@ -219,8 +222,11 @@ public final class Parser {
         return annotations;
     }
     
-    private FnDecl parseFnDecl(boolean isPublic, List<Annotation> annotations) throws ParseException {
+    private FnDecl parseFnDecl(boolean isPublic, boolean isExtern, List<Annotation> annotations) throws ParseException {
         int start = current.span().startByte();
+        if (isExtern) {
+            consume(TokenType.EXTERN, "Expected 'extern'");
+        }
         consume(TokenType.FN, "Expected 'fn'");
         
         consume(TokenType.IDENT, "Expected function name");
@@ -242,9 +248,15 @@ public final class Parser {
         var captureBounds = parseCaptureBounds();
         var contracts = parseContractClauses();
         
-        var body = parseBlock();
+        BlockExpr body;
+        if (isExtern) {
+            consume(TokenType.SEMICOLON, "Expected ';' after extern function declaration");
+            body = null;
+        } else {
+            body = parseBlock();
+        }
         
-        return new FnDecl(name, isPublic, params, returnType, effects, captureBounds,
+        return new FnDecl(name, isPublic, isExtern, params, returnType, effects, captureBounds,
             annotations, contracts, body, span(start, previous.span().endByte()));
     }
     
@@ -272,8 +284,7 @@ public final class Parser {
             var effects = new ArrayList<String>();
             if (!check(TokenType.RBRACE)) {
                 do {
-                    consume(TokenType.IDENT, "Expected effect name");
-                    effects.add(previous.text());
+                    effects.add(parseEffectPath());
                 } while (match(TokenType.COMMA));
             }
             consume(TokenType.RBRACE, "Expected '}' after effect list");
@@ -286,14 +297,22 @@ public final class Parser {
         var effects = new ArrayList<String>();
         if (!check(TokenType.RPAREN)) {
             do {
-                consume(TokenType.IDENT, "Expected effect name");
-                String effect = previous.text();
-                effects.add(effect);
+                effects.add(parseEffectPath());
             } while (match(TokenType.COMMA));
         }
         
         consume(TokenType.RPAREN, "Expected ')' after effect list");
         return effects;
+    }
+
+    private String parseEffectPath() throws ParseException {
+        consume(TokenType.IDENT, "Expected effect name");
+        var sb = new StringBuilder(previous.text());
+        while (match(TokenType.DOT)) {
+            consume(TokenType.IDENT, "Expected effect segment after '.'");
+            sb.append('.').append(previous.text());
+        }
+        return sb.toString();
     }
 
     private List<String> parseCaptureBounds() throws ParseException {

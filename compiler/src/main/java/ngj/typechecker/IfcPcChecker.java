@@ -947,7 +947,12 @@ public final class IfcPcChecker {
     }
 
     private RecordDecl resolveRecordDecl(String ctorName, TypeExpr carrier) {
+        if (carrier != null && typedProgram.resolveTypeTarget(carrier) instanceof RecordDecl tr) {
+            return tr;
+        }
         if (ctorName != null) {
+            RecordDecl qRec = typedProgram.qualifiedRecordDecls().get(ctorName);
+            if (qRec != null) return qRec;
             TopLevelDecl decl = typeDecls.get(ctorName);
             if (decl instanceof RecordDecl r) return r;
             RecordDecl tpRec = typedProgram.recordDecls().get(ctorName);
@@ -955,6 +960,8 @@ public final class IfcPcChecker {
         }
         String carrierName = carrierTypeName(carrier);
         if (carrierName != null) {
+            RecordDecl qRec = typedProgram.qualifiedRecordDecls().get(carrierName);
+            if (qRec != null) return qRec;
             TopLevelDecl decl = typeDecls.get(carrierName);
             if (decl instanceof RecordDecl r) return r;
             return typedProgram.recordDecls().get(carrierName);
@@ -963,7 +970,12 @@ public final class IfcPcChecker {
     }
 
     private DataDecl resolveDataDecl(String ctorName, TypeExpr carrier) {
+        if (carrier != null && typedProgram.resolveTypeTarget(carrier) instanceof DataDecl td) {
+            return td;
+        }
         if (ctorName != null) {
+            DataDecl qData = typedProgram.qualifiedDataDecls().get(ctorName);
+            if (qData != null) return qData;
             TopLevelDecl decl = typeDecls.get(ctorName);
             if (decl instanceof DataDecl d) return d;
             DataDecl tpData = typedProgram.dataDecls().get(ctorName);
@@ -971,6 +983,8 @@ public final class IfcPcChecker {
         }
         String carrierName = carrierTypeName(carrier);
         if (carrierName != null) {
+            DataDecl qData = typedProgram.qualifiedDataDecls().get(carrierName);
+            if (qData != null) return qData;
             TopLevelDecl decl = typeDecls.get(carrierName);
             if (decl instanceof DataDecl d) return d;
             return typedProgram.dataDecls().get(carrierName);
@@ -982,6 +996,8 @@ public final class IfcPcChecker {
 
     private EnumDecl resolveEnumDeclByName(String name) {
         if (name == null || name.isEmpty()) return null;
+        EnumDecl qEnum = typedProgram.qualifiedEnumDecls().get(name);
+        if (qEnum != null) return qEnum;
         TopLevelDecl decl = typeDecls.get(name);
         if (decl instanceof EnumDecl e) return e;
         EnumDecl direct = typedProgram.enumDecls().get(name);
@@ -1039,8 +1055,13 @@ public final class IfcPcChecker {
     }
 
     private EnumDecl resolveEnumDecl(TypeExpr carrier) {
+        if (carrier != null && typedProgram.resolveTypeTarget(carrier) instanceof EnumDecl te) {
+            return te;
+        }
         String carrierName = carrierTypeName(carrier);
         if (carrierName == null) return null;
+        EnumDecl qEnum = typedProgram.qualifiedEnumDecls().get(carrierName);
+        if (qEnum != null) return qEnum;
         TopLevelDecl decl = typeDecls.get(carrierName);
         if (decl instanceof EnumDecl e) return e;
         return typedProgram.enumDecls().get(carrierName);
@@ -1323,6 +1344,14 @@ public final class IfcPcChecker {
                 yield resolved != null ? resolved : typedProgram.typeOf(fa);
             }
             case CallExpr c -> {
+                FnDecl resolvedFn = typedProgram.resolveCallTarget(c);
+                if (resolvedFn != null) {
+                    yield typedProgram.resolveAlias(resolvedFn.returnType());
+                }
+                TypeExpr recordedCall = typedProgram.typeOf(c);
+                if (recordedCall != null) {
+                    yield recordedCall;
+                }
                 if (c.callee() instanceof IdentExpr id) {
                     if (varTypes.containsKey(id.name())) {
                         TypeExpr localCallee = typedProgram.normalizer().unwrapToCarrier(varTypes.get(id.name()));
@@ -1523,13 +1552,19 @@ public final class IfcPcChecker {
         if (expr == null) return;
         switch (expr) {
             case CallExpr call -> {
+                FnDecl resolvedFn = typedProgram.resolveCallTarget(call);
+                if (resolvedFn != null) {
+                    out.addAll(resolvedFn.effects());
+                }
                 if (call.callee() instanceof IdentExpr id) {
                     if (id.name().equals("declassify")) out.add("Declassify");
-                    FnDecl fn = fnDecls.get(id.name());
-                    if (fn != null) out.addAll(fn.effects());
+                    if (resolvedFn == null) {
+                        FnDecl fn = fnDecls.get(id.name());
+                        if (fn != null) out.addAll(fn.effects());
+                    }
                 } else if (call.callee() instanceof FieldAccessExpr fa) {
                     if (fa.object() instanceof IdentExpr objId) {
-                        if (privilegedEffects.contains(objId.name())) out.add(objId.name());
+                        if (isPrivilegedEffect(objId.name())) out.add(objId.name());
                         collectProtocolTransitionEffects(protocolDecls.get(objId.name()), fa.fieldName(), out);
                     }
                     ProtocolDecl instProto = protocolForExpr(fa.object(), varTypes);
@@ -1589,13 +1624,17 @@ public final class IfcPcChecker {
     private ProtocolDecl protocolForExpr(Expr expr, Map<String, TypeExpr> varTypes) {
         TypeExpr t = typedProgram.normalizer().unwrapToCarrier(inferExprType(expr, varTypes));
         if (t == null) return null;
+        if (typedProgram.resolveTypeTarget(t) instanceof ProtocolDecl tp) {
+            return tp;
+        }
         String name = switch (t) {
             case SimpleTypeExpr s -> s.name();
             case GenericTypeExpr g -> g.name();
             case UnitTypeExpr _, CapabilityTypeExpr _, CaptureSetTypeExpr _,
                  RefinedTypeExpr _, RangeTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> null;
         };
-        return name != null ? protocolDecls.get(name) : null;
+        if (name == null) return null;
+        return typedProgram.qualifiedProtocolDecls().getOrDefault(name, protocolDecls.get(name));
     }
 
     private TypeExpr inferBlockType(BlockExpr block, Map<String, TypeExpr> varTypes) {
@@ -1659,10 +1698,33 @@ public final class IfcPcChecker {
         return null;
     }
 
+    private boolean isPrivilegedEffect(String eff) {
+        if (eff == null || eff.isEmpty()) return false;
+        if (privilegedEffects.contains(eff)) return true;
+        String noDots = eff.replace(".", "");
+        if (privilegedEffects.contains(noDots)) return true;
+        int dot = eff.indexOf('.');
+        return dot > 0 && privilegedEffects.contains(eff.substring(0, dot));
+    }
+
     private void checkPrivilegedCall(CallExpr call, Map<String, TypeExpr> varTypes) {
         boolean reportedDirectFn = false;
+        FnDecl resolvedFn = typedProgram.resolveCallTarget(call);
+        if (resolvedFn != null) {
+            reportedDirectFn = true;
+            for (var eff : resolvedFn.effects()) {
+                if (isPrivilegedEffect(eff)) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-IFC-PC-001",
+                        "Privileged effect '" + eff + "' in call to '" + resolvedFn.name()
+                            + "' cannot be executed under an Untrusted control-flow guard",
+                        call.span()
+                    ));
+                }
+            }
+        }
         if (call.callee() instanceof IdentExpr id) {
-            if (id.name().equals("declassify") && privilegedEffects.contains("Declassify")) {
+            if (id.name().equals("declassify") && isPrivilegedEffect("Declassify")) {
                 diagnostics.add(Diagnostic.error(
                     "NGJ-IFC-PC-001",
                     "Privileged effect 'Declassify' cannot be invoked under an Untrusted control-flow guard",
@@ -1670,23 +1732,25 @@ public final class IfcPcChecker {
                 ));
                 return;
             }
-            var fn = fnDecls.get(id.name());
-            if (fn != null) {
-                reportedDirectFn = true;
-                for (var eff : fn.effects()) {
-                    if (privilegedEffects.contains(eff)) {
-                        diagnostics.add(Diagnostic.error(
-                            "NGJ-IFC-PC-001",
-                            "Privileged effect '" + eff + "' in call to '" + id.name()
-                                + "' cannot be executed under an Untrusted control-flow guard",
-                            call.span()
-                        ));
+            if (!reportedDirectFn) {
+                var fn = fnDecls.get(id.name());
+                if (fn != null) {
+                    reportedDirectFn = true;
+                    for (var eff : fn.effects()) {
+                        if (isPrivilegedEffect(eff)) {
+                            diagnostics.add(Diagnostic.error(
+                                "NGJ-IFC-PC-001",
+                                "Privileged effect '" + eff + "' in call to '" + id.name()
+                                    + "' cannot be executed under an Untrusted control-flow guard",
+                                call.span()
+                            ));
+                        }
                     }
                 }
             }
         } else if (call.callee() instanceof FieldAccessExpr fa) {
             if (fa.object() instanceof IdentExpr objId) {
-                if (privilegedEffects.contains(objId.name())) {
+                if (isPrivilegedEffect(objId.name())) {
                     diagnostics.add(Diagnostic.error(
                         "NGJ-IFC-PC-001",
                         "Privileged effect '" + objId.name() + "' cannot be executed under an Untrusted control-flow guard",
@@ -1707,7 +1771,7 @@ public final class IfcPcChecker {
             TypeExpr calleeType = typedProgram.normalizer().unwrapToCarrier(inferExprType(call.callee(), varTypes));
             if (calleeType instanceof FunctionTypeExpr fnType) {
                 for (var eff : fnType.effects()) {
-                    if (privilegedEffects.contains(eff)) {
+                    if (isPrivilegedEffect(eff)) {
                         diagnostics.add(Diagnostic.error(
                             "NGJ-IFC-PC-001",
                             "Privileged effect '" + eff + "' in callback invocation cannot be executed under an Untrusted control-flow guard",
@@ -1723,7 +1787,7 @@ public final class IfcPcChecker {
         for (var tr : proto.transitions()) {
             if (tr.name().equals(action)) {
                 for (var eff : tr.effects()) {
-                    if (privilegedEffects.contains(eff)) {
+                    if (isPrivilegedEffect(eff)) {
                         diagnostics.add(Diagnostic.error(
                             "NGJ-IFC-PC-001",
                             "Privileged effect '" + eff + "' in protocol transition '"

@@ -37,13 +37,6 @@ public final class Main {
 
     public static int run(String[] args, PrintStream stdout, PrintStream stderr) {
         try {
-            // TARGET-02: Verify Valhalla-capable JDK before any operation
-            var jdkCheck = checkValhallaJdk();
-            if (!jdkCheck.isValid()) {
-                stderr.println(jdkCheck.errorMessage());
-                return ExitCode.BAD_INPUT;
-            }
-
             if (args.length == 0) {
                 printUsage(stderr);
                 return ExitCode.BAD_INPUT;
@@ -51,6 +44,32 @@ public final class Main {
 
             String command = args[0];
             String[] remainingArgs = Arrays.copyOfRange(args, 1, args.length);
+
+            if ("--version".equals(command) || "-v".equals(command)) {
+                stdout.println("ngjc " + COMPILER_VERSION);
+                return ExitCode.SUCCESS;
+            }
+            if ("--help".equals(command) || "-h".equals(command)) {
+                printUsage(stdout);
+                return ExitCode.SUCCESS;
+            }
+
+            boolean bypassJdkCheck = false;
+            if ("build".equals(command)) {
+                var buildOpts = parseOptions(remainingArgs);
+                if ("java25".equals(buildOpts.target()) || "valhalla-compat".equals(buildOpts.target())) {
+                    bypassJdkCheck = true;
+                }
+            }
+
+            // TARGET-02: Verify Valhalla-capable JDK before any non-bypassed operation
+            if (!bypassJdkCheck) {
+                var jdkCheck = checkValhallaJdk();
+                if (!jdkCheck.isValid()) {
+                    stderr.println(jdkCheck.errorMessage());
+                    return ExitCode.BAD_INPUT;
+                }
+            }
 
             return switch (command) {
                 case "check" -> runCheck(remainingArgs, stdout, stderr);
@@ -60,14 +79,6 @@ public final class Main {
                 case "check-patch" -> runCheckPatch(remainingArgs, stdout, stderr);
                 case "certify-spec" -> runCertifySpec(remainingArgs, stdout, stderr);
                 case "build" -> runBuild(remainingArgs, stdout, stderr);
-                case "--version", "-v" -> {
-                    stdout.println("ngjc " + COMPILER_VERSION);
-                    yield ExitCode.SUCCESS;
-                }
-                case "--help", "-h" -> {
-                    printUsage(stdout);
-                    yield ExitCode.SUCCESS;
-                }
                 default -> {
                     stderr.println("Unknown command: " + command);
                     printUsage(stderr);
@@ -119,6 +130,10 @@ public final class Main {
 
     private static int runCheck(String[] args, PrintStream stdout, PrintStream stderr) {
         var opts = parseOptions(args);
+        if (opts.inputError() != null) {
+            stderr.println(opts.inputError());
+            return ExitCode.BAD_INPUT;
+        }
         var files = opts.files();
 
         if (files.isEmpty()) {
@@ -154,6 +169,10 @@ public final class Main {
 
     private static int runContext(String[] args, PrintStream stdout, PrintStream stderr) {
         var opts = parseOptions(args);
+        if (opts.inputError() != null) {
+            stderr.println(opts.inputError());
+            return ExitCode.BAD_INPUT;
+        }
 
         boolean proofHoleMode = opts.proofHoleId() != null;
         String targetHole = proofHoleMode ? opts.proofHoleId() : opts.holeId();
@@ -198,6 +217,10 @@ public final class Main {
 
     private static int runInspect(String[] args, PrintStream stdout, PrintStream stderr) {
         var opts = parseOptions(args);
+        if (opts.inputError() != null) {
+            stderr.println(opts.inputError());
+            return ExitCode.BAD_INPUT;
+        }
 
         if (opts.symbolId() == null && opts.protocolId() == null) {
             stderr.println("Missing required --symbol=<id> or --protocol=<id> argument");
@@ -247,6 +270,10 @@ public final class Main {
 
     private static int runObligations(String[] args, PrintStream stdout, PrintStream stderr) {
         var opts = parseOptions(args);
+        if (opts.inputError() != null) {
+            stderr.println(opts.inputError());
+            return ExitCode.BAD_INPUT;
+        }
         if (opts.files().isEmpty()) {
             stderr.println("No input files specified");
             return ExitCode.BAD_INPUT;
@@ -281,6 +308,10 @@ public final class Main {
 
     private static int runCheckPatch(String[] args, PrintStream stdout, PrintStream stderr) {
         var opts = parseOptions(args);
+        if (opts.inputError() != null) {
+            stderr.println(opts.inputError());
+            return ExitCode.BAD_INPUT;
+        }
         if (opts.files().isEmpty()) {
             stderr.println("No input files specified");
             return ExitCode.BAD_INPUT;
@@ -348,6 +379,10 @@ public final class Main {
 
     private static int runCertifySpec(String[] args, PrintStream stdout, PrintStream stderr) {
         var opts = parseOptions(args);
+        if (opts.inputError() != null) {
+            stderr.println(opts.inputError());
+            return ExitCode.BAD_INPUT;
+        }
         if (opts.symbolId() == null) {
             stderr.println("Missing required --symbol=<id> argument");
             return ExitCode.BAD_INPUT;
@@ -386,10 +421,33 @@ public final class Main {
 
     private static int runBuild(String[] args, PrintStream stdout, PrintStream stderr) {
         var opts = parseOptions(args);
+        if (opts.inputError() != null) {
+            stderr.println(opts.inputError());
+            return ExitCode.BAD_INPUT;
+        }
         var files = opts.files();
 
         if (files.isEmpty()) {
             stderr.println("No input files specified");
+            return ExitCode.BAD_INPUT;
+        }
+
+        Path outDir = opts.outputDir();
+        if (Files.exists(outDir)) {
+            if (!Files.isDirectory(outDir)) {
+                stderr.println("Invalid --out directory: path exists and is not a directory: " + outDir);
+                return ExitCode.BAD_INPUT;
+            }
+        } else {
+            try {
+                Files.createDirectories(outDir);
+            } catch (IOException | SecurityException e) {
+                stderr.println("Cannot create output directory: " + outDir + " (" + e.getMessage() + ")");
+                return ExitCode.BAD_INPUT;
+            }
+        }
+        if (!Files.isWritable(outDir)) {
+            stderr.println("Output directory is not writable: " + outDir);
             return ExitCode.BAD_INPUT;
         }
 
@@ -398,7 +456,7 @@ public final class Main {
         String targetProfile = targetProfileFor(opts.profile());
 
         var compiler = new ngj.Compiler();
-        var result = compiler.build(files, opts.target(), opts.toCheckOptions());
+        var result = compiler.build(files, opts.target(), outDir, opts.toCheckOptions());
 
         if (opts.formatJson()) {
             stdout.println(result.toJson(actualRevision, policyDigest, targetProfile));
@@ -465,7 +523,7 @@ public final class Main {
               ngjc obligations [--format=json] [--revision=<hash>] <files...>
               ngjc check-patch [--format=json] --policy=strict-gates --base-revision=<hash> --patch=<file> <files...>
               ngjc certify-spec [--format=json] --symbol=<id> [--revision=<hash>] <files...>
-              ngjc build [--target=valhalla|valhalla-compat|java25] [--profile=standard|restricted|proof-required] <files...>
+              ngjc build [--target=valhalla|valhalla-compat|java25] [--out=<dir>] [--classpath=<cp>] [--profile=standard|restricted|proof-required] <files...>
 
             Exit codes:
               0 - Success (valid for check)
@@ -492,11 +550,14 @@ public final class Main {
         String symbolId = null;
         String protocolId = null;
         String target = "valhalla";
+        Path outputDir = Path.of("build/classes");
+        List<Path> classpathEntries = new ArrayList<>();
         int maxBytes = 16000;
         boolean requireComplete = false;
         Set<String> trustedAllowlist = new LinkedHashSet<>();
         Set<String> frozenSpecs = new LinkedHashSet<>();
         List<Path> files = new ArrayList<>();
+        String inputError = null;
 
         for (String arg : args) {
             if (arg.equals("--format=json")) {
@@ -529,6 +590,22 @@ public final class Main {
                 protocolId = arg.substring("--protocol=".length());
             } else if (arg.startsWith("--target=")) {
                 target = arg.substring("--target=".length());
+            } else if (arg.startsWith("--out=")) {
+                String rawOut = arg.substring("--out=".length());
+                if (rawOut.isBlank()) {
+                    if (inputError == null) {
+                        inputError = "Invalid --out=<dir>: output directory must not be empty";
+                    }
+                } else {
+                    outputDir = Path.of(rawOut);
+                }
+            } else if (arg.startsWith("--classpath=")) {
+                String rawCp = arg.substring("--classpath=".length());
+                for (String entry : rawCp.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+                    if (!entry.isBlank()) {
+                        classpathEntries.add(Path.of(entry.trim()));
+                    }
+                }
             } else if (arg.startsWith("--max-bytes=")) {
                 maxBytes = Integer.parseInt(arg.substring("--max-bytes=".length()));
             } else if (arg.equals("--require-complete")) {
@@ -544,14 +621,41 @@ public final class Main {
                     if (!s.isBlank()) frozenSpecs.add(s.trim());
                 }
             } else if (!arg.startsWith("-")) {
-                files.add(Path.of(arg));
+                Path p = Path.of(arg);
+                if (Files.isDirectory(p)) {
+                    try (var stream = Files.walk(p)) {
+                        List<Path> dirFiles = stream
+                            .filter(Files::isRegularFile)
+                            .filter(f -> f.getFileName().toString().endsWith(".ngj"))
+                            .sorted(Comparator.comparing(Path::toString))
+                            .toList();
+                        if (dirFiles.isEmpty()) {
+                            if (inputError == null) {
+                                inputError = "Directory contains no .ngj files: " + p;
+                            }
+                        } else {
+                            files.addAll(dirFiles);
+                        }
+                    } catch (IOException e) {
+                        if (inputError == null) {
+                            inputError = "Cannot read directory: " + p + " (" + e.getMessage() + ")";
+                        }
+                    }
+                } else {
+                    files.add(p);
+                }
+            } else {
+                if (inputError == null) {
+                    inputError = "Unknown option: " + arg;
+                }
             }
         }
 
         return new CliOptions(
             formatJson, formatMermaid, diagnosticDetail, profile, verifyMode, smtBackend,
             policy, revision, baseRevision, patchPath, holeId, proofHoleId, symbolId,
-            protocolId, target, maxBytes, requireComplete, trustedAllowlist, frozenSpecs, files
+            protocolId, target, outputDir, List.copyOf(classpathEntries), maxBytes,
+            requireComplete, trustedAllowlist, frozenSpecs, files, inputError
         );
     }
 
@@ -619,11 +723,14 @@ public final class Main {
         String symbolId,
         String protocolId,
         String target,
+        Path outputDir,
+        List<Path> classpathEntries,
         int maxBytes,
         boolean requireComplete,
         Set<String> trustedAllowlist,
         Set<String> frozenSpecs,
-        List<Path> files
+        List<Path> files,
+        String inputError
     ) {
         CheckOptions toCheckOptions() {
             return new CheckOptions(
@@ -631,7 +738,8 @@ public final class Main {
                 verifyMode,
                 smtBackend,
                 trustedAllowlist,
-                IfcPcChecker.DEFAULT_PRIVILEGED_EFFECTS
+                IfcPcChecker.DEFAULT_PRIVILEGED_EFFECTS,
+                classpathEntries
             );
         }
 

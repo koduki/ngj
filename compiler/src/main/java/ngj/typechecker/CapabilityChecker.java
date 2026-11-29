@@ -68,9 +68,10 @@ public final class CapabilityChecker {
         }
 
         for (var unit : units) {
+            String mod = unit.modulePath() != null ? unit.modulePath() : "";
             for (var decl : unit.declarations()) {
                 switch (decl) {
-                    case FnDecl fn -> checkFn(fn);
+                    case FnDecl fn -> checkFn(fn, mod);
                     case RecordDecl rec -> checkAnnotationsSafeMode(rec.annotations(), rec.span());
                     case EnumDecl en -> checkAnnotationsSafeMode(en.annotations(), en.span());
                     case DataDecl _, TypeAliasDecl _, ProtocolDecl _, SpecFnDecl _, LemmaDecl _ -> {}
@@ -92,18 +93,55 @@ public final class CapabilityChecker {
         }
     }
 
-    private void checkFn(FnDecl fn) {
+    private boolean isAllowlisted(FnDecl fn, String modulePath) {
+        if (trustedAllowlist.contains(fn.name())) {
+            return true;
+        }
+        if (modulePath != null && !modulePath.isEmpty() && trustedAllowlist.contains(modulePath + "." + fn.name())) {
+            return true;
+        }
+        for (var ann : fn.annotations()) {
+            if ("java_adapter".equals(ann.name()) && !ann.args().isEmpty() && ann.args().get(0) != null) {
+                if (trustedAllowlist.contains(ann.args().get(0).trim())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void checkFn(FnDecl fn, String modulePath) {
         checkAnnotationsSafeMode(fn.annotations(), fn.span());
 
+        boolean hasTrustedPure = false;
+        boolean allowlisted = isAllowlisted(fn, modulePath);
         for (var ann : fn.annotations()) {
             if (ann.name().equals("trusted_pure")) {
-                if ("restricted".equals(profile) || !trustedAllowlist.contains(fn.name())) {
+                hasTrustedPure = true;
+                if (!allowlisted) {
                     diagnostics.add(Diagnostic.error(
                         "NGJ-CAP-004",
-                        "@trusted_pure on '" + fn.name() + "' is not allowlisted (or forbidden under restricted profile)",
+                        "@trusted_pure on '" + fn.name() + "' is not allowlisted",
                         ann.span() != null ? ann.span() : fn.span()
                     ));
                 }
+            }
+        }
+
+        if (fn.isExtern() && fn.effects().isEmpty()) {
+            if (!hasTrustedPure || !allowlisted) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-INTEROP-002",
+                    "extern fn '" + fn.name() + "' with empty effects() requires @trusted_pure and --trusted-allowlist entry",
+                    fn.span()
+                ));
+            }
+            if ("restricted".equals(profile) && !allowlisted) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-SAFE-001",
+                    "Unallowlisted pure extern fn '" + fn.name() + "' is forbidden under restricted profile",
+                    fn.span()
+                ));
             }
         }
 
@@ -554,6 +592,14 @@ public final class CapabilityChecker {
                 checkFunctionTypeCallArgs(fnType, call.args(), env, call.span());
                 return;
             }
+            FnDecl qualifiedTarget = typedProgram.resolveCallTarget(call);
+            if (qualifiedTarget != null) {
+                for (var eff : qualifiedTarget.effects()) {
+                    requireEffect(eff, env, call.span());
+                }
+                checkFnCallArgs(qualifiedTarget, call, env);
+                return;
+            }
             checkExpr(fa.object(), env);
             for (var arg : call.args()) checkExpr(arg, env);
             return;
@@ -567,45 +613,13 @@ public final class CapabilityChecker {
             TypeExpr localCalleeType = env.types.containsKey(name)
                 ? typedProgram.normalizer().unwrapToCarrier(env.types.get(name))
                 : null;
-            var fn = localCalleeType instanceof FunctionTypeExpr ? null : fnDecls.get(name);
+            FnDecl resolved = typedProgram.resolveCallTarget(call);
+            var fn = localCalleeType instanceof FunctionTypeExpr ? null : (resolved != null ? resolved : fnDecls.get(name));
             if (fn != null) {
                 for (var eff : fn.effects()) {
                     requireEffect(eff, env, call.span());
                 }
-                Set<String> calleeConsumed = getConsumedParamPaths(fn);
-                for (int i = 0; i < Math.min(fn.params().size(), call.args().size()); i++) {
-                    Param p = fn.params().get(i);
-                    Expr arg = call.args().get(i);
-                    if (p.isConsume()) {
-                        if (arg instanceof ConsumeExpr) {
-                            checkExpr(arg, env);
-                        } else if (arg instanceof IdentExpr argId) {
-                            consumeVariable(argId.name(), env, arg.span());
-                        } else {
-                            checkExpr(arg, env);
-                            consumeExprTargets(arg, env, arg.span());
-                        }
-                    } else {
-                        checkExpr(arg, env);
-                        if (typedProgram.resolveAlias(p.type()) instanceof CapabilityTypeExpr cap
-                            && cap.mode() == CapabilityTypeExpr.CapabilityMode.UPDATE) {
-                            checkUpdateCapabilityArg(arg, p.name(), env, arg.span() != null ? arg.span() : call.span());
-                        }
-                        if (!calleeConsumed.isEmpty()) {
-                            if (calleeConsumed.contains(p.name())) {
-                                consumeExprTargets(arg, env, arg.span() != null ? arg.span() : call.span());
-                            } else {
-                                String prefix = p.name() + ".";
-                                for (String consumedPath : calleeConsumed) {
-                                    if (consumedPath.startsWith(prefix)) {
-                                        String suffix = consumedPath.substring(prefix.length());
-                                        consumeExprFieldPath(arg, suffix, env, arg.span() != null ? arg.span() : call.span());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                checkFnCallArgs(fn, call, env);
                 return;
             }
         }
@@ -620,6 +634,43 @@ public final class CapabilityChecker {
             return;
         }
         for (var arg : call.args()) checkExpr(arg, env);
+    }
+
+    private void checkFnCallArgs(FnDecl fn, CallExpr call, CapEnv env) {
+        Set<String> calleeConsumed = getConsumedParamPaths(fn);
+        for (int i = 0; i < Math.min(fn.params().size(), call.args().size()); i++) {
+            Param p = fn.params().get(i);
+            Expr arg = call.args().get(i);
+            if (p.isConsume()) {
+                if (arg instanceof ConsumeExpr) {
+                    checkExpr(arg, env);
+                } else if (arg instanceof IdentExpr argId) {
+                    consumeVariable(argId.name(), env, arg.span());
+                } else {
+                    checkExpr(arg, env);
+                    consumeExprTargets(arg, env, arg.span());
+                }
+            } else {
+                checkExpr(arg, env);
+                if (typedProgram.resolveAlias(p.type()) instanceof CapabilityTypeExpr cap
+                    && cap.mode() == CapabilityTypeExpr.CapabilityMode.UPDATE) {
+                    checkUpdateCapabilityArg(arg, p.name(), env, arg.span() != null ? arg.span() : call.span());
+                }
+                if (!calleeConsumed.isEmpty()) {
+                    if (calleeConsumed.contains(p.name())) {
+                        consumeExprTargets(arg, env, arg.span() != null ? arg.span() : call.span());
+                    } else {
+                        String prefix = p.name() + ".";
+                        for (String consumedPath : calleeConsumed) {
+                            if (consumedPath.startsWith(prefix)) {
+                                String suffix = consumedPath.substring(prefix.length());
+                                consumeExprFieldPath(arg, suffix, env, arg.span() != null ? arg.span() : call.span());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private void checkUpdateCapabilityArg(Expr arg, String paramLabel, CapEnv env, SourceSpan argSpan) {
@@ -752,9 +803,15 @@ public final class CapabilityChecker {
                         f.span() != null ? f.span() : argSpan);
                 }
             } else if (unwrappedArg instanceof CallExpr ctorCall
-                && ctorCall.callee() instanceof IdentExpr ctorId
-                && (typeDecls.get(ctorId.name()) instanceof RecordDecl || typeDecls.get(ctorId.name()) instanceof DataDecl)) {
-                List<TypeExpr> fieldTypes = resolveRecordOrDataFieldList(typeDecls.get(ctorId.name()));
+                && (typedProgram.resolveCallConstructorTarget(ctorCall) instanceof RecordDecl
+                    || typedProgram.resolveCallConstructorTarget(ctorCall) instanceof DataDecl
+                    || (ctorCall.callee() instanceof IdentExpr ctorId
+                        && (typeDecls.get(ctorId.name()) instanceof RecordDecl || typeDecls.get(ctorId.name()) instanceof DataDecl)))) {
+                TopLevelDecl ctorDecl = typedProgram.resolveCallConstructorTarget(ctorCall);
+                if (ctorDecl == null && ctorCall.callee() instanceof IdentExpr ctorId) {
+                    ctorDecl = typeDecls.get(ctorId.name());
+                }
+                List<TypeExpr> fieldTypes = resolveRecordOrDataFieldList(ctorDecl);
                 for (int j = 0; j < ctorCall.args().size(); j++) {
                     Expr fArg = ctorCall.args().get(j);
                     TypeExpr ft = j < fieldTypes.size() ? typedProgram.resolveAlias(fieldTypes.get(j)) : null;
@@ -772,10 +829,13 @@ public final class CapabilityChecker {
 
     private Map<String, TypeExpr> resolveRecordOrDataFieldTypes(TypeExpr type) {
         TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(type);
-        String name = carrier instanceof SimpleTypeExpr s ? s.name()
-            : carrier instanceof GenericTypeExpr g ? g.name() : null;
-        if (name == null) return Map.of();
-        TopLevelDecl td = typeDecls.get(name);
+        TopLevelDecl td = carrier != null ? typedProgram.resolveTypeTarget(carrier) : null;
+        if (td == null) {
+            String name = carrier instanceof SimpleTypeExpr s ? s.name()
+                : carrier instanceof GenericTypeExpr g ? g.name() : null;
+            if (name == null) return Map.of();
+            td = typeDecls.get(name);
+        }
         Map<String, TypeExpr> map = new LinkedHashMap<>();
         if (td instanceof RecordDecl r) {
             for (Param p : r.params()) map.put(p.name(), p.type());
@@ -994,15 +1054,16 @@ public final class CapabilityChecker {
                 }
             }
             case CallExpr call -> {
-                if (call.callee() instanceof IdentExpr id) {
-                    var fn = fnDecls.get(id.name());
-                    if (fn != null && !fn.effects().isEmpty()) {
-                        diagnostics.add(Diagnostic.error(
-                            "NGJ-CAP-003",
-                            "Pure callback cannot invoke effectful function '" + id.name() + "'",
-                            call.span()
-                        ));
-                    }
+                FnDecl resolved = typedProgram.resolveCallTarget(call);
+                if (resolved == null && call.callee() instanceof IdentExpr id) {
+                    resolved = fnDecls.get(id.name());
+                }
+                if (resolved != null && !resolved.effects().isEmpty()) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-CAP-003",
+                        "Pure callback cannot invoke effectful function '" + resolved.name() + "'",
+                        call.span()
+                    ));
                 } else if (call.callee() instanceof FieldAccessExpr fa && fa.object() instanceof IdentExpr objId) {
                     ProtocolDecl proto = protocols.get(objId.name());
                     if (proto != null) {
@@ -1576,7 +1637,10 @@ public final class CapabilityChecker {
             && g.name().equals("Pair") && index < g.typeArgs().size()) {
             return typedProgram.resolveAlias(g.typeArgs().get(index));
         }
-        TopLevelDecl td = typeDecls.get(shortCtor);
+        TopLevelDecl td = carrier != null ? typedProgram.resolveTypeTarget(carrier) : null;
+        if (td == null) {
+            td = typeDecls.get(shortCtor);
+        }
         if (td instanceof RecordDecl r) {
             if (fieldName != null) {
                 for (Param p : r.params()) {
@@ -1785,6 +1849,28 @@ public final class CapabilityChecker {
                     }
                     yield AliasGraph.EMPTY;
                 }
+                TopLevelDecl callCtorTarget = typedProgram.resolveCallConstructorTarget(c);
+                FnDecl callFnTarget = typedProgram.resolveCallTarget(c);
+                if (callCtorTarget instanceof RecordDecl r) {
+                    Map<String, AliasGraph> fields = new LinkedHashMap<>();
+                    for (int i = 0; i < Math.min(r.params().size(), c.args().size()); i++) {
+                        AliasGraph fg = computeAliasGraph(c.args().get(i), env, localGraphs, localTypes, inCalleeBody, visitingFns);
+                        if (!fg.isEmpty()) {
+                            fields.put(r.params().get(i).name(), fg);
+                        }
+                    }
+                    yield fields.isEmpty() ? AliasGraph.EMPTY : new AliasGraph(Set.of(), Map.of(), fields);
+                }
+                if (callCtorTarget instanceof DataDecl d) {
+                    Map<String, AliasGraph> fields = new LinkedHashMap<>();
+                    for (int i = 0; i < Math.min(d.fields().size(), c.args().size()); i++) {
+                        AliasGraph fg = computeAliasGraph(c.args().get(i), env, localGraphs, localTypes, inCalleeBody, visitingFns);
+                        if (!fg.isEmpty()) {
+                            fields.put(d.fields().get(i).name(), fg);
+                        }
+                    }
+                    yield fields.isEmpty() ? AliasGraph.EMPTY : new AliasGraph(Set.of(), Map.of(), fields);
+                }
                 if (rawCallee instanceof IdentExpr id) {
                     TopLevelDecl td = typeDecls.get(id.name());
                     if (td instanceof RecordDecl r) {
@@ -1807,7 +1893,7 @@ public final class CapabilityChecker {
                         }
                         yield fields.isEmpty() ? AliasGraph.EMPTY : new AliasGraph(Set.of(), Map.of(), fields);
                     }
-                    FnDecl fn = fnDecls.get(id.name());
+                    FnDecl fn = callFnTarget != null ? callFnTarget : fnDecls.get(id.name());
                     if (fn != null) {
                         if (fn.body() != null && visitingFns.add(fn.name())) {
                             try {
@@ -2194,6 +2280,10 @@ public final class CapabilityChecker {
                     && (fa.fieldName().equals("of") || fa.fieldName().equals("map"))) {
                     yield true;
                 }
+                FnDecl resolvedSecretFn = typedProgram.resolveCallTarget(c);
+                if (resolvedSecretFn != null && isSecretType(resolvedSecretFn.returnType())) {
+                    yield true;
+                }
                 if (c.callee() instanceof IdentExpr id) {
                     FnDecl fn = fnDecls.get(id.name());
                     if (fn != null && isSecretType(fn.returnType())) {
@@ -2270,6 +2360,10 @@ public final class CapabilityChecker {
             case ConsumeExpr c -> inferExprType(c.target(), env, localTypes, inCalleeBody);
             case FieldAccessExpr fa -> typedProgram.resolveFieldType(inferExprType(fa.object(), env, localTypes, inCalleeBody), fa.fieldName());
             case CallExpr c -> {
+                FnDecl resolvedCallFn = typedProgram.resolveCallTarget(c);
+                if (resolvedCallFn != null) {
+                    yield typedProgram.resolveAlias(resolvedCallFn.returnType());
+                }
                 Expr rawCallee = c.callee();
                 while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
                 String wrapper = resolveWrapperConstructorName(c, env, Map.of());

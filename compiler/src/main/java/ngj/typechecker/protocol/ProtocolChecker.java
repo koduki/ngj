@@ -426,6 +426,20 @@ public final class ProtocolChecker {
                 yield null;
             }
             case CallExpr c -> {
+                FnDecl resolvedFn = typedProgram.resolveCallTarget(c);
+                if (resolvedFn != null) {
+                    yield typedProgram.resolveAlias(resolvedFn.returnType());
+                }
+                TopLevelDecl ctorTarget = typedProgram.resolveCallConstructorTarget(c);
+                if (ctorTarget instanceof RecordDecl r) {
+                    yield new SimpleTypeExpr(r.name(), c.span());
+                }
+                if (ctorTarget instanceof DataDecl d) {
+                    yield new SimpleTypeExpr(d.name(), c.span());
+                }
+                if (ctorTarget instanceof EnumDecl e) {
+                    yield new SimpleTypeExpr(e.name(), c.span());
+                }
                 Expr rawCallee = unwrapParens(c.callee());
                 if (rawCallee instanceof IdentExpr id) {
                     TypeExpr localType = typedProgram.resolveAlias(env.varTypes.get(id.name()));
@@ -467,6 +481,10 @@ public final class ProtocolChecker {
                 yield null;
             }
             case ConstructorExpr c -> {
+                TopLevelDecl target = typedProgram.resolveConstructorTarget(c);
+                if (target instanceof EnumDecl ed) {
+                    yield new SimpleTypeExpr(ed.name(), c.span());
+                }
                 EnumVariantMatch enumMatch = resolveEnumVariant(c.typePath(), null);
                 if (enumMatch != null) {
                     List<Expr> fieldVals = c.fields().stream().map(ConstructorExpr.FieldInit::value).toList();
@@ -1397,10 +1415,14 @@ public final class ProtocolChecker {
                 TypeExpr carrier = valType != null ? typedProgram.normalizer().unwrapToCarrier(valType) : null;
                 String carrierName = carrier instanceof SimpleTypeExpr s ? s.name()
                     : carrier instanceof GenericTypeExpr g ? g.name() : null;
+                TopLevelDecl patTarget = typedProgram.resolvePatternTarget(cp);
+                TopLevelDecl carrierTarget = carrier != null ? typedProgram.resolveTypeTarget(carrier) : null;
 
-                RecordDecl rec = recordDecls.get(path);
+                RecordDecl rec = patTarget instanceof RecordDecl pr ? pr
+                    : (carrierTarget instanceof RecordDecl cr ? cr
+                        : typedProgram.qualifiedRecordDecls().getOrDefault(path, recordDecls.get(path)));
                 if (rec == null && carrierName != null) {
-                    rec = recordDecls.get(carrierName);
+                    rec = typedProgram.qualifiedRecordDecls().getOrDefault(carrierName, recordDecls.get(carrierName));
                 }
                 if (rec != null) {
                     Map<String, Integer> idxByName = new LinkedHashMap<>();
@@ -1428,9 +1450,11 @@ public final class ProtocolChecker {
                     return;
                 }
 
-                DataDecl data = dataDecls.get(path);
+                DataDecl data = patTarget instanceof DataDecl pd ? pd
+                    : (carrierTarget instanceof DataDecl cd ? cd
+                        : typedProgram.qualifiedDataDecls().getOrDefault(path, dataDecls.get(path)));
                 if (data == null && carrierName != null) {
-                    data = dataDecls.get(carrierName);
+                    data = typedProgram.qualifiedDataDecls().getOrDefault(carrierName, dataDecls.get(carrierName));
                 }
                 if (data != null) {
                     Map<String, Integer> idxByName = new LinkedHashMap<>();
@@ -1687,7 +1711,8 @@ public final class ProtocolChecker {
             }
 
             // Top-level ordinary function call
-            FnDecl fn = fnDecls.get(name);
+            FnDecl resolvedFn = typedProgram.resolveCallTarget(call);
+            FnDecl fn = resolvedFn != null ? resolvedFn : fnDecls.get(name);
             if (fn != null) {
                 Set<String> fnTypeParams = inferFnTypeParams(fn);
                 Map<String, ValueTree<TokenResult>> typeParamArgVals = new LinkedHashMap<>();
@@ -1730,8 +1755,10 @@ public final class ProtocolChecker {
                 return instantiateProtoValueFromType(fn.returnType(), env, new LinkedHashSet<>());
             }
 
+            TopLevelDecl ctorTarget = typedProgram.resolveCallConstructorTarget(call);
+
             // Record constructor call
-            RecordDecl rec = recordDecls.get(name);
+            RecordDecl rec = ctorTarget instanceof RecordDecl tr ? tr : recordDecls.get(name);
             if (rec != null) {
                 Map<String, ValueTree<TokenResult>> fields = new LinkedHashMap<>();
                 for (int i = 0; i < Math.min(argVals.size(), rec.params().size()); i++) {
@@ -1743,7 +1770,7 @@ public final class ProtocolChecker {
             }
 
             // Data constructor call
-            DataDecl data = dataDecls.get(name);
+            DataDecl data = ctorTarget instanceof DataDecl td ? td : dataDecls.get(name);
             if (data != null) {
                 Map<String, ValueTree<TokenResult>> fields = new LinkedHashMap<>();
                 for (int i = 0; i < Math.min(argVals.size(), data.fields().size()); i++) {
@@ -1958,15 +1985,23 @@ public final class ProtocolChecker {
                 if (typeParamArgVals.containsKey(s.name())) {
                     yield typeParamArgVals.get(s.name());
                 }
+                TopLevelDecl target = typedProgram.resolveTypeTarget(s);
+                if (target instanceof ProtocolDecl tp && automata.containsKey(tp.name())) {
+                    String state = automata.get(tp.name()).initialState();
+                    int id = nextInstanceId(env);
+                    env.registerInstance(id, tp.name(), state);
+                    yield ValueTree.ofLeaf(new TokenResult(tp.name(), state, id, 0));
+                }
                 if (automata.containsKey(s.name())) {
                     String state = automata.get(s.name()).initialState();
                     int id = nextInstanceId(env);
                     env.registerInstance(id, s.name(), state);
                     yield ValueTree.ofLeaf(new TokenResult(s.name(), state, id, 0));
                 }
-                if (recordDecls.containsKey(s.name()) && visitingTypes.add(s.name())) {
+                RecordDecl rec = target instanceof RecordDecl tr ? tr : recordDecls.get(s.name());
+                if (rec != null && visitingTypes.add(s.name())) {
                     Map<String, ValueTree<TokenResult>> fields = new LinkedHashMap<>();
-                    for (var p : recordDecls.get(s.name()).params()) {
+                    for (var p : rec.params()) {
                         ValueTree<TokenResult> fv = instantiateProtoValueFromTypeWithTypeParams(
                             p.type(), typeParamArgVals, env, visitingTypes);
                         if (fv != null) fields.put(p.name(), fv);
@@ -1974,9 +2009,10 @@ public final class ProtocolChecker {
                     visitingTypes.remove(s.name());
                     yield ValueTree.ofFields(fields);
                 }
-                if (dataDecls.containsKey(s.name()) && visitingTypes.add(s.name())) {
+                DataDecl data = target instanceof DataDecl td ? td : dataDecls.get(s.name());
+                if (data != null && visitingTypes.add(s.name())) {
                     Map<String, ValueTree<TokenResult>> fields = new LinkedHashMap<>();
-                    for (var f : dataDecls.get(s.name()).fields()) {
+                    for (var f : data.fields()) {
                         ValueTree<TokenResult> fv = instantiateProtoValueFromTypeWithTypeParams(
                             f.type(), typeParamArgVals, env, visitingTypes);
                         if (fv != null) fields.put(f.name(), fv);
@@ -1984,7 +2020,7 @@ public final class ProtocolChecker {
                     visitingTypes.remove(s.name());
                     yield ValueTree.ofFields(fields);
                 }
-                EnumDecl ed = typedProgram.enumDecls().get(s.name());
+                EnumDecl ed = target instanceof EnumDecl te ? te : typedProgram.enumDecls().get(s.name());
                 if (ed != null && visitingTypes.add(s.name())) {
                     Map<String, ValueTree<TokenResult>> fields = new LinkedHashMap<>();
                     for (Variant v : ed.variants()) {
@@ -2000,13 +2036,20 @@ public final class ProtocolChecker {
                 yield null;
             }
             case GenericTypeExpr g -> {
+                TopLevelDecl target = typedProgram.resolveTypeTarget(g);
+                if (target instanceof ProtocolDecl tp && automata.containsKey(tp.name())) {
+                    String state = initialStateOf(g, automata.get(tp.name()));
+                    int id = nextInstanceId(env);
+                    env.registerInstance(id, tp.name(), state);
+                    yield ValueTree.ofLeaf(new TokenResult(tp.name(), state, id, 0));
+                }
                 if (automata.containsKey(g.name())) {
                     String state = initialStateOf(g, automata.get(g.name()));
                     int id = nextInstanceId(env);
                     env.registerInstance(id, g.name(), state);
                     yield ValueTree.ofLeaf(new TokenResult(g.name(), state, id, 0));
                 }
-                EnumDecl ed = typedProgram.enumDecls().get(g.name());
+                EnumDecl ed = target instanceof EnumDecl te ? te : typedProgram.enumDecls().get(g.name());
                 if (ed != null && visitingTypes.add(g.name())) {
                     Map<String, TypeExpr> subst = new LinkedHashMap<>();
                     for (int i = 0; i < Math.min(ed.typeParams().size(), g.typeArgs().size()); i++) {
@@ -2045,20 +2088,24 @@ public final class ProtocolChecker {
             case RefinedTypeExpr r -> typeContainsProtocol(r.baseType(), visitingTypes);
             case RangeTypeExpr r -> typeContainsProtocol(r.baseType(), visitingTypes);
             case SimpleTypeExpr s -> {
+                TopLevelDecl target = typedProgram.resolveTypeTarget(s);
+                if (target instanceof ProtocolDecl tp && automata.containsKey(tp.name())) yield true;
                 if (automata.containsKey(s.name())) yield true;
-                if (recordDecls.containsKey(s.name()) && visitingTypes.add(s.name())) {
-                    boolean found = recordDecls.get(s.name()).params().stream()
+                RecordDecl rec = target instanceof RecordDecl tr ? tr : recordDecls.get(s.name());
+                if (rec != null && visitingTypes.add(s.name())) {
+                    boolean found = rec.params().stream()
                         .anyMatch(p -> typeContainsProtocol(p.type(), visitingTypes));
                     visitingTypes.remove(s.name());
                     yield found;
                 }
-                if (dataDecls.containsKey(s.name()) && visitingTypes.add(s.name())) {
-                    boolean found = dataDecls.get(s.name()).fields().stream()
+                DataDecl data = target instanceof DataDecl td ? td : dataDecls.get(s.name());
+                if (data != null && visitingTypes.add(s.name())) {
+                    boolean found = data.fields().stream()
                         .anyMatch(f -> typeContainsProtocol(f.type(), visitingTypes));
                     visitingTypes.remove(s.name());
                     yield found;
                 }
-                EnumDecl ed = typedProgram.enumDecls().get(s.name());
+                EnumDecl ed = target instanceof EnumDecl te ? te : typedProgram.enumDecls().get(s.name());
                 if (ed != null && visitingTypes.add(s.name())) {
                     boolean found = ed.variants().stream()
                         .anyMatch(v -> v.fields().stream().anyMatch(f -> typeContainsProtocol(f.type(), visitingTypes)));

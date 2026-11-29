@@ -100,7 +100,7 @@ public final class ObligationCollector {
         List<Obligation> obligations
     ) {
         String symId = mod + "." + fn.name();
-        List<HoleExpr> holes = collectHolesInExpr(fn.body());
+        List<HoleExpr> holes = fn.body() != null ? collectHolesInExpr(fn.body()) : List.of();
         boolean hasProofHole = holes.stream().anyMatch(HoleExpr::isProofHole);
         boolean hasCodeHole = holes.stream().anyMatch(h -> !h.isProofHole());
 
@@ -222,7 +222,9 @@ public final class ObligationCollector {
         ));
 
         // Local val/var refinement annotations in body
-        collectLocalRefinements(symId, fn.body(), normalizer, diagnostics, obligations);
+        if (fn.body() != null) {
+            collectLocalRefinements(symId, fn.body(), normalizer, diagnostics, obligations);
+        }
     }
 
     private void collectRecordObligations(

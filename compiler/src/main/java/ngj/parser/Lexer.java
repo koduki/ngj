@@ -21,6 +21,7 @@ public final class Lexer {
         Map.entry("package", TokenType.PACKAGE),
         Map.entry("import", TokenType.IMPORT),
         Map.entry("public", TokenType.PUBLIC),
+        Map.entry("extern", TokenType.EXTERN),
         Map.entry("fn", TokenType.FN),
         Map.entry("val", TokenType.VAL),
         Map.entry("var", TokenType.VAR),
