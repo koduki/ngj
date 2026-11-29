@@ -71,7 +71,25 @@
     "timeoutSeconds": 600,
     "runningGraceSeconds": 300,
     "maxTotalTimeoutSeconds": 900,
-    "onTimeoutOrQuota": "escalate"
+    "onTimeoutOrQuota": "escalate",
+    "requireCrossPassSweep": true,
+    "requireLocalReviewerBeforePush": true,
+    "twoStrikesCircuitBreaker": true,
+    "findingCategories": [
+      "type-alias",
+      "composite-value",
+      "eval-order",
+      "cfg-merge",
+      "ast-default",
+      "bytecode-exec",
+      "redaction",
+      "contract-gate"
+    ]
+  },
+  "scopeLimits": {
+    "recommendedMaxProductionLines": 3000,
+    "recommendedMaxAnalysisPasses": 2,
+    "enforceSplitProposalInS2": true
   },
   "ciSelfHeal": {
     "track": "subscription-only",

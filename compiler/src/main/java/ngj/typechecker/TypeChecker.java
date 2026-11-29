@@ -3,54 +3,146 @@ package ngj.typechecker;
 import ngj.ast.*;
 import ngj.diagnostic.*;
 import ngj.HoleContext.Binding;
+import ngj.HoleContext.RelevantSymbol;
+import ngj.ir.TypedIR;
+import ngj.typechecker.protocol.ProtocolChecker;
 
 import java.util.*;
-import java.util.Set;
-import java.util.HashSet;
 
 /**
- * Type checking pass: verifies type consistency and collects hole contexts.
+ * Type checking pass: verifies type consistency, collects hole contexts,
+ * and orchestrates Phase 2-4 refinement, capability, protocol, IFC, and proof checkers.
  */
 public final class TypeChecker {
+    public record CheckOptions(
+        String profile,
+        String verifyMode,
+        String smtBackend,
+        Set<String> trustedAllowlist,
+        Set<String> privilegedEffects
+    ) {
+        public static CheckOptions defaults() {
+            return new CheckOptions("standard", "tier1", "jvm", Set.of(), IfcPcChecker.DEFAULT_PRIVILEGED_EFFECTS);
+        }
+    }
+
     private final List<Diagnostic> diagnostics = new ArrayList<>();
     private final Map<String, TypeInfo> typeEnv = new HashMap<>();
     private final Map<String, FnDecl> fnEnv = new HashMap<>();
+    private final Map<String, RecordDecl> recordEnv = new LinkedHashMap<>();
+    private final Map<String, DataDecl> dataEnv = new LinkedHashMap<>();
+    private final Map<String, EnumDecl> enumEnv = new LinkedHashMap<>();
+    private final Map<String, TypeAliasDecl> aliasEnv = new LinkedHashMap<>();
+    private final Map<String, ProtocolDecl> protocolEnv = new LinkedHashMap<>();
+    private final Map<String, SpecFnDecl> specFnEnv = new LinkedHashMap<>();
+    private final Map<String, LemmaDecl> lemmaEnv = new LinkedHashMap<>();
+    private final Set<String> boundarySchemaTypes = new LinkedHashSet<>();
+    private final IdentityHashMap<Expr, TypeExpr> exprTypes = new IdentityHashMap<>();
     private final Deque<Map<String, TypeExpr>> scopes = new ArrayDeque<>();
     private final Deque<Set<String>> mutableVars = new ArrayDeque<>();
     private TypeExpr currentReturnType;
+    private List<TypeExpr> currentTaskReturnTypes;
     private TypeExpr currentExpectedType;
     private List<String> currentEffects;
-    
+    private TypedIR typedIR = TypedIR.empty();
+
     public List<Diagnostic> getDiagnostics() {
         return diagnostics;
     }
-    
-    public void check(CompilationUnit unit) {
-        checkAll(List.of(unit));
+
+    public TypedIR getTypedIR() {
+        return typedIR;
     }
-    
+
+    public void check(CompilationUnit unit) {
+        checkAll(List.of(unit), CheckOptions.defaults());
+    }
+
     public void checkAll(List<CompilationUnit> units) {
+        checkAll(units, CheckOptions.defaults());
+    }
+
+    public void checkAll(List<CompilationUnit> units, CheckOptions options) {
+        CheckOptions opts = options != null ? options : CheckOptions.defaults();
+        diagnostics.clear();
+        typeEnv.clear();
+        fnEnv.clear();
+        recordEnv.clear();
+        dataEnv.clear();
+        enumEnv.clear();
+        aliasEnv.clear();
+        protocolEnv.clear();
+        specFnEnv.clear();
+        lemmaEnv.clear();
+        boundarySchemaTypes.clear();
+        exprTypes.clear();
+        stdlibFunctions.clear();
+
         // Register built-in types
         registerBuiltins();
-        
+
         // First pass: register type and function declarations across all units
         for (var unit : units) {
             for (var decl : unit.declarations()) {
                 registerDecl(decl);
             }
         }
-        
+
         // Second pass: type check bodies
         for (var unit : units) {
             for (var decl : unit.declarations()) {
                 checkDecl(decl);
             }
         }
+
+        // Build shared front-end TypedProgram (single TypeNormalizer + resolved Expr -> TypeExpr map)
+        TypeNormalizer typeNormalizer = new TypeNormalizer(aliasEnv, recordEnv, dataEnv, enumEnv);
+        TypedProgram typedProgram = new TypedProgram(
+            typeNormalizer,
+            exprTypes,
+            fnEnv,
+            recordEnv,
+            dataEnv,
+            enumEnv,
+            protocolEnv,
+            specFnEnv,
+            aliasEnv
+        );
+
+        // Phase 2-4 specialized checkers consuming shared TypedProgram
+        var refinementChecker = new RefinementChecker();
+        refinementChecker.checkAll(units, typedProgram);
+        diagnostics.addAll(refinementChecker.getDiagnostics());
+
+        var capabilityChecker = new CapabilityChecker(opts.profile(), opts.trustedAllowlist());
+        capabilityChecker.checkAll(units, typedProgram);
+        diagnostics.addAll(capabilityChecker.getDiagnostics());
+
+        var protocolChecker = new ProtocolChecker();
+        protocolChecker.checkAll(units, typedProgram);
+        diagnostics.addAll(protocolChecker.getDiagnostics());
+
+        var ifcChecker = new IfcPcChecker(opts.privilegedEffects());
+        ifcChecker.checkAll(units, typedProgram);
+        diagnostics.addAll(ifcChecker.getDiagnostics());
+
+        var proofChecker = new ProofChecker(opts.profile(), opts.verifyMode(), opts.smtBackend());
+        proofChecker.checkAll(units, typedProgram);
+        diagnostics.addAll(proofChecker.getDiagnostics());
+
+        this.typedIR = new TypedIR(
+            aliasEnv,
+            protocolEnv,
+            protocolChecker.getAutomata(),
+            specFnEnv,
+            lemmaEnv,
+            boundarySchemaTypes,
+            typedProgram
+        );
     }
-    
+
     private void registerBuiltins() {
         // VALUE-03: All numeric types are value types with structural equality
-        // No primitive/boxed distinction - Int/Long/Bool behave as value types
         typeEnv.put("Int", new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
         typeEnv.put("Long", new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
         typeEnv.put("Bool", new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
@@ -59,36 +151,45 @@ public final class TypeChecker {
         typeEnv.put("Double", new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
         typeEnv.put("String", new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
         typeEnv.put("Unit", new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
-        
+
         // STDLIB-02/03: Option and Result are ordinary enums (value types)
-        // with standard ADT variants
         var optionVariants = List.of(
             new VariantInfo("Some", List.of(new FieldInfo("value", null))),
             new VariantInfo("None", List.of())
         );
         typeEnv.put("Option", new TypeInfo(TypeInfo.Kind.GENERIC_ENUM, optionVariants));
-        
+
         var resultVariants = List.of(
             new VariantInfo("Ok", List.of(new FieldInfo("value", null))),
             new VariantInfo("Err", List.of(new FieldInfo("error", null)))
         );
         typeEnv.put("Result", new TypeInfo(TypeInfo.Kind.GENERIC_ENUM, resultVariants));
-        
+
         // STDLIB-04: List is a value type generic collection
         typeEnv.put("List", new TypeInfo(TypeInfo.Kind.GENERIC_VALUE, List.of("T")));
-        
+
+        // Phase 2-4 built-in types, capabilities, effects, and errors
+        for (String name : List.of(
+            "Secret", "Untrusted", "Validated", "Arena", "OwnedBytes", "Bytes",
+            "Slice", "Task", "MutableList", "Budget", "Pair",
+            "DbRead", "DbWrite", "FsRead", "FsWrite", "Net", "PaymentWrite", "Declassify",
+            "RefinementError", "ValidationError", "TaskError", "ScopeError", "MathInt"
+        )) {
+            typeEnv.put(name, new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
+        }
+
         // Standard error types
         var overflowVariants = List.of(
             new VariantInfo("IntOverflow", List.of()),
             new VariantInfo("LongOverflow", List.of())
         );
         typeEnv.put("OverflowError", new TypeInfo(TypeInfo.Kind.ENUM, overflowVariants));
-        
+
         var rangeVariants = List.of(
             new VariantInfo("OutOfRange", List.of(new FieldInfo("message", new SimpleTypeExpr("String", null))))
         );
         typeEnv.put("RangeError", new TypeInfo(TypeInfo.Kind.ENUM, rangeVariants));
-        
+
         var indexVariants = List.of(
             new VariantInfo("IndexOutOfBounds", List.of(
                 new FieldInfo("index", new SimpleTypeExpr("Int", null)),
@@ -96,13 +197,12 @@ public final class TypeChecker {
             ))
         );
         typeEnv.put("IndexError", new TypeInfo(TypeInfo.Kind.ENUM, indexVariants));
-        
+
         // Register standard library functions
         registerStdlibFunctions();
     }
-    
+
     private void registerStdlibFunctions() {
-        // STDLIB-07: Checked arithmetic operations that return Result
         stdlibFunctions.put("checkedAdd", new StdlibFn(
             List.of("Int", "Int"),
             new GenericTypeExpr("Result", List.of(
@@ -124,80 +224,105 @@ public final class TypeChecker {
                 new SimpleTypeExpr("OverflowError", null)
             ), null)
         ));
-        
-        // STDLIB-08: List.get returns Option (not null)
-        // Note: Method calls on List are handled specially in checkMethodCall
     }
-    
+
     private final Map<String, StdlibFn> stdlibFunctions = new HashMap<>();
-    
+
     public record StdlibFn(List<String> paramTypes, TypeExpr returnType) {}
-    
+
     private void registerDecl(TopLevelDecl decl) {
         switch (decl) {
             case DataDecl data -> {
+                dataEnv.put(data.name(), data);
                 var fields = data.fields().stream()
                     .map(f -> new FieldInfo(f.name(), f.type()))
                     .toList();
                 typeEnv.put(data.name(), new TypeInfo(TypeInfo.Kind.DATA, fields));
             }
             case RecordDecl record -> {
+                recordEnv.put(record.name(), record);
                 var fields = record.params().stream()
                     .map(p -> new FieldInfo(p.name(), p.type()))
                     .toList();
                 typeEnv.put(record.name(), new TypeInfo(TypeInfo.Kind.DATA, fields));
+                if (record.annotations().stream().anyMatch(a -> a.name().equals("boundary_schema"))) {
+                    boundarySchemaTypes.add(record.name());
+                }
             }
             case EnumDecl enumDecl -> {
+                enumEnv.put(enumDecl.name(), enumDecl);
                 var variants = enumDecl.variants().stream()
                     .map(v -> new VariantInfo(v.name(), v.fields().stream()
                         .map(f -> new FieldInfo(f.name(), f.type()))
                         .toList()))
                     .toList();
                 typeEnv.put(enumDecl.name(), new TypeInfo(TypeInfo.Kind.ENUM, variants));
+                if (enumDecl.annotations().stream().anyMatch(a -> a.name().equals("boundary_schema"))) {
+                    boundarySchemaTypes.add(enumDecl.name());
+                }
             }
             case FnDecl fn -> fnEnv.put(fn.name(), fn);
+            case TypeAliasDecl alias -> {
+                aliasEnv.put(alias.name(), alias);
+                typeEnv.put(alias.name(), new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
+            }
+            case ProtocolDecl protocol -> {
+                protocolEnv.put(protocol.name(), protocol);
+                typeEnv.put(protocol.name(), new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
+                if (protocol.initialState() != null && !protocol.initialState().isEmpty()) {
+                    typeEnv.putIfAbsent(protocol.initialState(), new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
+                }
+                for (var st : protocol.states()) {
+                    typeEnv.putIfAbsent(st, new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
+                }
+                for (var fst : protocol.finalStates()) {
+                    typeEnv.putIfAbsent(fst, new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
+                }
+            }
+            case SpecFnDecl specFn -> specFnEnv.put(specFn.name(), specFn);
+            case LemmaDecl lemma -> lemmaEnv.put(lemma.name(), lemma);
         }
     }
-    
+
     private void checkDecl(TopLevelDecl decl) {
         switch (decl) {
             case FnDecl fn -> checkFn(fn);
             case DataDecl data -> checkData(data);
             case RecordDecl record -> checkRecord(record);
             case EnumDecl enumDecl -> checkEnum(enumDecl);
+            case TypeAliasDecl alias -> checkTypeExists(alias.targetType(),
+                alias.typeParams() != null ? Set.copyOf(alias.typeParams()) : Set.of());
+            case ProtocolDecl _ -> {}
+            case SpecFnDecl _ -> {}
+            case LemmaDecl _ -> {}
         }
     }
-    
+
     private void checkRecord(RecordDecl record) {
+        pushScope();
         for (var param : record.params()) {
             checkTypeExists(param.type());
+            addLocal(param.name(), param.type(), false);
         }
+        popScope();
     }
-    
+
     private void checkFn(FnDecl fn) {
         pushScope();
         currentReturnType = fn.returnType();
         currentExpectedType = fn.returnType();
         currentEffects = fn.effects();
-        
-        // Check effect bound (MVP only allows empty)
-        if (!fn.effects().isEmpty()) {
-            diagnostics.add(Diagnostic.error(
-                "NGJ-EFFECT-001",
-                "Non-empty effect bound not supported in MVP: effects(" + String.join(", ", fn.effects()) + ")",
-                fn.span()
-            ));
-        }
-        
-        // Add parameters to scope
+
+        // Add parameters to scope (left-to-right for dependent bounds)
         for (var param : fn.params()) {
+            checkTypeExists(param.type());
             addLocal(param.name(), param.type());
         }
-        
+
         // Check body
         var bodyType = checkBlock(fn.body());
         boolean isUnitReturn = getTypeName(fn.returnType()).equals("Unit");
-        
+
         if (!isUnitReturn) {
             if (fn.body().tailExpr() instanceof HoleExpr) {
                 // Typed hole at function body level is incomplete, not a missing return error
@@ -236,7 +361,7 @@ public final class TypeChecker {
                 ));
             }
         }
-        
+
         popScope();
         currentReturnType = null;
         currentExpectedType = null;
@@ -294,9 +419,12 @@ public final class TypeChecker {
     }
     
     private void checkEnum(EnumDecl enumDecl) {
+        Set<String> inScopeTypeParams = enumDecl.typeParams() != null
+            ? Set.copyOf(enumDecl.typeParams())
+            : Set.of();
         for (var variant : enumDecl.variants()) {
             for (var field : variant.fields()) {
-                checkTypeExists(field.type());
+                checkTypeExists(field.type(), inScopeTypeParams);
             }
         }
     }
@@ -458,6 +586,9 @@ public final class TypeChecker {
             case ReturnStmt ret -> {
                 if (ret.value() != null) {
                     var valueType = checkExprWithExpected(ret.value(), currentReturnType);
+                    if (currentTaskReturnTypes != null && valueType != null) {
+                        currentTaskReturnTypes.add(valueType);
+                    }
                     if (currentReturnType != null && valueType != null && 
                         !isAssignable(currentReturnType, valueType)) {
                         diagnostics.add(Diagnostic.error(
@@ -468,20 +599,50 @@ public final class TypeChecker {
                             new ExpectedActual(valueType.toString())
                         ));
                     }
-                } else if (currentReturnType != null && !getTypeName(currentReturnType).equals("Unit")) {
-                    diagnostics.add(Diagnostic.error(
-                        "NGJ-TYPE-001",
-                        "Return type mismatch: bare 'return;' is only valid in Unit functions",
-                        ret.span(),
-                        new ExpectedActual(currentReturnType.toString()),
-                        new ExpectedActual("Unit")
-                    ));
+                } else {
+                    if (currentTaskReturnTypes != null) {
+                        currentTaskReturnTypes.add(new UnitTypeExpr(ret.span()));
+                    }
+                    if (currentReturnType != null && !getTypeName(currentReturnType).equals("Unit")) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-TYPE-001",
+                            "Return type mismatch: bare 'return;' is only valid in Unit functions",
+                            ret.span(),
+                            new ExpectedActual(currentReturnType.toString()),
+                            new ExpectedActual("Unit")
+                        ));
+                    }
                 }
             }
+            case TupleDestructureStmt destruct -> {
+                var initType = TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(checkExpr(destruct.initializer()));
+                for (int i = 0; i < destruct.names().size(); i++) {
+                    TypeExpr elemType = i < destruct.explicitTypes().size() ? destruct.explicitTypes().get(i) : null;
+                    if (elemType == null && initType instanceof TupleTypeExpr tup && i < tup.elements().size()) {
+                        elemType = tup.elements().get(i);
+                    }
+                    if (elemType != null) {
+                        checkTypeExists(elemType);
+                    }
+                    addLocal(destruct.names().get(i), elemType, false);
+                }
+            }
+            case InvariantStmt inv -> checkExpr(inv.condition());
+            case ProofStmt proof -> checkBlock(proof.body());
+            case AssumeStmt assume -> checkExpr(assume.condition());
         }
     }
     
     private TypeExpr checkExpr(Expr expr) {
+        if (expr == null) return null;
+        TypeExpr resolved = checkExprInternal(expr);
+        if (resolved != null) {
+            exprTypes.put(expr, resolved);
+        }
+        return resolved;
+    }
+
+    private TypeExpr checkExprInternal(Expr expr) {
         return switch (expr) {
             case LiteralExpr lit -> switch (lit.kind()) {
                 case INT -> new SimpleTypeExpr("Int", lit.span());
@@ -497,22 +658,34 @@ public final class TypeChecker {
                 // Record hole context for context retrieval
                 hole.setExpectedType(currentExpectedType != null ? currentExpectedType : currentReturnType);
                 hole.setAllowedEffects(currentEffects != null ? currentEffects : List.of());
-                
-                // Add bindings from current scope
+
+                // Add bindings from current scope with capability_mode
                 for (var scope : scopes) {
                     for (var entry : scope.entrySet()) {
                         if (entry.getValue() != null) {
-                            hole.addBinding(new Binding(entry.getKey(), entry.getValue(), "owned"));
+                            String capMode = capabilityModeOf(entry.getKey(), entry.getValue());
+                            hole.addBinding(new Binding(entry.getKey(), entry.getValue(), capMode));
                         }
                     }
                 }
-                
-                diagnostics.add(Diagnostic.incomplete(
-                    "NGJ-HOLE-001",
-                    "Unresolved hole: ?" + hole.name(),
-                    hole.span()
-                ));
-                
+
+                if (hole.isProofHole()) {
+                    for (var spec : specFnEnv.values()) {
+                        hole.addRelevantSymbol(new RelevantSymbol(
+                            spec.name(), "spec fn " + spec.name() + "(...)", "spec", "sha256:spec"));
+                    }
+                    for (var lemma : lemmaEnv.values()) {
+                        hole.addRelevantSymbol(new RelevantSymbol(
+                            lemma.name(), "lemma " + lemma.name() + "(...)", "lemma", "sha256:lemma"));
+                    }
+                } else {
+                    diagnostics.add(Diagnostic.incomplete(
+                        "NGJ-HOLE-001",
+                        "Unresolved hole: ?" + hole.name(),
+                        hole.span()
+                    ));
+                }
+
                 yield null; // Type unknown
             }
             
@@ -624,7 +797,10 @@ public final class TypeChecker {
                         }
                         var headType = checkExpr(call.args().get(0));
                         var tailType = checkExpr(call.args().get(1));
-                        if (tailType != null && tailType instanceof GenericTypeExpr tailGeneric) {
+                        var normalizedTail = tailType != null
+                            ? TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(tailType)
+                            : null;
+                        if (normalizedTail instanceof GenericTypeExpr tailGeneric) {
                             if (!tailGeneric.name().equals("List")) {
                                 diagnostics.add(Diagnostic.error(
                                     "NGJ-TYPE-024",
@@ -632,6 +808,14 @@ public final class TypeChecker {
                                     call.args().get(1).span()
                                 ));
                             }
+                        } else if (normalizedTail != null
+                            && !getTypeName(normalizedTail).equals("_")
+                            && !getTypeName(normalizedTail).equals("List")) {
+                            diagnostics.add(Diagnostic.error(
+                                "NGJ-TYPE-024",
+                                "Second argument to Cons must be a List",
+                                call.args().get(1).span()
+                            ));
                         }
                         if (headType != null) {
                             yield new GenericTypeExpr("List", List.of(headType), call.span());
@@ -678,7 +862,10 @@ public final class TypeChecker {
                             ));
                         } else {
                             var listType = checkExpr(call.args().get(0));
-                            if (listType instanceof GenericTypeExpr listGeneric && 
+                            var normalizedList = listType != null
+                                ? TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(listType)
+                                : null;
+                            if (normalizedList instanceof GenericTypeExpr listGeneric && 
                                 listGeneric.name().equals("List") && !listGeneric.typeArgs().isEmpty()) {
                                 yield new GenericTypeExpr("Option", 
                                     List.of(listGeneric.typeArgs().get(0)), call.span());
@@ -706,7 +893,10 @@ public final class TypeChecker {
                                     new ExpectedActual(indexType.toString())
                                 ));
                             }
-                            if (listType instanceof GenericTypeExpr listGeneric && 
+                            var normalizedList = listType != null
+                                ? TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(listType)
+                                : null;
+                            if (normalizedList instanceof GenericTypeExpr listGeneric && 
                                 listGeneric.name().equals("List") && !listGeneric.typeArgs().isEmpty()) {
                                 yield new GenericTypeExpr("Option", 
                                     List.of(listGeneric.typeArgs().get(0)), call.span());
@@ -725,7 +915,10 @@ public final class TypeChecker {
                         } else {
                             var optType = checkExpr(call.args().get(0));
                             var defaultType = checkExpr(call.args().get(1));
-                            if (optType instanceof GenericTypeExpr optGeneric && 
+                            var normalizedOpt = optType != null
+                                ? TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(optType)
+                                : null;
+                            if (normalizedOpt instanceof GenericTypeExpr optGeneric && 
                                 optGeneric.name().equals("Option") && !optGeneric.typeArgs().isEmpty()) {
                                 var innerType = optGeneric.typeArgs().get(0);
                                 if (defaultType != null && !isAssignable(innerType, defaultType)) {
@@ -777,7 +970,10 @@ public final class TypeChecker {
                             ));
                         } else {
                             var resType = checkExpr(call.args().get(0));
-                            if (resType instanceof GenericTypeExpr resGeneric && 
+                            var normalizedRes = resType != null
+                                ? TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(resType)
+                                : null;
+                            if (normalizedRes instanceof GenericTypeExpr resGeneric && 
                                 resGeneric.name().equals("Result") && !resGeneric.typeArgs().isEmpty()) {
                                 yield new GenericTypeExpr("Option", 
                                     List.of(resGeneric.typeArgs().get(0)), call.span());
@@ -796,7 +992,10 @@ public final class TypeChecker {
                         } else {
                             var optType = checkExpr(call.args().get(0));
                             var errType = checkExpr(call.args().get(1));
-                            if (optType instanceof GenericTypeExpr optGeneric && 
+                            var normalizedOpt = optType != null
+                                ? TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(optType)
+                                : null;
+                            if (normalizedOpt instanceof GenericTypeExpr optGeneric && 
                                 optGeneric.name().equals("Option") && !optGeneric.typeArgs().isEmpty()) {
                                 if (errType != null) {
                                     yield new GenericTypeExpr("Result", 
@@ -805,6 +1004,40 @@ public final class TypeChecker {
                             }
                         }
                         yield new GenericTypeExpr("Result", List.of(), call.span());
+                    } else if (name.equals("refine")) {
+                        for (var arg : call.args()) checkExpr(arg);
+                        TypeExpr target = !call.typeArgs().isEmpty()
+                            ? call.typeArgs().get(0)
+                            : new SimpleTypeExpr("_", call.span());
+                        yield new GenericTypeExpr("Result",
+                            List.of(target, new SimpleTypeExpr("RefinementError", call.span())),
+                            call.span());
+                    } else if (name.equals("validate") && lookupLocal(name) == null && !fnEnv.containsKey(name)) {
+                        var argType = !call.args().isEmpty() ? checkExpr(call.args().get(0)) : null;
+                        var normalizedArg = argType != null
+                            ? TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(argType)
+                            : null;
+                        TypeExpr inner = normalizedArg instanceof GenericTypeExpr g && g.name().equals("Untrusted") && !g.typeArgs().isEmpty()
+                            ? g.typeArgs().get(0)
+                            : new SimpleTypeExpr("_", call.span());
+                        yield new GenericTypeExpr("Result",
+                            List.of(new GenericTypeExpr("Validated", List.of(inner), call.span()),
+                                new SimpleTypeExpr("ValidationError", call.span())),
+                            call.span());
+                    } else if (name.equals("Validated")) {
+                        var argType = !call.args().isEmpty() ? checkExpr(call.args().get(0)) : null;
+                        yield new GenericTypeExpr("Validated",
+                            List.of(argType != null ? argType : new SimpleTypeExpr("_", call.span())),
+                            call.span());
+                    } else if (name.equals("declassify")) {
+                        var argType = !call.args().isEmpty() ? checkExpr(call.args().get(0)) : null;
+                        var normalizedArg = argType != null
+                            ? TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(argType)
+                            : null;
+                        if (normalizedArg instanceof GenericTypeExpr g && g.name().equals("Secret") && !g.typeArgs().isEmpty()) {
+                            yield g.typeArgs().get(0);
+                        }
+                        yield argType;
                     } else if (fnEnv.containsKey(name)) {
                         var fn = fnEnv.get(name);
                         if (call.args().size() != fn.params().size()) {
@@ -859,29 +1092,7 @@ public final class TypeChecker {
                             if (entry.getValue().kind() == TypeInfo.Kind.ENUM) {
                                 for (var variant : entry.getValue().variants()) {
                                     if (variant.name().equals(name)) {
-                                        var fields = variant.fields();
-                                        if (call.args().size() != fields.size()) {
-                                            diagnostics.add(Diagnostic.error(
-                                                "NGJ-TYPE-014",
-                                                name + " requires " + fields.size() + " arguments",
-                                                call.span()
-                                            ));
-                                        } else {
-                                            for (int i = 0; i < call.args().size(); i++) {
-                                                var expectedFieldType = fields.get(i).type();
-                                                var argType = checkExprWithExpected(call.args().get(i), expectedFieldType);
-                                                if (argType != null && expectedFieldType != null && !isAssignable(expectedFieldType, argType)) {
-                                                    diagnostics.add(Diagnostic.error(
-                                                        "NGJ-TYPE-002",
-                                                        "Type mismatch in field '" + fields.get(i).name() + "' of " + name,
-                                                        call.args().get(i).span(),
-                                                        new ExpectedActual(expectedFieldType.toString()),
-                                                        new ExpectedActual(argType.toString())
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                        yield new SimpleTypeExpr(entry.getKey(), call.span());
+                                        yield checkEnumVariantCall(entry.getKey(), name, variant, call);
                                     }
                                 }
                             }
@@ -889,42 +1100,34 @@ public final class TypeChecker {
                     }
                 } else if (call.callee() instanceof FieldAccessExpr access && access.object() instanceof IdentExpr enumIdent) {
                     var enumName = enumIdent.name();
+                    var resolvedEnumName = getTypeName(new SimpleTypeExpr(enumName, access.span()));
                     var variantName = access.fieldName();
-                    var typeInfo = typeEnv.get(enumName);
+                    var typeInfo = typeEnv.get(resolvedEnumName);
                     if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.ENUM) {
                         for (var variant : typeInfo.variants()) {
                             if (variant.name().equals(variantName)) {
-                                var fields = variant.fields();
-                                if (call.args().size() != fields.size()) {
-                                    diagnostics.add(Diagnostic.error(
-                                        "NGJ-TYPE-014",
-                                        enumName + "." + variantName + " requires " + fields.size() + " arguments",
-                                        call.span()
-                                    ));
-                                } else {
-                                    for (int i = 0; i < call.args().size(); i++) {
-                                        var expectedFieldType = fields.get(i).type();
-                                        var argType = checkExprWithExpected(call.args().get(i), expectedFieldType);
-                                        if (argType != null && expectedFieldType != null && !isAssignable(expectedFieldType, argType)) {
-                                            diagnostics.add(Diagnostic.error(
-                                                "NGJ-TYPE-002",
-                                                "Type mismatch in field '" + fields.get(i).name() + "' of " + enumName + "." + variantName,
-                                                call.args().get(i).span(),
-                                                new ExpectedActual(expectedFieldType.toString()),
-                                                new ExpectedActual(argType.toString())
-                                            ));
-                                        }
-                                    }
-                                }
-                                yield new SimpleTypeExpr(enumName, call.span());
+                                yield checkEnumVariantCall(resolvedEnumName, enumName + "." + variantName, variant, call);
                             }
                         }
                     }
                 }
-                
-                checkExpr(call.callee());
+
+                if (call.callee() instanceof FieldAccessExpr fa) {
+                    yield checkMethodCallReturnType(fa, call);
+                }
+                var resolvedCallee = checkExpr(call.callee());
+                List<TypeExpr> argTypes = new ArrayList<>(call.args().size());
                 for (var arg : call.args()) {
-                    checkExpr(arg);
+                    argTypes.add(checkExpr(arg));
+                }
+                var normalizer = TypeNormalizer.ofAliases(aliasEnv);
+                TypeExpr unwrappedCallee = resolvedCallee != null
+                    ? normalizer.unwrapToCarrier(resolvedCallee)
+                    : null;
+                if (unwrappedCallee instanceof FunctionTypeExpr fnType) {
+                    String calleeLabel = call.callee() instanceof IdentExpr id ? id.name() : call.callee().toString();
+                    validateFunctionCallArgs(calleeLabel, fnType, call, argTypes);
+                    yield normalizer.resolve(fnType.returnType());
                 }
                 yield null;
             }
@@ -932,12 +1135,26 @@ public final class TypeChecker {
             case FieldAccessExpr access -> {
                 var objType = checkExpr(access.object());
                 if (objType != null) {
+                    var normalizer = new TypeNormalizer(aliasEnv, recordEnv, dataEnv, enumEnv);
+                    TypeExpr resolvedField = normalizer.resolveFieldType(objType, access.fieldName());
+                    if (resolvedField != null) {
+                        yield resolvedField;
+                    }
+                    TypeExpr carrier = normalizer.unwrapToCarrier(objType);
+                    if (carrier instanceof TupleTypeExpr) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-TYPE-025",
+                            "Unknown field '" + access.fieldName() + "' on type " + carrier,
+                            access.span()
+                        ));
+                        yield null;
+                    }
                     var typeName = getTypeName(objType);
                     var typeInfo = typeEnv.get(typeName);
                     if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.DATA) {
                         for (var field : typeInfo.fields()) {
                             if (field.name().equals(access.fieldName())) {
-                                yield field.type();
+                                yield normalizer.resolve(field.type());
                             }
                         }
                         diagnostics.add(Diagnostic.error(
@@ -983,14 +1200,66 @@ public final class TypeChecker {
             case WhileExpr whileExpr -> checkWhileExpr(whileExpr);
             
             case LambdaExpr lambda -> checkLambdaExpr(lambda);
+
+            case ScopeExpr scope -> {
+                var bodyType = checkBlock(scope.body());
+                var normalizedBody = bodyType != null
+                    ? TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(bodyType)
+                    : null;
+                if (normalizedBody instanceof GenericTypeExpr g && g.name().equals("Result")
+                    && g.typeArgs().size() >= 2 && getTypeName(g.typeArgs().get(1)).equals("ScopeError")) {
+                    yield bodyType;
+                }
+                yield new GenericTypeExpr("Result",
+                    List.of(bodyType != null ? bodyType : new UnitTypeExpr(scope.span()),
+                        new SimpleTypeExpr("ScopeError", scope.span())),
+                    scope.span());
+            }
+
+            case ForkExpr fork -> {
+                var savedReturn = currentReturnType;
+                var savedTaskReturns = currentTaskReturnTypes;
+                var forkReturns = new ArrayList<TypeExpr>();
+                currentReturnType = null;
+                currentTaskReturnTypes = forkReturns;
+                TypeExpr bodyType;
+                try {
+                    bodyType = checkBlock(fork.body());
+                } finally {
+                    currentReturnType = savedReturn;
+                    currentTaskReturnTypes = savedTaskReturns;
+                }
+                TypeExpr payloadType = bodyType;
+                if ((payloadType == null || (getTypeName(payloadType).equals("Unit") && fork.body().tailExpr() == null))
+                    && !forkReturns.isEmpty()) {
+                    payloadType = forkReturns.get(0);
+                }
+                yield new GenericTypeExpr("Task",
+                    List.of(payloadType != null ? payloadType : new UnitTypeExpr(fork.span())),
+                    fork.span());
+            }
+
+            case ConsumeExpr consume -> checkExpr(consume.target());
+
+            case TupleExpr tuple -> {
+                List<TypeExpr> elemTypes = new ArrayList<>();
+                for (var elem : tuple.elements()) {
+                    var t = checkExpr(elem);
+                    elemTypes.add(t != null ? t : new SimpleTypeExpr("_", elem.span()));
+                }
+                yield new TupleTypeExpr(elemTypes, tuple.span());
+            }
         };
     }
     
     private TypeExpr checkForExpr(ForExpr forExpr) {
         var iterableType = checkExpr(forExpr.iterable());
+        var normalizedIterable = iterableType != null
+            ? TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(iterableType)
+            : null;
         
         TypeExpr elementType = null;
-        if (iterableType instanceof GenericTypeExpr generic && generic.name().equals("List")) {
+        if (normalizedIterable instanceof GenericTypeExpr generic && generic.name().equals("List")) {
             if (!generic.typeArgs().isEmpty()) {
                 elementType = generic.typeArgs().get(0);
             }
@@ -1077,6 +1346,8 @@ public final class TypeChecker {
             case AssignStmt assign -> checkExprForOuterVarCapture(assign.value(), outerVars);
             case LetStmt let -> checkExprForOuterVarCapture(let.initializer(), outerVars);
             case ReturnStmt ret -> { if (ret.value() != null) checkExprForOuterVarCapture(ret.value(), outerVars); }
+            case TupleDestructureStmt td -> checkExprForOuterVarCapture(td.initializer(), outerVars);
+            case InvariantStmt _, ProofStmt _, AssumeStmt _ -> {}
         }
     }
     
@@ -1100,6 +1371,13 @@ public final class TypeChecker {
                 checkExprForOuterVarCapture(whileExpr.condition(), outerVars);
                 checkForOuterVarCapture(whileExpr.body(), outerVars);
             }
+            case ForExpr forExpr -> {
+                checkExprForOuterVarCapture(forExpr.iterable(), outerVars);
+                checkForOuterVarCapture(forExpr.body(), outerVars);
+            }
+            case LambdaExpr lambda -> checkForOuterVarCapture(lambda.body(), outerVars);
+            case ScopeExpr scope -> checkForOuterVarCapture(scope.body(), outerVars);
+            case ForkExpr fork -> checkForOuterVarCapture(fork.body(), outerVars);
             case BinaryExpr binary -> {
                 checkExprForOuterVarCapture(binary.left(), outerVars);
                 checkExprForOuterVarCapture(binary.right(), outerVars);
@@ -1113,13 +1391,19 @@ public final class TypeChecker {
             }
             case PropagateExpr prop -> checkExprForOuterVarCapture(prop.inner(), outerVars);
             case ParenExpr paren -> checkExprForOuterVarCapture(paren.inner(), outerVars);
+            case ConsumeExpr consume -> checkExprForOuterVarCapture(consume.target(), outerVars);
             case FieldAccessExpr access -> checkExprForOuterVarCapture(access.object(), outerVars);
             case ConstructorExpr ctor -> {
                 for (var field : ctor.fields()) {
                     checkExprForOuterVarCapture(field.value(), outerVars);
                 }
             }
-            default -> {}
+            case TupleExpr tuple -> {
+                for (var elem : tuple.elements()) {
+                    checkExprForOuterVarCapture(elem, outerVars);
+                }
+            }
+            case LiteralExpr _, IdentExpr _, HoleExpr _ -> {}
         }
     }
     
@@ -1147,6 +1431,8 @@ public final class TypeChecker {
                 ));
                 if (ret.value() != null) checkExprForPropagate(ret.value(), forSpan);
             }
+            case TupleDestructureStmt td -> checkExprForPropagate(td.initializer(), forSpan);
+            case InvariantStmt _, ProofStmt _, AssumeStmt _ -> {}
         }
     }
     
@@ -1191,17 +1477,25 @@ public final class TypeChecker {
                 }
             }
             case ParenExpr paren -> checkExprForPropagate(paren.inner(), forSpan);
+            case ConsumeExpr consume -> checkExprForPropagate(consume.target(), forSpan);
             case FieldAccessExpr access -> checkExprForPropagate(access.object(), forSpan);
             case ConstructorExpr ctor -> {
                 for (var field : ctor.fields()) {
                     checkExprForPropagate(field.value(), forSpan);
                 }
             }
+            case TupleExpr tuple -> {
+                for (var elem : tuple.elements()) {
+                    checkExprForPropagate(elem, forSpan);
+                }
+            }
+            case ScopeExpr scope -> checkForPropagate(scope.body(), forSpan);
+            case ForkExpr _ -> {} // Fork executes in child task boundary
             case ForExpr nested -> {
                 checkExprForPropagate(nested.iterable(), forSpan);
                 checkForPropagate(nested.body(), forSpan);
             }
-            default -> {}
+            case LiteralExpr _, IdentExpr _, HoleExpr _ -> {}
         }
     }
     
@@ -1332,6 +1626,12 @@ public final class TypeChecker {
     private TypeExpr checkIfExpr(IfExpr ifExpr) {
         var savedExpected = currentExpectedType;
         var condType = checkExprWithExpected(ifExpr.condition(), new SimpleTypeExpr("Bool", ifExpr.condition().span()));
+        var normalizedCond = condType != null
+            ? TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(condType)
+            : null;
+        if (normalizedCond instanceof GenericTypeExpr g && g.name().equals("Validated") && !g.typeArgs().isEmpty()) {
+            condType = g.typeArgs().get(0);
+        }
         if (condType != null && !getTypeName(condType).equals("Bool")) {
             diagnostics.add(Diagnostic.error(
                 "NGJ-TYPE-010",
@@ -1454,9 +1754,12 @@ public final class TypeChecker {
     
     private TypeExpr checkPropagateExpr(PropagateExpr prop) {
         var innerType = checkExpr(prop.inner());
-        
-        if (innerType != null) {
-            var typeName = getTypeName(innerType);
+        var normalizer = TypeNormalizer.ofAliases(aliasEnv);
+        var normalizedInner = innerType != null ? normalizer.unwrapToCarrier(innerType) : null;
+        var normalizedReturn = currentReturnType != null ? normalizer.unwrapToCarrier(currentReturnType) : null;
+
+        if (normalizedInner != null) {
+            var typeName = getTypeName(normalizedInner);
             if (typeName.equals("Option")) {
                 diagnostics.add(Diagnostic.error(
                     "NGJ-TYPE-020",
@@ -1470,15 +1773,15 @@ public final class TypeChecker {
                     prop.span()
                 ));
             }
-            
-            if (innerType instanceof GenericTypeExpr generic && 
-                currentReturnType instanceof GenericTypeExpr returnGeneric) {
-                
+
+            if (normalizedInner instanceof GenericTypeExpr generic &&
+                normalizedReturn instanceof GenericTypeExpr returnGeneric) {
+
                 if (generic.name().equals("Result") && returnGeneric.name().equals("Result")) {
                     if (generic.typeArgs().size() >= 2 && returnGeneric.typeArgs().size() >= 2) {
                         var innerErr = generic.typeArgs().get(1);
                         var returnErr = returnGeneric.typeArgs().get(1);
-                        
+
                         if (!isAssignable(returnErr, innerErr)) {
                             diagnostics.add(Diagnostic.error(
                                 "NGJ-PROP-001",
@@ -1492,11 +1795,11 @@ public final class TypeChecker {
                 }
             }
         }
-        
-        if (innerType instanceof GenericTypeExpr generic && !generic.typeArgs().isEmpty()) {
+
+        if (normalizedInner instanceof GenericTypeExpr generic && !generic.typeArgs().isEmpty()) {
             return generic.typeArgs().get(0);
         }
-        
+
         return null;
     }
     
@@ -1506,58 +1809,244 @@ public final class TypeChecker {
             case LiteralPattern _ -> {}
             case BindingPattern binding -> addLocal(binding.name(), scrutineeType);
             case ConstructorPattern ctor -> {
+                var normalizer = TypeNormalizer.ofAliases(aliasEnv);
+                var carrier = scrutineeType != null ? normalizer.unwrapToCarrier(scrutineeType) : null;
                 var path = ctor.typePath();
-                var shortName = path.contains(".") ? path.substring(path.lastIndexOf('.') + 1) : path;
-                List<TypeExpr> fieldTypes = new ArrayList<>();
-                
-                if (scrutineeType != null) {
-                    var typeName = getTypeName(scrutineeType);
+                int lastDot = path.lastIndexOf('.');
+                var shortName = lastDot >= 0 ? path.substring(lastDot + 1) : path;
+                var qualifier = lastDot >= 0 ? path.substring(0, lastDot) : null;
+                var typeName = carrier != null ? getTypeName(carrier) : "";
+                List<TypeExpr> typeArgs = carrier instanceof GenericTypeExpr gen ? gen.typeArgs() : List.of();
+                List<FieldInfo> resolvedFields = new ArrayList<>();
+
+                // 1. User-defined EnumDecl with generic type-parameter substitution
+                EnumDecl enumDecl = !typeName.isEmpty() ? enumEnv.get(typeName) : null;
+                if (enumDecl == null && qualifier != null) {
+                    var resolvedQual = getTypeName(new SimpleTypeExpr(qualifier, ctor.span()));
+                    enumDecl = enumEnv.get(resolvedQual);
+                }
+                if (enumDecl == null && carrier == null) {
+                    outerEnumSearch:
+                    for (var ed : enumEnv.values()) {
+                        for (var v : ed.variants()) {
+                            if (v.name().equals(shortName)) {
+                                enumDecl = ed;
+                                break outerEnumSearch;
+                            }
+                        }
+                    }
+                }
+                if (enumDecl != null) {
+                    Map<String, TypeExpr> subst = new LinkedHashMap<>();
+                    for (int j = 0; j < Math.min(enumDecl.typeParams().size(), typeArgs.size()); j++) {
+                        subst.put(enumDecl.typeParams().get(j), typeArgs.get(j));
+                    }
+                    for (var variant : enumDecl.variants()) {
+                        if (variant.name().equals(shortName)) {
+                            for (var f : variant.fields()) {
+                                TypeExpr ft = normalizer.resolve(TypeNormalizer.substituteTypeParams(f.type(), subst));
+                                resolvedFields.add(new FieldInfo(f.name(), ft));
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                // 2. User-defined RecordDecl
+                if (resolvedFields.isEmpty()) {
+                    RecordDecl rec = !typeName.isEmpty() ? recordEnv.get(typeName) : recordEnv.get(path);
+                    if (rec == null && qualifier == null) {
+                        rec = recordEnv.get(shortName);
+                        if (rec == null) {
+                            rec = recordEnv.get(getTypeName(new SimpleTypeExpr(shortName, ctor.span())));
+                        }
+                    }
+                    if (rec != null) {
+                        for (var p : rec.params()) {
+                            resolvedFields.add(new FieldInfo(p.name(), normalizer.resolve(p.type())));
+                        }
+                    }
+                }
+
+                // 3. User-defined DataDecl
+                if (resolvedFields.isEmpty()) {
+                    DataDecl data = !typeName.isEmpty() ? dataEnv.get(typeName) : dataEnv.get(path);
+                    if (data == null && qualifier == null) {
+                        data = dataEnv.get(shortName);
+                        if (data == null) {
+                            data = dataEnv.get(getTypeName(new SimpleTypeExpr(shortName, ctor.span())));
+                        }
+                    }
+                    if (data != null) {
+                        for (var f : data.fields()) {
+                            resolvedFields.add(new FieldInfo(f.name(), normalizer.resolve(f.type())));
+                        }
+                    }
+                }
+
+                // 4. Built-in generic enums (Option<T>, Result<T, E>)
+                if (resolvedFields.isEmpty() && carrier instanceof GenericTypeExpr gen) {
+                    if (gen.name().equals("Option") && shortName.equals("Some") && !gen.typeArgs().isEmpty()) {
+                        Map<String, TypeExpr> subst = Map.of("T", gen.typeArgs().get(0));
+                        resolvedFields.add(new FieldInfo("value",
+                            normalizer.resolve(TypeNormalizer.substituteTypeParams(new SimpleTypeExpr("T", gen.span()), subst))));
+                    } else if (gen.name().equals("Result")) {
+                        if (shortName.equals("Ok") && gen.typeArgs().size() >= 1) {
+                            Map<String, TypeExpr> subst = Map.of("T", gen.typeArgs().get(0));
+                            resolvedFields.add(new FieldInfo("value",
+                                normalizer.resolve(TypeNormalizer.substituteTypeParams(new SimpleTypeExpr("T", gen.span()), subst))));
+                        } else if (shortName.equals("Err") && gen.typeArgs().size() >= 2) {
+                            Map<String, TypeExpr> subst = Map.of("E", gen.typeArgs().get(1));
+                            resolvedFields.add(new FieldInfo("error",
+                                normalizer.resolve(TypeNormalizer.substituteTypeParams(new SimpleTypeExpr("E", gen.span()), subst))));
+                        }
+                    }
+                }
+
+                // 5. Built-in non-generic enums/data registered in typeEnv (e.g., RangeError, IndexError)
+                if (resolvedFields.isEmpty() && !typeName.isEmpty()) {
                     var typeInfo = typeEnv.get(typeName);
                     if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.ENUM) {
                         for (var variant : typeInfo.variants()) {
                             if (variant.name().equals(shortName)) {
-                                for (var f : variant.fields()) {
-                                    fieldTypes.add(f.type());
+                                for (var fi : variant.fields()) {
+                                    resolvedFields.add(new FieldInfo(fi.name(), normalizer.resolve(fi.type())));
                                 }
                                 break;
                             }
                         }
                     } else if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.DATA) {
-                        for (var f : typeInfo.fields()) {
-                            fieldTypes.add(f.type());
-                        }
-                    }
-                    
-                    if (fieldTypes.isEmpty() && scrutineeType instanceof GenericTypeExpr gen) {
-                        if (gen.name().equals("Option") && shortName.equals("Some") && !gen.typeArgs().isEmpty()) {
-                            fieldTypes.add(gen.typeArgs().get(0));
-                        } else if (gen.name().equals("Result")) {
-                            if (shortName.equals("Ok") && gen.typeArgs().size() >= 1) {
-                                fieldTypes.add(gen.typeArgs().get(0));
-                            } else if (shortName.equals("Err") && gen.typeArgs().size() >= 2) {
-                                fieldTypes.add(gen.typeArgs().get(1));
-                            }
+                        for (var fi : typeInfo.fields()) {
+                            resolvedFields.add(new FieldInfo(fi.name(), normalizer.resolve(fi.type())));
                         }
                     }
                 }
-                
+
+                Map<String, TypeExpr> fieldByName = new LinkedHashMap<>();
+                for (var fi : resolvedFields) {
+                    fieldByName.put(fi.name(), fi.type());
+                }
+
                 for (int i = 0; i < ctor.fields().size(); i++) {
                     var field = ctor.fields().get(i);
-                    TypeExpr fieldType = i < fieldTypes.size() ? fieldTypes.get(i) : null;
+                    TypeExpr fieldType = null;
+                    if (field.name() != null && fieldByName.containsKey(field.name())) {
+                        fieldType = fieldByName.get(field.name());
+                    } else if (i < resolvedFields.size()) {
+                        fieldType = resolvedFields.get(i).type();
+                    }
                     if (field.pattern() != null) {
                         bindPatternVars(field.pattern(), fieldType);
-                    } else {
+                    } else if (field.name() != null) {
                         addLocal(field.name(), fieldType);
                     }
                 }
             }
         }
     }
+
+    private TypeExpr checkEnumVariantCall(String enumName, String variantLabel, VariantInfo variant, CallExpr call) {
+        var fields = variant.fields();
+        EnumDecl enumDecl = enumEnv.get(enumName);
+        Set<String> typeParamSet = enumDecl != null && enumDecl.isGeneric()
+            ? new LinkedHashSet<>(enumDecl.typeParams())
+            : Set.of();
+        Map<String, TypeExpr> inferredTypeParams = new LinkedHashMap<>();
+
+        if (call.args().size() != fields.size()) {
+            diagnostics.add(Diagnostic.error(
+                "NGJ-TYPE-014",
+                variantLabel + " requires " + fields.size() + " arguments",
+                call.span()
+            ));
+            for (var arg : call.args()) {
+                checkExpr(arg);
+            }
+        } else {
+            for (int i = 0; i < call.args().size(); i++) {
+                var rawFieldType = fields.get(i).type();
+                var substitutedExpected = !inferredTypeParams.isEmpty()
+                    ? TypeNormalizer.substituteTypeParams(rawFieldType, inferredTypeParams)
+                    : rawFieldType;
+                var expectedForHint = typeParamSet.isEmpty()
+                    ? substitutedExpected
+                    : replaceUnboundTypeParamsWithWildcard(substitutedExpected, typeParamSet, inferredTypeParams);
+                var argType = checkExprWithExpected(call.args().get(i), expectedForHint);
+                if (argType != null && rawFieldType != null && !typeParamSet.isEmpty()) {
+                    inferTypeParamBindings(rawFieldType, argType, typeParamSet, inferredTypeParams);
+                    substitutedExpected = TypeNormalizer.substituteTypeParams(rawFieldType, inferredTypeParams);
+                    expectedForHint = replaceUnboundTypeParamsWithWildcard(substitutedExpected, typeParamSet, inferredTypeParams);
+                }
+                if (argType != null && expectedForHint != null && !isAssignable(expectedForHint, argType)) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-002",
+                        "Type mismatch in field '" + fields.get(i).name() + "' of " + variantLabel,
+                        call.args().get(i).span(),
+                        new ExpectedActual(expectedForHint.toString()),
+                        new ExpectedActual(argType.toString())
+                    ));
+                }
+            }
+        }
+        if (enumDecl != null && enumDecl.isGeneric()) {
+            List<TypeExpr> typeArgs = new ArrayList<>(enumDecl.typeParams().size());
+            for (String tp : enumDecl.typeParams()) {
+                typeArgs.add(inferredTypeParams.getOrDefault(tp, new SimpleTypeExpr("_", call.span())));
+            }
+            return new GenericTypeExpr(enumName, typeArgs, call.span());
+        }
+        return new SimpleTypeExpr(enumName, call.span());
+    }
+
+    private TypeExpr replaceUnboundTypeParamsWithWildcard(
+        TypeExpr type,
+        Set<String> typeParamSet,
+        Map<String, TypeExpr> bound
+    ) {
+        if (type == null || typeParamSet.isEmpty()) return type;
+        Map<String, TypeExpr> subst = new LinkedHashMap<>();
+        for (String tp : typeParamSet) {
+            if (!bound.containsKey(tp)) {
+                subst.put(tp, new SimpleTypeExpr("_", type.span()));
+            }
+        }
+        return subst.isEmpty() ? type : TypeNormalizer.substituteTypeParams(type, subst);
+    }
+
+    private void inferTypeParamBindings(
+        TypeExpr formal,
+        TypeExpr actual,
+        Set<String> typeParamSet,
+        Map<String, TypeExpr> bindings
+    ) {
+        if (formal == null || actual == null) return;
+        var normalizer = TypeNormalizer.ofAliases(aliasEnv);
+        TypeExpr normFormal = normalizer.unwrapToCarrier(formal);
+        TypeExpr normActual = normalizer.unwrapToCarrier(actual);
+        if (normFormal == null || normActual == null) return;
+        if (normFormal instanceof SimpleTypeExpr sf && typeParamSet.contains(sf.name())) {
+            bindings.putIfAbsent(sf.name(), actual);
+        } else if (normFormal instanceof GenericTypeExpr gf && normActual instanceof GenericTypeExpr ga
+            && gf.name().equals(ga.name())) {
+            for (int i = 0; i < Math.min(gf.typeArgs().size(), ga.typeArgs().size()); i++) {
+                inferTypeParamBindings(gf.typeArgs().get(i), ga.typeArgs().get(i), typeParamSet, bindings);
+            }
+        } else if (normFormal instanceof TupleTypeExpr tf && normActual instanceof TupleTypeExpr ta) {
+            for (int i = 0; i < Math.min(tf.elements().size(), ta.elements().size()); i++) {
+                inferTypeParamBindings(tf.elements().get(i), ta.elements().get(i), typeParamSet, bindings);
+            }
+        }
+    }
     
     private void checkTypeExists(TypeExpr type) {
+        checkTypeExists(type, Set.of());
+    }
+
+    private void checkTypeExists(TypeExpr type, Set<String> inScopeTypeParams) {
+        if (type == null) return;
         switch (type) {
             case SimpleTypeExpr simple -> {
-                if (!typeEnv.containsKey(simple.name())) {
+                if (!typeEnv.containsKey(simple.name()) && !inScopeTypeParams.contains(simple.name())) {
                     diagnostics.add(Diagnostic.error(
                         "NGJ-TYPE-004",
                         "Unknown type: " + simple.name(),
@@ -1566,34 +2055,294 @@ public final class TypeChecker {
                 }
             }
             case GenericTypeExpr generic -> {
-                if (!typeEnv.containsKey(generic.name())) {
+                if (!typeEnv.containsKey(generic.name()) && !inScopeTypeParams.contains(generic.name())) {
                     diagnostics.add(Diagnostic.error(
                         "NGJ-TYPE-004",
                         "Unknown type: " + generic.name(),
                         generic.span()
                     ));
                 }
-                for (var arg : generic.typeArgs()) {
-                    checkTypeExists(arg);
+                if (!generic.name().equals("Budget")) {
+                    for (var arg : generic.typeArgs()) {
+                        checkTypeExists(arg, inScopeTypeParams);
+                    }
                 }
             }
             case UnitTypeExpr _ -> {}
+            case CapabilityTypeExpr cap -> checkTypeExists(cap.inner(), inScopeTypeParams);
+            case CaptureSetTypeExpr _ -> {}
+            case RefinedTypeExpr ref -> checkTypeExists(ref.baseType(), inScopeTypeParams);
+            case RangeTypeExpr range -> checkTypeExists(range.baseType(), inScopeTypeParams);
+            case FunctionTypeExpr fnType -> {
+                for (var p : fnType.paramTypes()) checkTypeExists(p, inScopeTypeParams);
+                checkTypeExists(fnType.returnType(), inScopeTypeParams);
+            }
+            case TupleTypeExpr tuple -> {
+                for (var elem : tuple.elements()) checkTypeExists(elem, inScopeTypeParams);
+            }
         }
     }
-    
+
+    private TypeExpr checkMethodCallReturnType(FieldAccessExpr fa, CallExpr call) {
+        String method = fa.fieldName();
+        TypeExpr objType = checkExpr(fa.object());
+        List<TypeExpr> argTypes = new ArrayList<>(call.args().size());
+        for (var arg : call.args()) {
+            argTypes.add(checkExpr(arg));
+        }
+        var normalizer = TypeNormalizer.ofAliases(aliasEnv);
+        TypeExpr resolvedObjType = objType != null ? normalizer.unwrapToCarrier(objType) : null;
+        String objTypeName = resolvedObjType != null ? getTypeName(resolvedObjType) : "";
+        String staticTarget = fa.object() instanceof IdentExpr id ? id.name() : "";
+
+        if (staticTarget.equals("Arena")) {
+            if (method.equals("new")) return new SimpleTypeExpr("Arena", call.span());
+            if (method.equals("close")) return new UnitTypeExpr(call.span());
+        }
+        if (staticTarget.equals("Budget")) {
+            if (method.equals("split")) {
+                TypeExpr firstArgType = !argTypes.isEmpty() && argTypes.get(0) != null
+                    ? normalizer.unwrapToCarrier(argTypes.get(0)) : null;
+                TypeExpr bType = firstArgType != null ? firstArgType : new SimpleTypeExpr("Budget", call.span());
+                return new GenericTypeExpr("Pair", List.of(bType, bType), call.span());
+            }
+            if (method.equals("spend")) {
+                TypeExpr firstArgType = !argTypes.isEmpty() && argTypes.get(0) != null
+                    ? normalizer.unwrapToCarrier(argTypes.get(0)) : null;
+                return firstArgType != null ? firstArgType : new SimpleTypeExpr("Budget", call.span());
+            }
+            if (method.equals("mint")) {
+                TypeExpr kind = !call.typeArgs().isEmpty() ? call.typeArgs().get(0) : new SimpleTypeExpr("_", call.span());
+                return new GenericTypeExpr("Budget", List.of(kind), call.span());
+            }
+        }
+        if (staticTarget.equals("Secret") && method.equals("map") && argTypes.size() >= 2) {
+            TypeExpr fnType = argTypes.get(1);
+            return new GenericTypeExpr("Secret",
+                List.of(fnType != null ? fnType : new SimpleTypeExpr("_", call.span())),
+                call.span());
+        }
+        if (staticTarget.equals("Secret") && method.equals("expose") && !argTypes.isEmpty()) {
+            TypeExpr secType = argTypes.get(0) != null ? normalizer.unwrapToCarrier(argTypes.get(0)) : null;
+            if (secType instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()) {
+                return g.typeArgs().get(0);
+            }
+        }
+        if (staticTarget.equals("List") && method.equals("map") && argTypes.size() >= 2) {
+            TypeExpr fnType = argTypes.get(1);
+            return new GenericTypeExpr("List",
+                List.of(fnType != null ? fnType : new SimpleTypeExpr("_", call.span())),
+                call.span());
+        }
+        if (staticTarget.equals("List") && method.equals("filter") && !argTypes.isEmpty()) {
+            return argTypes.get(0);
+        }
+        if (protocolEnv.containsKey(staticTarget)) {
+            var proto = protocolEnv.get(staticTarget);
+            String knownFromState = null;
+            if (!argTypes.isEmpty() && argTypes.get(0) != null) {
+                TypeExpr argType = normalizer.unwrapToCarrier(argTypes.get(0));
+                if (argType instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()
+                    && g.typeArgs().get(0) instanceof SimpleTypeExpr st) {
+                    knownFromState = st.name();
+                }
+            }
+            ProtocolDecl.Transition matched = null;
+            for (var t : proto.transitions()) {
+                if (!t.name().equals(method)) continue;
+                if (knownFromState != null && t.fromState().equals(knownFromState)) {
+                    matched = t;
+                    break;
+                }
+                if (matched == null) {
+                    matched = t;
+                }
+            }
+            if (matched != null) {
+                return new GenericTypeExpr(staticTarget,
+                    List.of(new SimpleTypeExpr(matched.toState(), call.span())),
+                    call.span());
+            }
+            return new SimpleTypeExpr(staticTarget, call.span());
+        }
+        if (protocolEnv.containsKey(objTypeName)) {
+            var proto = protocolEnv.get(objTypeName);
+            for (var t : proto.transitions()) {
+                if (t.name().equals(method)) {
+                    return new GenericTypeExpr(objTypeName,
+                        List.of(new SimpleTypeExpr(t.toState(), call.span())),
+                        call.span());
+                }
+            }
+            return new SimpleTypeExpr(objTypeName, call.span());
+        }
+        if (objType != null && resolvedObjType instanceof TupleTypeExpr) {
+            TypeExpr tupField = new TypeNormalizer(aliasEnv, recordEnv, dataEnv, enumEnv)
+                .resolveFieldType(objType, method);
+            if (tupField != null) {
+                exprTypes.put(fa, tupField);
+                TypeExpr unwrappedField = normalizer.unwrapToCarrier(tupField);
+                if (unwrappedField instanceof FunctionTypeExpr fnType) {
+                    validateFunctionCallArgs("Tuple." + method, fnType, call, argTypes);
+                    return normalizer.resolve(fnType.returnType());
+                }
+                return null;
+            }
+        }
+        if (objType != null && !objTypeName.isEmpty()) {
+            var typeInfo = typeEnv.get(objTypeName);
+            if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.DATA) {
+                for (var field : typeInfo.fields()) {
+                    if (field.name().equals(method)) {
+                        TypeExpr resolvedField = normalizer.resolve(field.type());
+                        exprTypes.put(fa, resolvedField != null ? resolvedField : field.type());
+                        TypeExpr unwrappedField = normalizer.unwrapToCarrier(field.type());
+                        if (unwrappedField instanceof FunctionTypeExpr fnType) {
+                            validateFunctionCallArgs(objTypeName + "." + method, fnType, call, argTypes);
+                            return normalizer.resolve(fnType.returnType());
+                        }
+                        return null;
+                    }
+                }
+            }
+        }
+        if (method.equals("len") || method.equals("remaining") || method.equals("toLong")) {
+            return new SimpleTypeExpr("Long", call.span());
+        }
+        if (method.equals("toInt")) {
+            return new SimpleTypeExpr("Int", call.span());
+        }
+        if (method.equals("asBytes") || method.equals("slice") || method.equals("sliceExact")) {
+            if (fa.object() instanceof IdentExpr id) {
+                return new GenericTypeExpr("Bytes",
+                    List.of(new CaptureSetTypeExpr(List.of(id.name()), call.span())),
+                    call.span());
+            }
+            return new SimpleTypeExpr("Bytes", call.span());
+        }
+        if (method.equals("join") && resolvedObjType instanceof GenericTypeExpr g && g.name().equals("Task")
+            && !g.typeArgs().isEmpty()) {
+            return new GenericTypeExpr("Result",
+                List.of(g.typeArgs().get(0), new SimpleTypeExpr("TaskError", call.span())),
+                call.span());
+        }
+        if (method.equals("spend") && objTypeName.equals("Budget")) {
+            return resolvedObjType;
+        }
+        if (method.equals("split") && objTypeName.equals("Budget")) {
+            return new GenericTypeExpr("Pair", List.of(resolvedObjType, resolvedObjType), call.span());
+        }
+        if (objType != null && !objTypeName.isEmpty()) {
+            var typeInfo = typeEnv.get(objTypeName);
+            if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.DATA) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-TYPE-025",
+                    "Unknown field '" + method + "' on type " + objTypeName,
+                    fa.span()
+                ));
+            }
+        }
+        return null;
+    }
+
+    private void validateFunctionCallArgs(
+        String calleeLabel,
+        FunctionTypeExpr fnType,
+        CallExpr call,
+        List<TypeExpr> argTypes
+    ) {
+        if (call.args().size() != fnType.paramTypes().size()) {
+            diagnostics.add(Diagnostic.error(
+                "NGJ-TYPE-014",
+                calleeLabel + " requires " + fnType.paramTypes().size() + " arguments",
+                call.span()
+            ));
+            return;
+        }
+        var normalizer = TypeNormalizer.ofAliases(aliasEnv);
+        for (int i = 0; i < call.args().size(); i++) {
+            var expectedParamType = fnType.paramTypes().get(i);
+            var argExpr = call.args().get(i);
+            var argType = i < argTypes.size() ? argTypes.get(i) : null;
+            if (argExpr instanceof LambdaExpr lambda && expectedParamType != null
+                && normalizer.unwrapToCarrier(expectedParamType) instanceof FunctionTypeExpr expectedFn) {
+                if (lambda.params().size() != expectedFn.paramTypes().size()
+                    || (argType != null && expectedFn.returnType() != null && !isAssignable(expectedFn.returnType(), argType))) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-002",
+                        "Type mismatch in argument " + (i + 1) + " of " + calleeLabel,
+                        argExpr.span(),
+                        new ExpectedActual(expectedParamType.toString()),
+                        new ExpectedActual(argType != null ? argType.toString() : "Function")
+                    ));
+                }
+                continue;
+            }
+            if (argType != null && expectedParamType != null && !isAssignable(expectedParamType, argType)) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-TYPE-002",
+                    "Type mismatch in argument " + (i + 1) + " of " + calleeLabel,
+                    argExpr.span(),
+                    new ExpectedActual(expectedParamType.toString()),
+                    new ExpectedActual(argType.toString())
+                ));
+            }
+        }
+    }
+
+    private TypeExpr unwrapAndExpand(TypeExpr type, Set<String> visiting) {
+        if (type == null) return null;
+        return TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(type);
+    }
+
     private boolean isAssignable(TypeExpr target, TypeExpr source) {
         if (target == null || source == null) return true;
-        
-        var targetName = getTypeName(target);
-        var sourceName = getTypeName(source);
-        
+
+        var expTarget = unwrapAndExpand(target, new HashSet<>());
+        var expSource = unwrapAndExpand(source, new HashSet<>());
+
+        var targetName = getTypeName(expTarget);
+        var sourceName = getTypeName(expSource);
+
         // Wildcard type `_` matches anything
         if (targetName.equals("_") || sourceName.equals("_")) {
             return true;
         }
-        
+
+        if (expTarget instanceof TupleTypeExpr t1 && expSource instanceof TupleTypeExpr t2) {
+            if (t1.elements().size() != t2.elements().size()) return false;
+            for (int i = 0; i < t1.elements().size(); i++) {
+                if (!isAssignable(t1.elements().get(i), t2.elements().get(i))) return false;
+            }
+            return true;
+        }
+
+        if (expTarget instanceof FunctionTypeExpr targetFn && expSource instanceof FunctionTypeExpr sourceFn) {
+            if (targetFn.paramTypes().size() != sourceFn.paramTypes().size()) {
+                return false;
+            }
+            for (int i = 0; i < targetFn.paramTypes().size(); i++) {
+                if (!isAssignable(sourceFn.paramTypes().get(i), targetFn.paramTypes().get(i))) {
+                    return false;
+                }
+            }
+            if (!isAssignable(targetFn.returnType(), sourceFn.returnType())) {
+                return false;
+            }
+            Set<String> allowedEffects = new HashSet<>(targetFn.effects());
+            for (String eff : sourceFn.effects()) {
+                if (!allowedEffects.contains(eff)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         if (targetName.equals(sourceName)) {
-            if (target instanceof GenericTypeExpr targetGen && source instanceof GenericTypeExpr sourceGen) {
+            if (targetName.equals("Bytes") && (expTarget instanceof SimpleTypeExpr || expSource instanceof SimpleTypeExpr)) {
+                return true;
+            }
+            if (expTarget instanceof GenericTypeExpr targetGen && expSource instanceof GenericTypeExpr sourceGen) {
                 if (targetGen.typeArgs().size() != sourceGen.typeArgs().size()) return false;
                 for (int i = 0; i < targetGen.typeArgs().size(); i++) {
                     if (!isAssignable(targetGen.typeArgs().get(i), sourceGen.typeArgs().get(i))) {
@@ -1603,16 +2352,33 @@ public final class TypeChecker {
             }
             return true;
         }
-        
+
         return false;
     }
-    
+
     private String getTypeName(TypeExpr type) {
-        return switch (type) {
+        if (type == null) return "";
+        TypeExpr carrier = TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(type);
+        if (carrier == null) return "";
+        return switch (carrier) {
             case SimpleTypeExpr simple -> simple.name();
             case GenericTypeExpr generic -> generic.name();
             case UnitTypeExpr _ -> "Unit";
+            case CaptureSetTypeExpr _ -> "caps";
+            case FunctionTypeExpr _ -> "Function";
+            case TupleTypeExpr _ -> "Tuple";
+            case CapabilityTypeExpr _, RefinedTypeExpr _, RangeTypeExpr _ -> "";
         };
+    }
+
+    private String capabilityModeOf(String name, TypeExpr type) {
+        if (type instanceof CapabilityTypeExpr cap) {
+            return cap.mode() == CapabilityTypeExpr.CapabilityMode.READ ? "read" : "update";
+        }
+        if (isMutable(name)) {
+            return "update";
+        }
+        return "owned";
     }
     
     private void pushScope() {

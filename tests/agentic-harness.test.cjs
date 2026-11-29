@@ -853,4 +853,107 @@ test('Agent prompts, rules, SKILL.md, and AGENTS.md (<= 90 lines) encode hardene
   assert.match(agentsMd, /NOT RUN/);
   const lineCount = agentsMd.trimEnd().split(/\r?\n/).length;
   assert.ok(lineCount <= 90, `AGENTS.md must stay <= 90 lines (got ${lineCount})`);
+
+  // Proposal A prompt contracts: scopeLimits, Cross-Pass Sweep, 8-axis adversarial soundness matrix
+  const reviewerMd = read('.agents/agents/ship-reviewer.md');
+  assert.match(reviewerMd, /8-Axis Compiler Soundness/i);
+  assert.match(reviewerMd, /Cross-Pass Sweep/i);
+  assert.match(oracleAuthorMd, /Adversarial Soundness Matrix/i);
+  assert.match(architectMd, /scopeLimits/i);
+  assert.match(architectMd, /TypeNormalizer/);
+  assert.match(skillMd, /Cross-Pass Sweep/i);
+  assert.match(skillMd, /clear-sweep/);
+});
+
+test('Proposal A: ship.config.json scopeLimits/soundnessSweep and state.mjs 2-strikes in-loop circuit breaker work end-to-end', async () => {
+  const stateMod = await import('../.agents/skills/ship/scripts/state.mjs');
+  const cfg = stateMod.loadShipConfig(REPO_ROOT);
+
+  assert.equal(cfg.scopeLimits.recommendedMaxProductionLines, 3000);
+  assert.equal(cfg.scopeLimits.recommendedMaxAnalysisPasses, 2);
+  assert.equal(cfg.scopeLimits.enforceSplitProposalInS2, true);
+  assert.equal(cfg.codexReview.requireCrossPassSweep, true);
+  assert.equal(cfg.codexReview.requireLocalReviewerBeforePush, true);
+  assert.equal(cfg.codexReview.twoStrikesCircuitBreaker, true);
+  assert.ok(cfg.codexReview.findingCategories.includes('type-alias'));
+  assert.ok(cfg.codexReview.findingCategories.includes('composite-value'));
+  assert.ok(cfg.codexReview.findingCategories.includes('eval-order'));
+
+  const tmp = makeTempDir('ngj-sweep-state-');
+  const statePath = path.join(tmp, '.ship', 'runs', 'feat_sweep.json');
+  const stateCli = path.join(REPO_ROOT, '.agents', 'skills', 'ship', 'scripts', 'state.mjs');
+  try {
+    stateMod.initRun(statePath, 'Test 2-strikes circuit breaker', { cwd: REPO_ROOT });
+    const first = stateMod.recordFinding(statePath, 'type-alias', 'first alias miss');
+    assert.equal(first.runOccurrences, 1);
+    assert.equal(first.triggerCrossPassSweep, false);
+    assert.equal(stateMod.loadState(statePath).requiredCrossPassSweep, null);
+
+    const second = stateMod.recordFinding(statePath, 'type-alias', 'second alias miss');
+    assert.equal(second.runOccurrences, 2);
+    assert.equal(second.triggerCrossPassSweep, true);
+    assert.equal(stateMod.loadState(statePath).requiredCrossPassSweep.patternId, 'type-alias');
+
+    const { stdout: summaryOut } = await execFileAsync(
+      process.execPath,
+      [stateCli, 'finding-summary'],
+      { cwd: REPO_ROOT, env: { ...process.env, NGJ_SHIP_STATE_FILE: statePath } },
+    );
+    const summary = JSON.parse(summaryOut);
+    assert.equal(summary.totalInRun, 2);
+    assert.equal(summary.counts['type-alias'], 2);
+    assert.equal(summary.repeatedCategories[0].patternId, 'type-alias');
+
+    const { stdout: clearedOut } = await execFileAsync(
+      process.execPath,
+      [stateCli, 'clear-sweep', 'Audited all 6 checkers via TypeNormalizer'],
+      { cwd: REPO_ROOT, env: { ...process.env, NGJ_SHIP_STATE_FILE: statePath } },
+    );
+    const cleared = JSON.parse(clearedOut);
+    assert.equal(cleared.requiredCrossPassSweep, null);
+    assert.equal(cleared.completedSweeps.length, 1);
+    assert.equal(cleared.completedSweeps[0].patternId, 'type-alias');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Guards 10 & 11 block non-exhaustive AST switches with default and duplicate resolveTypeAlias outside TypeNormalizer', async () => {
+  const { runGuards } = await import('../scripts/guards/run-all-guards.mjs');
+  const tmp = makeTempDir('ngj-guard10-11-');
+  try {
+    const write = (rel, content) => {
+      const full = path.join(tmp, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+    };
+
+    write(
+      'compiler/src/main/java/ngj/typechecker/LeakyChecker.java',
+      [
+        'package ngj.typechecker;',
+        'class LeakyChecker {',
+        '  private TypeExpr resolveTypeAlias(TypeExpr t) { return t; }',
+        '  void walk(Statement s) {',
+        '    switch (s) {',
+        '      case ValStmt v -> {}',
+        '      case LetStmt l -> {}',
+        '      case VarStmt vr -> {}',
+        '      case AssignStmt a -> {}',
+        '      case ReturnStmt r -> {}',
+        '      default -> {}',
+        '    }',
+        '  }',
+        '}',
+      ].join('\n'),
+    );
+
+    const report = runGuards(tmp, { changedOnly: false });
+    assert.equal(report.passed, false);
+    const ids = new Set(report.violations.map((v) => v.ruleId));
+    assert.ok(ids.has('no-non-exhaustive-ast-switch'), `Expected Guard 10 violation, got: ${Array.from(ids).join(', ')}`);
+    assert.ok(ids.has('no-duplicate-type-alias-resolver'), `Expected Guard 11 violation, got: ${Array.from(ids).join(', ')}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
