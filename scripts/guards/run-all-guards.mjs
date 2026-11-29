@@ -60,6 +60,109 @@ const READ_ONLY_SUBAGENTS = new Set([
 const ALLOWED_SUBAGENT_MODELS = new Set(["inherit", "flash", "pro"]);
 const ALLOWED_COMMAND_POLICIES = new Set(["off", "auto", "eager", "sandbox"]);
 
+// Guard 10 (exhaustive sealed AST switches): forbid `default ->` on broad AST traversal switches.
+const SEALED_EXPR_NODES = new Set([
+  "LiteralExpr", "IdentExpr", "HoleExpr", "BinaryExpr", "UnaryExpr",
+  "CallExpr", "FieldAccessExpr", "ConstructorExpr", "IfExpr",
+  "MatchExpr", "BlockExpr", "PropagateExpr", "ParenExpr",
+  "ForExpr", "WhileExpr", "LambdaExpr",
+  "ScopeExpr", "ForkExpr", "ConsumeExpr", "TupleExpr",
+]);
+
+const SEALED_STMT_NODES = new Set([
+  "ValStmt", "VarStmt", "AssignStmt", "ExprStmt", "LetStmt", "ReturnStmt",
+  "TupleDestructureStmt", "InvariantStmt", "ProofStmt", "AssumeStmt",
+]);
+
+const SEALED_TYPE_EXPR_NODES = new Set([
+  "SimpleTypeExpr", "GenericTypeExpr", "UnitTypeExpr",
+  "CapabilityTypeExpr", "CaptureSetTypeExpr", "RefinedTypeExpr",
+  "RangeTypeExpr", "FunctionTypeExpr", "TupleTypeExpr",
+]);
+
+function stripJavaLineNoise(line) {
+  let out = "";
+  let inStr = false;
+  let inChar = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    const next = line[i + 1];
+    if (!inStr && !inChar && ch === "/" && next === "/") break;
+    if (!inChar && ch === '"' && line[i - 1] !== "\\") {
+      inStr = !inStr;
+      out += " ";
+      continue;
+    }
+    if (!inStr && ch === "'" && line[i - 1] !== "\\") {
+      inChar = !inChar;
+      out += " ";
+      continue;
+    }
+    out += (inStr || inChar) ? " " : ch;
+  }
+  return out;
+}
+
+function findNonExhaustiveAstSwitches(content) {
+  const rawLines = content.replace(/\r\n/g, "\n").split("\n");
+  const cleanLines = rawLines.map(stripJavaLineNoise);
+  const hits = [];
+
+  for (let i = 0; i < cleanLines.length; i++) {
+    if (!/\bswitch\s*\(/.test(cleanLines[i])) continue;
+    let depth = 0;
+    let started = false;
+    const exprCases = new Set();
+    const stmtCases = new Set();
+    const typeCases = new Set();
+    let defaultLine = null;
+
+    for (let j = i; j < cleanLines.length; j++) {
+      const line = cleanLines[j];
+      if (started && depth === 1) {
+        for (const m of line.matchAll(/\bcase\s+([A-Z][A-Za-z0-9_]*)\b/g)) {
+          const name = m[1];
+          if (SEALED_EXPR_NODES.has(name)) exprCases.add(name);
+          if (SEALED_STMT_NODES.has(name)) stmtCases.add(name);
+          if (SEALED_TYPE_EXPR_NODES.has(name)) typeCases.add(name);
+        }
+        // Also capture comma-separated multi-patterns on the same case arm: `case Foo _, Bar _ ->`
+        if (/^\s*case\b/.test(line)) {
+          for (const m of line.matchAll(/,\s*([A-Z][A-Za-z0-9_]*)\b/g)) {
+            const name = m[1];
+            if (SEALED_EXPR_NODES.has(name)) exprCases.add(name);
+            if (SEALED_STMT_NODES.has(name)) stmtCases.add(name);
+            if (SEALED_TYPE_EXPR_NODES.has(name)) typeCases.add(name);
+          }
+        }
+        if (/^\s*(?:case\s+null\s*,\s*)?default\s*(?:->|:)/.test(line)) {
+          defaultLine = j + 1;
+        }
+      }
+      for (const ch of line) {
+        if (ch === "{") {
+          depth += 1;
+          started = true;
+        } else if (ch === "}") {
+          depth -= 1;
+        }
+      }
+      if (started && depth <= 0) break;
+    }
+
+    if (defaultLine !== null) {
+      if (exprCases.size >= 10) {
+        hits.push({ line: defaultLine, kind: "Expr", matchedCount: exprCases.size, totalCount: SEALED_EXPR_NODES.size });
+      } else if (stmtCases.size >= 5) {
+        hits.push({ line: defaultLine, kind: "Statement", matchedCount: stmtCases.size, totalCount: SEALED_STMT_NODES.size });
+      } else if (typeCases.size >= 5) {
+        hits.push({ line: defaultLine, kind: "TypeExpr", matchedCount: typeCases.size, totalCount: SEALED_TYPE_EXPR_NODES.size });
+      }
+    }
+  }
+  return hits;
+}
+
 function stripYamlQuotes(raw) {
   const s = String(raw || "").trim();
   if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
@@ -435,6 +538,43 @@ export function runGuards(repoRoot, options = {}) {
           "Add behavioral contract assertions derived strictly from the specification so the oracle cannot trivially pass.",
         );
       }
+    }
+
+    // Guard 10: forbid `default ->` catch-alls on broad sealed AST traversal switches
+    if (
+      rel.endsWith(".java") &&
+      (rel.startsWith("compiler/src/main/java/ngj/typechecker/") ||
+        rel === "compiler/src/main/java/ngj/Compiler.java" ||
+        rel === "compiler/src/main/java/ngj/codegen/Java25CodeGenerator.java")
+    ) {
+      for (const hit of findNonExhaustiveAstSwitches(content)) {
+        addViolation(
+          "no-non-exhaustive-ast-switch",
+          rel,
+          hit.line,
+          `Non-exhaustive '${hit.kind}' switch uses 'default' catch-all (${hit.matchedCount}/${hit.totalCount} variants matched)`,
+          `Remove 'default' and enumerate all permitted ${hit.kind} subtypes explicitly so javac enforces exhaustiveness when new AST nodes are added.`,
+        );
+      }
+    }
+
+    // Guard 11: forbid duplicating private type-alias resolvers outside TypeNormalizer
+    if (
+      rel.startsWith("compiler/src/main/java/ngj/") &&
+      rel.endsWith(".java") &&
+      rel !== "compiler/src/main/java/ngj/typechecker/TypeNormalizer.java"
+    ) {
+      lines.forEach((lineText, idx) => {
+        if (/\bprivate\s+TypeExpr\s+resolve(?:Type)?Alias\s*\(/.test(lineText)) {
+          addViolation(
+            "no-duplicate-type-alias-resolver",
+            rel,
+            idx + 1,
+            "Duplicate private type-alias resolver method found outside TypeNormalizer.java",
+            "Delegate type-alias normalization and parameter substitution to shared ngj.typechecker.TypeNormalizer / TypedProgram instead of copying resolveTypeAlias.",
+          );
+        }
+      });
     }
   }
 

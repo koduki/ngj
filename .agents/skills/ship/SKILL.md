@@ -69,14 +69,14 @@ Goal: Walk down each unresolved branch of the design tree **one question at a ti
 ---
 
 ### `S2_CONTRACT_LOCK` — Spec, Contract & THE Single Human Gate
-1. For multi-phase, architectural, bytecode, or security-sensitive changes, consult `invoke_subagent` (`TypeName: "ship-architect"`, `Model: "pro"`, `Workspace: "inherit"`, read-only) to validate spec/boundary alignment and partition disjoint Wave 1/Wave 2 file ownership.
+1. For multi-phase, architectural, bytecode, or security-sensitive changes, consult `invoke_subagent` (`TypeName: "ship-architect"`, `Model: "pro"`, `Workspace: "inherit"`, read-only) to validate spec/boundary alignment, check `.agents/ship.config.json` `scopeLimits` (`recommendedMaxProductionLines: 3000`, `recommendedMaxAnalysisPasses: 2`), and partition disjoint Wave 1/Wave 2 file ownership. When planned scope exceeds `scopeLimits`, present a dependency-ordered vertical PR slice plan in the Contract Approval Card so the human can approve splitting before locking a monolithic PR.
 2. Author/update the feature contract bundle under `docs/specs/<slug>/`:
    - `docs/specs/<slug>/spec.md`: Goals, Non-Goals, Public Contracts/Interfaces (written unambiguously enough for an independent Clean-Room Oracle Author to write E2E tests without seeing implementation code), Compiler Layer/Ownership Plan, Delivery Target (`merge-only` or `release-tag`), Explicit Protected Path Unlocks (if any), and Rollback Plan.
    - `docs/specs/<slug>/acceptance.json`: Default-FAIL criteria list (`AC-1`, `AC-2`, ..., all `"passed": false` initially, noting which criteria are automated Java/Node/Python oracles vs JDK 28 EA / container CI gates).
 3. Set gate to `WAITING_HUMAN` and present a concise **Contract Approval Card** summarizing:
    - Spec & Acceptance paths
    - Clean-Room Oracle E2E test plan (target oracle test file paths)
-   - Target implementation modules & planned concurrency
+   - Target implementation modules, planned concurrency, & PR slice plan if exceeding `scopeLimits`
    - Delivery target (`merge-only` vs `release-tag`)
    - Any protected files requested for `allowedProtectedPaths` (default: none; `.env` and `.keystore` are NEVER unlockable)
 4. **STOP and wait for explicit human approval.**
@@ -133,8 +133,8 @@ Execution sequence:
      5. `verification.gradle` (`NGJ_BUILD_JDK_VERSION=25 ./gradlew test`, including `*OracleTest.java`, when JDK 25 is available locally)
    - If verification fails: call `state.mjs record-retry impl`. If exceeded (>2) -> `state.mjs escalate` and stop. Otherwise route ONLY the compressed failure items back to the responsible `ship-implementer` worker (`send_message`) and re-verify serially.
 3. **Pre-PR Adversarial Review (Once After `ship-verifier` Passes, Before PR Creation in `S5`)**:
-   - Invoke the read-only reviewer (`TypeName: "ship-reviewer"`, `Model: "pro"`, `Workspace: "inherit"`) once against `git diff main...HEAD` to audit for P0/P1 Valhalla bytecode, type/effect soundness, diagnostic/CLI contract, determinism, and harness boundary regressions before opening the PR.
-   - If `ship-reviewer` reports verified P0/P1 findings, fix them (via `ship-implementer` or Micro-Fix Policy below) and re-verify serially with `ship-verifier`.
+   - Invoke the read-only reviewer (`TypeName: "ship-reviewer"`, `Model: "pro"`, `Workspace: "inherit"`) once against `git diff main...HEAD` to audit for P0/P1 Valhalla bytecode, 8-axis compiler soundness, diagnostic/CLI contract, determinism, and harness boundary regressions before opening the PR.
+   - If `ship-reviewer` reports verified P0/P1 findings, fix them across all peer passes (via `ship-implementer` or Micro-Fix Policy below) and re-verify serially with `ship-verifier`.
 4. Update `acceptance.json` (`passed: true` ONLY for criteria proven by passing locked oracle test evidence; keep unrun JDK 28 EA / container gates `NOT RUN`).
 5. Transition via `state.mjs transition S5_PR_CI_HEAL_LOOP --oracle-passed` (or `S4_LOCAL_CODEX_REVIEW --oracle-passed` on PC local with `codex` CLI).
 
@@ -158,9 +158,11 @@ Execution sequence:
    - **`nextAction === "heal_ci"`**:
      - Call `state.mjs record-retry ci`. If exceeded (>2) -> `state.mjs escalate` and stop.
      - Read ONLY `failureReports[].triage` (LogSage compressed JSON). Fix production code (via `ship-implementer` or Micro-Fix Policy if single-file `< 50` lines) without modifying locked contracts/oracles/guards or weakening tests, verify serially via `ship-verifier`, commit, push, and re-run `wait-pr-gates.mjs`.
-   - **`nextAction === "fix_codex_findings"`** (KDD'26 cross-model discipline):
+   - **`nextAction === "fix_codex_findings"`** (KDD'26 cross-model discipline + Cross-Pass Sweep):
      - Call `state.mjs record-retry codex`. If exceeded (>2) -> `state.mjs escalate` and stop.
-     - For factual P0/P1 bugs or security/contract violations: write a failing reproducing test first (Red), fix (Green, via `ship-implementer` or Micro-Fix Policy if single-file `< 50` lines), verify serially via `ship-verifier`, reply concisely on the PR, push, and re-run `wait-pr-gates.mjs`.
+     - **Classify & Record Every Finding**: For each Codex P0/P1 finding, record its defect category (`type-alias`, `composite-value`, `eval-order`, `cfg-merge`, `ast-default`, `bytecode-exec`, `redaction`, `contract-gate`) via `node .agents/skills/ship/scripts/state.mjs record-finding <category> "<file:line summary>"`.
+     - **Cross-Pass Sweep & 2-Strikes In-Loop Circuit Breaker**: Never patch only the single flagged line in isolation when the defect class applies to peer analysis passes. Abstract the finding into its root defect class, sweep all peer passes for identical issues, write failing reproducing tests first (Red), fix in one cohesive batch (Green), run `ship-verifier` serially, and—whenever `codexReview.requireLocalReviewerBeforePush` is enabled or `triggerCrossPassSweep === true` (2nd hit of the same category in the current run)—invoke read-only `ship-reviewer` (`Model: "pro"`) locally to catch remaining P0/P1 defects BEFORE pushing, then record `state.mjs clear-sweep "<summary>"`.
+     - Reply concisely on the PR, push once, and re-run `wait-pr-gates.mjs`.
      - For architectural/contract disagreements with Codex: do NOT argue; run `state.mjs escalate` and return the disagreement to the human.
    - **`nextAction === "escalate_human"`** (Codex timeout, still-running at cap, not configured, or ChatGPT Plus quota limit):
      - **DO NOT auto-merge.** Run `state.mjs escalate "<escalateReason>"` and return to the human with the PR link and CI status (resume later via `state.mjs resume`).
