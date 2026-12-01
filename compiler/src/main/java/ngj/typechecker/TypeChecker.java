@@ -149,6 +149,14 @@ public final class TypeChecker {
             }
         }
 
+        // Pass 1.5: resolve all declaration signature type targets across all units before checking bodies
+        for (var unit : units) {
+            setupUnitScope(unit);
+            for (var decl : unit.declarations()) {
+                resolveDeclSignatureTypeTargets(decl);
+            }
+        }
+
         // Second pass: set up per-unit scope, verify @java_adapter, and type check bodies
         for (var unit : units) {
             setupUnitScope(unit);
@@ -592,6 +600,88 @@ public final class TypeChecker {
             String mod = unit.modulePath() != null ? unit.modulePath() : "";
             for (var decl : unit.declarations()) {
                 bindDeclInUnitScope(decl, null, mod, false);
+            }
+        }
+    }
+
+    private void resolveDeclSignatureTypeTargets(TopLevelDecl decl) {
+        switch (decl) {
+            case FnDecl fn -> {
+                for (var param : fn.params()) {
+                    resolveTypeTargetsInType(param.type(), Set.of());
+                }
+                resolveTypeTargetsInType(fn.returnType(), Set.of());
+            }
+            case DataDecl data -> {
+                for (var field : data.fields()) {
+                    resolveTypeTargetsInType(field.type(), Set.of());
+                }
+            }
+            case RecordDecl record -> {
+                for (var param : record.params()) {
+                    resolveTypeTargetsInType(param.type(), Set.of());
+                }
+            }
+            case EnumDecl enumDecl -> {
+                Set<String> inScopeTypeParams = enumDecl.typeParams() != null
+                    ? Set.copyOf(enumDecl.typeParams())
+                    : Set.of();
+                for (var variant : enumDecl.variants()) {
+                    for (var field : variant.fields()) {
+                        resolveTypeTargetsInType(field.type(), inScopeTypeParams);
+                    }
+                }
+            }
+            case TypeAliasDecl alias -> resolveTypeTargetsInType(
+                alias.targetType(),
+                alias.typeParams() != null ? Set.copyOf(alias.typeParams()) : Set.of()
+            );
+            case ProtocolDecl _ -> {}
+            case SpecFnDecl spec -> {
+                for (var param : spec.params()) {
+                    resolveTypeTargetsInType(param.type(), Set.of());
+                }
+                resolveTypeTargetsInType(spec.returnType(), Set.of());
+            }
+            case LemmaDecl _ -> {}
+        }
+    }
+
+    private void resolveTypeTargetsInType(TypeExpr type, Set<String> inScopeTypeParams) {
+        if (type == null) return;
+        switch (type) {
+            case SimpleTypeExpr simple -> {
+                if (typeEnv.containsKey(simple.name()) && !inScopeTypeParams.contains(simple.name())) {
+                    TopLevelDecl decl = resolveDeclByTypePath(simple.name());
+                    if (decl != null) {
+                        typeTargets.put(simple, decl);
+                    }
+                }
+            }
+            case GenericTypeExpr generic -> {
+                if (typeEnv.containsKey(generic.name()) && !inScopeTypeParams.contains(generic.name())) {
+                    TopLevelDecl decl = resolveDeclByTypePath(generic.name());
+                    if (decl != null) {
+                        typeTargets.put(generic, decl);
+                    }
+                }
+                if (!generic.name().equals("Budget")) {
+                    for (var arg : generic.typeArgs()) {
+                        resolveTypeTargetsInType(arg, inScopeTypeParams);
+                    }
+                }
+            }
+            case UnitTypeExpr _ -> {}
+            case CapabilityTypeExpr cap -> resolveTypeTargetsInType(cap.inner(), inScopeTypeParams);
+            case CaptureSetTypeExpr _ -> {}
+            case RefinedTypeExpr ref -> resolveTypeTargetsInType(ref.baseType(), inScopeTypeParams);
+            case RangeTypeExpr range -> resolveTypeTargetsInType(range.baseType(), inScopeTypeParams);
+            case FunctionTypeExpr fnType -> {
+                for (var p : fnType.paramTypes()) resolveTypeTargetsInType(p, inScopeTypeParams);
+                resolveTypeTargetsInType(fnType.returnType(), inScopeTypeParams);
+            }
+            case TupleTypeExpr tuple -> {
+                for (var elem : tuple.elements()) resolveTypeTargetsInType(elem, inScopeTypeParams);
             }
         }
     }

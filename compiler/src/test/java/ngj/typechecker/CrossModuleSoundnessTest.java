@@ -338,4 +338,25 @@ class CrossModuleSoundnessTest {
             "Expected NGJ-CAP-002 or NGJ-BUDGET-001: " + res.stdout()
         );
     }
+
+    @Test
+    void callerPrecedingCalleeResolvesUserDefinedParameterType() throws Exception {
+        Path file = tempDir.resolve("forward.ngj");
+        Files.writeString(file, """
+            package fwd;
+
+            public record Token(x: Int);
+
+            public fn caller() -> Int effects() {
+                return read(Token(1));
+            }
+
+            public fn read(t: Token) -> Int effects() {
+                return t.x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(file);
+        assertEquals(0, res.exitCode(), "Caller preceding callee with record param must succeed: " + res.stdout());
+    }
 }
