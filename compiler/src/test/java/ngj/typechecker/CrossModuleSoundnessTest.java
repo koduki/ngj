@@ -270,4 +270,72 @@ class CrossModuleSoundnessTest {
             assertEquals("hello", cRunMethod.invoke(null));
         }
     }
+
+    @Test
+    void qualifiedCallNamedMapEnforcesDeclaredEffects() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+
+            @java_adapter("java.lang.Math.abs")
+            public extern fn map(x: Int) -> Int effects(FsWrite);
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+            import a.map;
+
+            public fn pureCaller() -> Int effects() {
+                return a.map(1);
+            }
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(fileA, fileB);
+        assertEquals(1, res.exitCode(), "Qualified call to effectful a.map from pure fn must fail: " + res.stdout());
+        assertTrue(res.stdout().contains("NGJ-EFFECT-001"), "Expected NGJ-EFFECT-001: " + res.stdout());
+    }
+
+    @Test
+    void consumedParamSummaryKeysByQualifiedFunctionIdentity() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+
+            public record Api(id: Int);
+
+            public fn use(b: Budget<Api>) -> Int effects() {
+                return Budget.spend(b, 1);
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+            import a.Api;
+
+            public fn use(b: Budget<Api>) -> Int effects() {
+                return 0;
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileC = tempDir.resolve("c.ngj");
+        Files.writeString(fileC, """
+            package c;
+            import a.Api;
+            import a.use;
+
+            public fn bad(b: Budget<Api>) -> Int effects() {
+                val x = a.use(b);
+                return x + Budget.spend(b, 1);
+            }
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(fileA, fileB, fileC);
+        assertEquals(1, res.exitCode(), "Colliding b.use must not overwrite a.use consumption summary: " + res.stdout());
+        assertTrue(
+            res.stdout().contains("NGJ-CAP-002") || res.stdout().contains("NGJ-BUDGET-001"),
+            "Expected NGJ-CAP-002 or NGJ-BUDGET-001: " + res.stdout()
+        );
+    }
 }

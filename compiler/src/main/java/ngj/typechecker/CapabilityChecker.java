@@ -148,7 +148,7 @@ public final class CapabilityChecker {
         CapEnv env = createFnEnv(fn);
         if (fn.body() != null) {
             checkBlock(fn.body(), env, true);
-            fnConsumedParamPaths.put(fn.name(), extractConsumedParamPaths(fn, env));
+            fnConsumedParamPaths.put(typedProgram.qualifiedName(fn), extractConsumedParamPaths(fn, env));
         }
     }
 
@@ -170,18 +170,19 @@ public final class CapabilityChecker {
 
     private Set<String> getConsumedParamPaths(FnDecl fn) {
         if (fn == null || fn.body() == null) return Set.of();
-        Set<String> cached = fnConsumedParamPaths.get(fn.name());
+        String key = typedProgram.qualifiedName(fn);
+        Set<String> cached = fnConsumedParamPaths.get(key);
         if (cached != null) return cached;
-        if (!computingConsumedParams.add(fn.name())) return Set.of();
+        if (!computingConsumedParams.add(key)) return Set.of();
         int diagBaseline = diagnostics.size();
         try {
             CapEnv summaryEnv = createFnEnv(fn);
             checkBlock(fn.body(), summaryEnv, false);
             Set<String> consumed = extractConsumedParamPaths(fn, summaryEnv);
-            fnConsumedParamPaths.put(fn.name(), consumed);
+            fnConsumedParamPaths.put(key, consumed);
             return consumed;
         } finally {
-            computingConsumedParams.remove(fn.name());
+            computingConsumedParams.remove(key);
             while (diagnostics.size() > diagBaseline) {
                 diagnostics.remove(diagnostics.size() - 1);
             }
@@ -552,6 +553,14 @@ public final class CapabilityChecker {
                     return;
                 }
             }
+            FnDecl qualifiedTarget = typedProgram.resolveCallTarget(call);
+            if (qualifiedTarget != null) {
+                for (var eff : qualifiedTarget.effects()) {
+                    requireEffect(eff, env, call.span());
+                }
+                checkFnCallArgs(qualifiedTarget, call, env);
+                return;
+            }
             // Instance method calls like xs.map(...), xs.filter(...), b.split(...)
             if (method.equals("map") || method.equals("filter")) {
                 checkHigherOrderPurity(call, env, isSecretExpr(fa.object(), env));
@@ -590,14 +599,6 @@ public final class CapabilityChecker {
                 }
                 checkExpr(fa, env);
                 checkFunctionTypeCallArgs(fnType, call.args(), env, call.span());
-                return;
-            }
-            FnDecl qualifiedTarget = typedProgram.resolveCallTarget(call);
-            if (qualifiedTarget != null) {
-                for (var eff : qualifiedTarget.effects()) {
-                    requireEffect(eff, env, call.span());
-                }
-                checkFnCallArgs(qualifiedTarget, call, env);
                 return;
             }
             checkExpr(fa.object(), env);
