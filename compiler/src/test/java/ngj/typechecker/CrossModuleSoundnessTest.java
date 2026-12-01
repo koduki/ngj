@@ -449,4 +449,19 @@ class CrossModuleSoundnessTest {
         assertEquals(1, code, "a.value() != b.value() must not prove b.require precondition: " + stdout);
         assertTrue(stdout.contains("NGJ-VERIFY-001"), "Expected NGJ-VERIFY-001: " + stdout);
     }
+
+    @Test
+    void nestedResultRejectedInJavaAdapter() throws Exception {
+        Path file = tempDir.resolve("nested_res.ngj");
+        Files.writeString(file, """
+            package demo;
+
+            @java_adapter("java.lang.Integer.parseInt")
+            public extern fn parse(s: String) -> Result<Result<Int, AdapterError>, AdapterError> effects(FsRead);
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(file);
+        assertEquals(1, res.exitCode(), "Nested Result<Result<...>> in @java_adapter must be rejected: " + res.stdout());
+        assertTrue(res.stdout().contains("NGJ-INTEROP-003"), "Expected NGJ-INTEROP-003: " + res.stdout());
+    }
 }

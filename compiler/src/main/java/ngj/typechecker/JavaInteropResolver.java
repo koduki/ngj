@@ -257,6 +257,10 @@ public final class JavaInteropResolver {
     }
 
     private static int returnMatchScore(TypeExpr ngjType, Class<?> javaType, TypeNormalizer normalizer) {
+        return returnMatchScore(ngjType, javaType, normalizer, true);
+    }
+
+    private static int returnMatchScore(TypeExpr ngjType, Class<?> javaType, TypeNormalizer normalizer, boolean allowResult) {
         TypeExpr carrier = normalizer != null ? normalizer.unwrapToCarrier(ngjType) : ngjType;
         if (carrier == null) return -1;
         if (normalizer != null && normalizer.resolveTypeTarget(carrier) != null) return -1;
@@ -278,12 +282,12 @@ public final class JavaInteropResolver {
                 if ("Option".equals(g.name()) && g.typeArgs().size() == 1 && javaType != void.class && !javaType.isPrimitive()) {
                     yield boxedReferenceMatchScore(g.typeArgs().get(0), javaType, normalizer);
                 }
-                if ("Result".equals(g.name()) && g.typeArgs().size() == 2) {
+                if (allowResult && "Result".equals(g.name()) && g.typeArgs().size() == 2) {
                     TypeExpr errCarrier = normalizer != null ? normalizer.unwrapToCarrier(g.typeArgs().get(1)) : g.typeArgs().get(1);
                     if ((normalizer == null || normalizer.resolveTypeTarget(errCarrier) == null)
                         && errCarrier instanceof SimpleTypeExpr errSimple
                         && "AdapterError".equals(errSimple.name())) {
-                        yield returnMatchScore(g.typeArgs().get(0), javaType, normalizer);
+                        yield returnMatchScore(g.typeArgs().get(0), javaType, normalizer, false);
                     }
                 }
                 yield -1;
