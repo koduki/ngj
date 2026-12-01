@@ -139,7 +139,93 @@ public final class Java25CodeGenerator {
                 registerUnitDecls(unit);
             }
         }
-        typeNormalizer = new TypeNormalizer(typeAliases, records, datas, enums);
+        typeNormalizer = buildTypeNormalizer(null);
+    }
+
+    private TypeNormalizer buildTypeNormalizer(CompilationUnit scopedUnit) {
+        Map<String, TypeAliasDecl> scopedAliases = new LinkedHashMap<>(typedProgram.typeAliases());
+        scopedAliases.putAll(typeAliases);
+        Map<String, RecordDecl> scopedRecords = new LinkedHashMap<>(typedProgram.recordDecls());
+        scopedRecords.putAll(records);
+        Map<String, DataDecl> scopedDatas = new LinkedHashMap<>(typedProgram.dataDecls());
+        scopedDatas.putAll(datas);
+        Map<String, EnumDecl> scopedEnums = new LinkedHashMap<>(typedProgram.enumDecls());
+        scopedEnums.putAll(enums);
+
+        IdentityHashMap<TopLevelDecl, String> mergedDeclModules = typedProgram.declModules();
+        mergedDeclModules.putAll(declModules);
+
+        Map<String, TypeAliasDecl> mergedQAliases = new LinkedHashMap<>(typedProgram.qualifiedTypeAliases());
+        mergedQAliases.putAll(qualifiedTypeAliases);
+        Map<String, RecordDecl> mergedQRecords = new LinkedHashMap<>(typedProgram.qualifiedRecordDecls());
+        mergedQRecords.putAll(qualifiedRecords);
+        Map<String, DataDecl> mergedQDatas = new LinkedHashMap<>(typedProgram.qualifiedDataDecls());
+        mergedQDatas.putAll(qualifiedDatas);
+        Map<String, EnumDecl> mergedQEnums = new LinkedHashMap<>(typedProgram.qualifiedEnumDecls());
+        mergedQEnums.putAll(qualifiedEnums);
+
+        if (scopedUnit != null) {
+            for (ImportDecl imp : scopedUnit.imports()) {
+                String impMod = imp.modulePath() != null ? imp.modulePath() : "";
+                for (String name : imp.names()) {
+                    String qName = qualify(impMod, name);
+                    TypeAliasDecl ta = mergedQAliases.get(qName);
+                    if (ta != null) scopedAliases.put(name, ta);
+                    RecordDecl r = mergedQRecords.get(qName);
+                    if (r != null) scopedRecords.put(name, r);
+                    DataDecl d = mergedQDatas.get(qName);
+                    if (d != null) scopedDatas.put(name, d);
+                    EnumDecl e = mergedQEnums.get(qName);
+                    if (e != null) scopedEnums.put(name, e);
+                }
+            }
+            String unitMod = scopedUnit.modulePath() != null ? scopedUnit.modulePath() : "";
+            if (!unitMod.isEmpty()) {
+                String prefix = unitMod + ".";
+                for (var entry : mergedQAliases.entrySet()) {
+                    if (entry.getKey().startsWith(prefix)) {
+                        scopedAliases.put(entry.getValue().name(), entry.getValue());
+                    }
+                }
+                for (var entry : mergedQRecords.entrySet()) {
+                    if (entry.getKey().startsWith(prefix)) {
+                        scopedRecords.put(entry.getValue().name(), entry.getValue());
+                    }
+                }
+                for (var entry : mergedQDatas.entrySet()) {
+                    if (entry.getKey().startsWith(prefix)) {
+                        scopedDatas.put(entry.getValue().name(), entry.getValue());
+                    }
+                }
+                for (var entry : mergedQEnums.entrySet()) {
+                    if (entry.getKey().startsWith(prefix)) {
+                        scopedEnums.put(entry.getValue().name(), entry.getValue());
+                    }
+                }
+            }
+            for (TopLevelDecl decl : scopedUnit.declarations()) {
+                switch (decl) {
+                    case TypeAliasDecl ta -> scopedAliases.put(ta.name(), ta);
+                    case RecordDecl r -> scopedRecords.put(r.name(), r);
+                    case DataDecl d -> scopedDatas.put(d.name(), d);
+                    case EnumDecl e -> scopedEnums.put(e.name(), e);
+                    case FnDecl _, ProtocolDecl _, SpecFnDecl _, LemmaDecl _ -> {}
+                }
+            }
+        }
+
+        return new TypeNormalizer(
+            scopedAliases,
+            scopedRecords,
+            scopedDatas,
+            scopedEnums,
+            typedProgram.typeTargets(),
+            mergedDeclModules,
+            mergedQAliases,
+            mergedQRecords,
+            mergedQDatas,
+            mergedQEnums
+        );
     }
 
     private void registerUnitDecls(CompilationUnit unit) {
@@ -342,8 +428,8 @@ public final class Java25CodeGenerator {
             qualifiedFunctions.clear();
             qualifiedTypeAliases.clear();
             registerUnitDecls(unit);
-            typeNormalizer = new TypeNormalizer(typeAliases, records, datas, enums);
         }
+        typeNormalizer = buildTypeNormalizer(unit);
         var outputs = new ArrayList<Path>();
         
         try {
@@ -911,7 +997,7 @@ public final class Java25CodeGenerator {
             return classDescForDecl(e, e.name());
         }
 
-        TypeExpr resolved = typeNormalizer.resolve(type);
+        TypeExpr resolved = typeNormalizer.unwrapToCarrier(type);
         TopLevelDecl resolvedTarget = typedProgram.resolveTypeTarget(resolved);
         if (resolvedTarget instanceof RecordDecl r) {
             return classDescForDecl(r, r.name());

@@ -360,6 +360,14 @@ public final class TypedProgram {
         return type != null ? typeTargets.get(type) : null;
     }
 
+    public IdentityHashMap<TypeExpr, TopLevelDecl> typeTargets() {
+        return new IdentityHashMap<>(typeTargets);
+    }
+
+    public IdentityHashMap<TopLevelDecl, String> declModules() {
+        return new IdentityHashMap<>(declModules);
+    }
+
     public JavaInteropResolver.ResolvedJavaAdapter resolveJavaAdapter(FnDecl fn) {
         return fn != null ? javaAdapters.get(fn) : null;
     }

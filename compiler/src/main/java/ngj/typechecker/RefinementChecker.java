@@ -810,16 +810,6 @@ public final class RefinementChecker {
     private EvalValue checkCallRefinement(CallExpr call, RefinementEnv env) {
         Expr rawCallee = call.callee();
         while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
-        if (rawCallee instanceof FieldAccessExpr fa) {
-            checkExpr(fa.object(), env);
-            for (var arg : call.args()) {
-                checkExpr(arg, env);
-            }
-            if (fa.fieldName().equals("len")) {
-                return new EvalValue(Interval.atLeast(0L), new SimpleTypeExpr("Long", call.span()), null, null);
-            }
-            return EvalValue.TOP;
-        }
         if (rawCallee instanceof IdentExpr id) {
             String name = id.name();
             if (name.equals("refine")) {
@@ -942,6 +932,16 @@ public final class RefinementChecker {
                 TypeExpr recordedType = typedProgram.typeOf(call);
                 TypeExpr ctorType = recordedType != null ? recordedType : new SimpleTypeExpr(ctorName, call.span());
                 return new EvalValue(Interval.top(), ctorType, null, null);
+            }
+            if (rawCallee instanceof FieldAccessExpr fa) {
+                checkExpr(fa.object(), env);
+                for (var arg : call.args()) {
+                    checkExpr(arg, env);
+                }
+                if (fa.fieldName().equals("len")) {
+                    return new EvalValue(Interval.atLeast(0L), new SimpleTypeExpr("Long", call.span()), null, null);
+                }
+                return EvalValue.TOP;
             }
         }
         checkExpr(call.callee(), env);
@@ -1396,6 +1396,18 @@ public final class RefinementChecker {
             case CallExpr c -> {
                 Expr rawCallee = c.callee();
                 while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
+                FnDecl resolvedFn = typedProgram.resolveCallTarget(c);
+                if (resolvedFn != null && !(rawCallee instanceof IdentExpr id && env.types.containsKey(id.name()))) {
+                    TypeExpr ret = typedProgram.resolveAlias(resolvedFn.returnType());
+                    if (c.args().size() == resolvedFn.params().size()) {
+                        Map<String, Expr> paramSubst = new LinkedHashMap<>();
+                        for (int i = 0; i < resolvedFn.params().size(); i++) {
+                            paramSubst.put(resolvedFn.params().get(i).name(), c.args().get(i));
+                        }
+                        ret = substituteExprParams(ret, paramSubst);
+                    }
+                    yield intervalForType(ret, env);
+                }
                 if (rawCallee instanceof FieldAccessExpr fa && fa.fieldName().equals("len")) {
                     yield Interval.atLeast(0L);
                 }

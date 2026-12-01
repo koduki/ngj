@@ -177,4 +177,97 @@ class CrossModuleSoundnessTest {
         assertEquals(1, res.exitCode(), "Reusing consumed protocol token across qualified call must fail: " + res.stdout());
         assertTrue(res.stdout().contains("NGJ-PROTO-004"), "Expected NGJ-PROTO-004: " + res.stdout());
     }
+
+    @Test
+    void qualifiedCallEnforcesCalleeRefinementPredicate() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+
+            public fn positive(x: {v: Int where v > 0}) -> Int effects() {
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+            import a.positive;
+
+            public fn badQualified() -> Int effects() {
+                return a.positive(0);
+            }
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(fileA, fileB);
+        assertEquals(1, res.exitCode(), "Qualified call violating callee refinement must fail: " + res.stdout());
+        assertTrue(res.stdout().contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + res.stdout());
+    }
+
+    @Test
+    void collidingTypeAliasesAcrossPackagesEmitScopedBytecodeAndRunCleanly() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+
+            public type Value = Int;
+
+            public fn readInt(x: Value) -> Value effects() {
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+
+            public type Value = String;
+
+            public fn read(x: Value) -> Value effects() {
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileC = tempDir.resolve("c.ngj");
+        Files.writeString(fileC, """
+            package c;
+            import b.read;
+
+            public fn run() -> String effects() {
+                return read("hello");
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path outDir = tempDir.resolve("classes");
+        Files.createDirectories(outDir);
+        String[] args = new String[] {
+            "build",
+            "--format=json",
+            "--target=java25",
+            "--out=" + outDir.toString(),
+            fileA.toString(),
+            fileB.toString(),
+            fileC.toString()
+        };
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            args,
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        assertEquals(0, code, "Build with colliding type aliases must succeed: " + out.toString(StandardCharsets.UTF_8));
+
+        try (var loader = new java.net.URLClassLoader(new java.net.URL[] { outDir.toUri().toURL() })) {
+            Class<?> bReadCls = loader.loadClass("b.read$Fn");
+            var bReadMethod = bReadCls.getMethod("invoke", String.class);
+            assertEquals(String.class, bReadMethod.getReturnType());
+            assertEquals("hello", bReadMethod.invoke(null, "hello"));
+
+            Class<?> cRunCls = loader.loadClass("c.run$Fn");
+            var cRunMethod = cRunCls.getMethod("invoke");
+            assertEquals(String.class, cRunMethod.getReturnType());
+            assertEquals("hello", cRunMethod.invoke(null));
+        }
+    }
 }
