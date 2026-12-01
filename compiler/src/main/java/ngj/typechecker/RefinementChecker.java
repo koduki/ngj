@@ -28,6 +28,7 @@ public final class RefinementChecker {
     private final Set<String> secretVars = new HashSet<>();
     private final Set<String> reportedPurityErrors = new HashSet<>();
     private TypedProgram typedProgram = TypedProgram.empty();
+    private String activeRefinementModule = "";
     private int obligationCounter = 0;
 
     public List<Diagnostic> getDiagnostics() {
@@ -175,20 +176,26 @@ public final class RefinementChecker {
     }
 
     private void checkFnDecl(FnDecl fn) {
-        RefinementEnv env = new RefinementEnv();
-        for (var param : fn.params()) {
-            checkTypeRefinements(param.type(), env.mutableVars);
-            TypeExpr expanded = typedProgram.resolveAlias(param.type());
-            recordSecretIfApplicable(param.name(), expanded);
-            env.bind(param.name(), expanded, intervalForType(expanded, env), false);
-            if (unwrapCapability(expanded) instanceof TupleTypeExpr tt) {
-                env.setTupleElements(param.name(), tupleElementsFromType(tt, env));
+        String prevModule = activeRefinementModule;
+        activeRefinementModule = typedProgram.moduleOf(fn);
+        try {
+            RefinementEnv env = new RefinementEnv();
+            for (var param : fn.params()) {
+                checkTypeRefinements(param.type(), env.mutableVars);
+                TypeExpr expanded = typedProgram.resolveAlias(param.type());
+                recordSecretIfApplicable(param.name(), expanded);
+                env.bind(param.name(), expanded, intervalForType(expanded, env), false);
+                if (unwrapCapability(expanded) instanceof TupleTypeExpr tt) {
+                    env.setTupleElements(param.name(), tupleElementsFromType(tt, env));
+                }
             }
-        }
-        checkTypeRefinements(fn.returnType(), env.mutableVars);
-        TypeExpr retExpanded = typedProgram.resolveAlias(fn.returnType());
-        if (fn.body() != null) {
-            checkBlock(fn.body(), env, retExpanded);
+            checkTypeRefinements(fn.returnType(), env.mutableVars);
+            TypeExpr retExpanded = typedProgram.resolveAlias(fn.returnType());
+            if (fn.body() != null) {
+                checkBlock(fn.body(), env, retExpanded);
+            }
+        } finally {
+            activeRefinementModule = prevModule;
         }
     }
 
@@ -867,7 +874,13 @@ public final class RefinementChecker {
                     EvalValue argVal = checkExpr(arg, env);
                     TypeExpr paramType = substituteExprParams(
                         typedProgram.resolveAlias(p.type()), paramSubst);
-                    verifyRefinementAssignment(paramType, arg, argVal, env, arg.span());
+                    String prevModule = activeRefinementModule;
+                    activeRefinementModule = typedProgram.moduleOf(fn);
+                    try {
+                        verifyRefinementAssignment(paramType, arg, argVal, env, arg.span());
+                    } finally {
+                        activeRefinementModule = prevModule;
+                    }
                     paramSubst.put(p.name(), snapshotCallArgForSubst(arg, argVal, env, synthVars));
                     if (argVal.eclass() != null) {
                         argEClasses[i] = argVal.eclass();
@@ -881,7 +894,9 @@ public final class RefinementChecker {
                 for (String synth : synthVars) {
                     env.removeLocalBinding(synth);
                 }
-                Integer callEc = allEClasses ? env.egraph.addApp(name, argEClasses) : null;
+                String fnSym = resolvedFn != null ? typedProgram.qualifiedName(resolvedFn)
+                    : (fn != null ? typedProgram.qualifiedName(fn) : name);
+                Integer callEc = allEClasses ? env.egraph.addApp(fnSym, argEClasses) : null;
                 return new EvalValue(retVal.interval(), retVal.type(), retVal.tupleElements(), callEc);
             }
 
@@ -908,7 +923,13 @@ public final class RefinementChecker {
                     EvalValue argVal = checkExpr(arg, env);
                     TypeExpr paramType = substituteExprParams(
                         typedProgram.resolveAlias(p.type()), paramSubst);
-                    verifyRefinementAssignment(paramType, arg, argVal, env, arg.span());
+                    String prevModule = activeRefinementModule;
+                    activeRefinementModule = typedProgram.moduleOf(resolvedFn);
+                    try {
+                        verifyRefinementAssignment(paramType, arg, argVal, env, arg.span());
+                    } finally {
+                        activeRefinementModule = prevModule;
+                    }
                     paramSubst.put(p.name(), snapshotCallArgForSubst(arg, argVal, env, synthVars));
                     if (argVal.eclass() != null) {
                         argEClasses[i] = argVal.eclass();
@@ -922,7 +943,7 @@ public final class RefinementChecker {
                 for (String synth : synthVars) {
                     env.removeLocalBinding(synth);
                 }
-                Integer callEc = allEClasses ? env.egraph.addApp(resolvedFn.name(), argEClasses) : null;
+                Integer callEc = allEClasses ? env.egraph.addApp(typedProgram.qualifiedName(resolvedFn), argEClasses) : null;
                 return new EvalValue(retVal.interval(), retVal.type(), retVal.tupleElements(), callEc);
             }
             TopLevelDecl ctorTarget = typedProgram.resolveCallConstructorTarget(call);
@@ -3195,14 +3216,26 @@ public final class RefinementChecker {
                     yield null;
                 }
                 case CallExpr c -> {
-                    if (c.callee() instanceof IdentExpr id) {
+                    FnDecl resolved = typedProgram.resolveCallTarget(c);
+                    if (resolved == null && c.callee() instanceof IdentExpr id) {
+                        if (activeRefinementModule != null && !activeRefinementModule.isEmpty()) {
+                            resolved = typedProgram.qualifiedFnDecls().get(activeRefinementModule + "." + id.name());
+                        }
+                        if (resolved == null) {
+                            resolved = fnDecls.get(id.name());
+                        }
+                    }
+                    if (resolved != null || c.callee() instanceof IdentExpr) {
                         int[] argClasses = new int[c.args().size()];
                         for (int i = 0; i < c.args().size(); i++) {
                             Integer ac = toEClass(c.args().get(i));
                             if (ac == null) yield null;
                             argClasses[i] = ac;
                         }
-                        yield egraph.addApp(id.name(), argClasses);
+                        String fnSym = resolved != null
+                            ? typedProgram.qualifiedName(resolved)
+                            : ((IdentExpr) c.callee()).name();
+                        yield egraph.addApp(fnSym, argClasses);
                     }
                     yield null;
                 }

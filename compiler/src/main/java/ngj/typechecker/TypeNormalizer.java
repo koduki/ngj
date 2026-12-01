@@ -145,6 +145,12 @@ public final class TypeNormalizer {
         return resolve(type, new LinkedHashSet<>(), null);
     }
 
+    private static final Set<String> BUILTIN_TYPE_NAMES = Set.of(
+        "Int", "Long", "Bool", "String", "Unit", "Byte", "Float", "Double",
+        "Option", "Result", "List", "Map", "Pair", "Secret", "Untrusted",
+        "Validated", "Budget", "Arena", "AdapterError", "MathInt"
+    );
+
     private TypeAliasDecl findTypeAlias(TypeExpr typeNode, String name, String moduleContext) {
         TopLevelDecl target = typeTargets.get(typeNode);
         if (target != null) {
@@ -153,9 +159,13 @@ public final class TypeNormalizer {
         if (moduleContext != null) {
             TypeAliasDecl modAlias = qualifiedTypeAliases.get(qualify(moduleContext, name));
             if (modAlias != null) return modAlias;
+            return null;
         }
         TypeAliasDecl qAlias = qualifiedTypeAliases.get(name);
         if (qAlias != null) return qAlias;
+        if (!qualifiedTypeAliases.isEmpty() && BUILTIN_TYPE_NAMES.contains(name)) {
+            return null;
+        }
         return typeAliases.get(name);
     }
 
@@ -325,12 +335,6 @@ public final class TypeNormalizer {
     }
 
     private TypeExpr resolveNamedDeclField(TypeExpr typeNode, String typeName, String fieldName) {
-        if ("AdapterError".equals(typeName)) {
-            if ("errorType".equals(fieldName) || "message".equals(fieldName)) {
-                return new SimpleTypeExpr("String", null);
-            }
-            return null;
-        }
         TopLevelDecl target = typeTargets.get(typeNode);
         if (target instanceof RecordDecl rec) {
             for (Param p : rec.params()) {
@@ -347,6 +351,12 @@ public final class TypeNormalizer {
             }
             return null;
         } else if (target != null) {
+            return null;
+        }
+        if ("AdapterError".equals(typeName)) {
+            if ("errorType".equals(fieldName) || "message".equals(fieldName)) {
+                return new SimpleTypeExpr("String", null);
+            }
             return null;
         }
         RecordDecl rec = qualifiedRecordDecls.getOrDefault(typeName, recordDecls.get(typeName));

@@ -464,4 +464,110 @@ class CrossModuleSoundnessTest {
         assertEquals(1, res.exitCode(), "Nested Result<Result<...>> in @java_adapter must be rejected: " + res.stdout());
         assertTrue(res.stdout().contains("NGJ-INTEROP-003"), "Expected NGJ-INTEROP-003: " + res.stdout());
     }
+
+    @Test
+    void builtinTypeInUnrelatedPackageDoesNotExpandOtherPackageAlias() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+
+            public type String = Int;
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+
+            public fn bad(x: String) -> String effects() {
+                return x;
+            }
+
+            public fn caller() -> String effects() {
+                return bad("hello");
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path outDir = tempDir.resolve("classes_builtin_alias");
+        Files.createDirectories(outDir);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[] { "build", "--format=json", "--target=java25", "--out=" + outDir, fileA.toString(), fileB.toString() },
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        assertEquals(0, code, "Build with unrelated a.String alias must succeed: " + out.toString(StandardCharsets.UTF_8));
+        try (var loader = new java.net.URLClassLoader(new java.net.URL[] { outDir.toUri().toURL() })) {
+            Class<?> callerCls = loader.loadClass("b.caller$Fn");
+            var m = callerCls.getMethod("invoke");
+            assertEquals("hello", m.invoke(null));
+        }
+    }
+
+    @Test
+    void userDefinedRecordNamedAdapterErrorResolvesActualFieldTypes() throws Exception {
+        Path file = tempDir.resolve("custom_adapter_error.ngj");
+        Files.writeString(file, """
+            package demo;
+
+            public record AdapterError(errorType: Int);
+
+            public fn read(e: AdapterError) -> Int effects() {
+                return e.errorType;
+            }
+
+            public fn run() -> Int effects() {
+                return read(AdapterError(42));
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path outDir = tempDir.resolve("classes_custom_ae");
+        Files.createDirectories(outDir);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[] { "build", "--format=json", "--target=java25", "--out=" + outDir, file.toString() },
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        assertEquals(0, code, "Build with user-defined record AdapterError(errorType: Int) must succeed: " + out.toString(StandardCharsets.UTF_8));
+        try (var loader = new java.net.URLClassLoader(new java.net.URL[] { outDir.toUri().toURL() })) {
+            Class<?> runCls = loader.loadClass("demo.run$Fn");
+            assertEquals(42, runCls.getMethod("invoke").invoke(null));
+        }
+    }
+
+    @Test
+    void refinementEgraphQualifiesPureFunctionIdentityAcrossPackages() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+            import b.require;
+
+            public fn value() -> Int effects() {
+                return 1;
+            }
+
+            public fn badCaller() -> Int effects() {
+                return require(value());
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+
+            public fn value() -> Int effects() {
+                return 2;
+            }
+
+            public fn require(x: {v: Int where v == value()}) -> Int effects() {
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(fileA, fileB);
+        assertEquals(1, res.exitCode(), "a.value() must not satisfy b.require refinement v == b.value(): " + res.stdout());
+        assertTrue(res.stdout().contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + res.stdout());
+    }
 }
