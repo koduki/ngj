@@ -1691,6 +1691,17 @@ public final class ProtocolChecker {
             if (fieldFnType instanceof FunctionTypeExpr fnType) {
                 return checkFunctionTypeCall(fnType, argVals, env, call.span());
             }
+            FnDecl qualifiedFn = typedProgram.resolveCallTarget(call);
+            if (qualifiedFn != null) {
+                return checkOrdinaryFnCall(qualifiedFn, qualifiedFn.name(), argVals, env, call.span());
+            }
+            TopLevelDecl qualifiedCtor = typedProgram.resolveCallConstructorTarget(call);
+            if (qualifiedCtor instanceof RecordDecl rec) {
+                return buildRecordValueTree(rec, argVals);
+            }
+            if (qualifiedCtor instanceof DataDecl data) {
+                return buildDataValueTree(data, argVals);
+            }
             for (ValueTree<TokenResult> av : argVals) {
                 if (av != null) checkDiscardedValue(av, env, call.span());
             }
@@ -1714,45 +1725,7 @@ public final class ProtocolChecker {
             FnDecl resolvedFn = typedProgram.resolveCallTarget(call);
             FnDecl fn = resolvedFn != null ? resolvedFn : fnDecls.get(name);
             if (fn != null) {
-                Set<String> fnTypeParams = inferFnTypeParams(fn);
-                Map<String, ValueTree<TokenResult>> typeParamArgVals = new LinkedHashMap<>();
-                for (int i = 0; i < Math.min(argVals.size(), fn.params().size()); i++) {
-                    Param p = fn.params().get(i);
-                    ValueTree<TokenResult> av = argVals.get(i);
-                    if (av == null) continue;
-                    if (p.isConsume() || typeContainsProtocol(p.type(), new LinkedHashSet<>())) {
-                        if (hasAnyStaleToken(av, env)) {
-                            diagnostics.add(Diagnostic.error(
-                                "NGJ-PROTO-004",
-                                "Cannot pass consumed protocol token to '" + name + "'",
-                                call.span()
-                            ));
-                        } else {
-                            consumeProtoValue(av, env);
-                        }
-                    } else if (!fnTypeParams.isEmpty()) {
-                        bindTypeParamArgs(p.type(), av, fnTypeParams, typeParamArgVals, env, call.span());
-                    } else {
-                        checkDiscardedValue(av, env, call.span());
-                    }
-                }
-                if (!typeParamArgVals.isEmpty()) {
-                    ValueTree<TokenResult> retVal = instantiateProtoValueFromTypeWithTypeParams(
-                        fn.returnType(), typeParamArgVals, env, new LinkedHashSet<>());
-                    Set<Integer> returnedIds = instanceIdsOf(retVal);
-                    for (ValueTree<TokenResult> tpVal : typeParamArgVals.values()) {
-                        if (tpVal == null) continue;
-                        List<TokenResult> toks = tpVal.collectLeaves();
-                        Set<Integer> checked = new HashSet<>();
-                        for (TokenResult tok : toks) {
-                            if (tok != null && checked.add(tok.instanceId) && !returnedIds.contains(tok.instanceId)) {
-                                checkDiscardedToken(tok, env, call.span());
-                            }
-                        }
-                    }
-                    return retVal;
-                }
-                return instantiateProtoValueFromType(fn.returnType(), env, new LinkedHashSet<>());
+                return checkOrdinaryFnCall(fn, name, argVals, env, call.span());
             }
 
             TopLevelDecl ctorTarget = typedProgram.resolveCallConstructorTarget(call);
@@ -1760,25 +1733,13 @@ public final class ProtocolChecker {
             // Record constructor call
             RecordDecl rec = ctorTarget instanceof RecordDecl tr ? tr : recordDecls.get(name);
             if (rec != null) {
-                Map<String, ValueTree<TokenResult>> fields = new LinkedHashMap<>();
-                for (int i = 0; i < Math.min(argVals.size(), rec.params().size()); i++) {
-                    if (argVals.get(i) != null) {
-                        fields.put(rec.params().get(i).name(), argVals.get(i));
-                    }
-                }
-                return ValueTree.ofFields(fields);
+                return buildRecordValueTree(rec, argVals);
             }
 
             // Data constructor call
             DataDecl data = ctorTarget instanceof DataDecl td ? td : dataDecls.get(name);
             if (data != null) {
-                Map<String, ValueTree<TokenResult>> fields = new LinkedHashMap<>();
-                for (int i = 0; i < Math.min(argVals.size(), data.fields().size()); i++) {
-                    if (argVals.get(i) != null) {
-                        fields.put(data.fields().get(i).name(), argVals.get(i));
-                    }
-                }
-                return ValueTree.ofFields(fields);
+                return buildDataValueTree(data, argVals);
             }
 
             // User-defined enum variant constructor call preserving embedded tokens
@@ -1808,6 +1769,74 @@ public final class ProtocolChecker {
             if (av != null) checkDiscardedValue(av, env, call.span());
         }
         return null;
+    }
+
+    private ValueTree<TokenResult> checkOrdinaryFnCall(
+        FnDecl fn,
+        String label,
+        List<ValueTree<TokenResult>> argVals,
+        ProtoEnv env,
+        SourceSpan span
+    ) {
+        Set<String> fnTypeParams = inferFnTypeParams(fn);
+        Map<String, ValueTree<TokenResult>> typeParamArgVals = new LinkedHashMap<>();
+        for (int i = 0; i < Math.min(argVals.size(), fn.params().size()); i++) {
+            Param p = fn.params().get(i);
+            ValueTree<TokenResult> av = argVals.get(i);
+            if (av == null) continue;
+            if (p.isConsume() || typeContainsProtocol(p.type(), new LinkedHashSet<>())) {
+                if (hasAnyStaleToken(av, env)) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-PROTO-004",
+                        "Cannot pass consumed protocol token to '" + label + "'",
+                        span
+                    ));
+                } else {
+                    consumeProtoValue(av, env);
+                }
+            } else if (!fnTypeParams.isEmpty()) {
+                bindTypeParamArgs(p.type(), av, fnTypeParams, typeParamArgVals, env, span);
+            } else {
+                checkDiscardedValue(av, env, span);
+            }
+        }
+        if (!typeParamArgVals.isEmpty()) {
+            ValueTree<TokenResult> retVal = instantiateProtoValueFromTypeWithTypeParams(
+                fn.returnType(), typeParamArgVals, env, new LinkedHashSet<>());
+            Set<Integer> returnedIds = instanceIdsOf(retVal);
+            for (ValueTree<TokenResult> tpVal : typeParamArgVals.values()) {
+                if (tpVal == null) continue;
+                List<TokenResult> toks = tpVal.collectLeaves();
+                Set<Integer> checked = new HashSet<>();
+                for (TokenResult tok : toks) {
+                    if (tok != null && checked.add(tok.instanceId) && !returnedIds.contains(tok.instanceId)) {
+                        checkDiscardedToken(tok, env, span);
+                    }
+                }
+            }
+            return retVal;
+        }
+        return instantiateProtoValueFromType(fn.returnType(), env, new LinkedHashSet<>());
+    }
+
+    private static ValueTree<TokenResult> buildRecordValueTree(RecordDecl rec, List<ValueTree<TokenResult>> argVals) {
+        Map<String, ValueTree<TokenResult>> fields = new LinkedHashMap<>();
+        for (int i = 0; i < Math.min(argVals.size(), rec.params().size()); i++) {
+            if (argVals.get(i) != null) {
+                fields.put(rec.params().get(i).name(), argVals.get(i));
+            }
+        }
+        return ValueTree.ofFields(fields);
+    }
+
+    private static ValueTree<TokenResult> buildDataValueTree(DataDecl data, List<ValueTree<TokenResult>> argVals) {
+        Map<String, ValueTree<TokenResult>> fields = new LinkedHashMap<>();
+        for (int i = 0; i < Math.min(argVals.size(), data.fields().size()); i++) {
+            if (argVals.get(i) != null) {
+                fields.put(data.fields().get(i).name(), argVals.get(i));
+            }
+        }
+        return ValueTree.ofFields(fields);
     }
 
     private Set<String> inferFnTypeParams(FnDecl fn) {

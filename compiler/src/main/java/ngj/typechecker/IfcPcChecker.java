@@ -2126,6 +2126,27 @@ public final class IfcPcChecker {
             }
             case CallExpr c -> {
                 Expr rawCallee = unwrapParen(c.callee());
+                TopLevelDecl ctorTarget = typedProgram.resolveCallConstructorTarget(c);
+                if (ctorTarget instanceof RecordDecl rec && rec.params().size() == c.args().size()) {
+                    Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+                    for (int i = 0; i < rec.params().size(); i++) {
+                        ValueTree<LeafTaint> argTree = evalExprTree(c.args().get(i), untrustedVars, varTypes, validatedResultVars, varTrees);
+                        TypeExpr ft = typedProgram.resolveFieldType(new SimpleTypeExpr(rec.name(), rec.span()), rec.params().get(i).name());
+                        fields.put(rec.params().get(i).name(), refineTreeWithType(argTree, ft != null ? ft : rec.params().get(i).type()));
+                    }
+                    ValueTree<LeafTaint> tree = ValueTree.ofFields(fields);
+                    yield tree != null ? tree : ValueTree.ofLeaf(LeafTaint.CLEAN);
+                }
+                if (ctorTarget instanceof DataDecl data && data.fields().size() == c.args().size()) {
+                    Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+                    for (int i = 0; i < data.fields().size(); i++) {
+                        ValueTree<LeafTaint> argTree = evalExprTree(c.args().get(i), untrustedVars, varTypes, validatedResultVars, varTrees);
+                        TypeExpr ft = typedProgram.resolveFieldType(new SimpleTypeExpr(data.name(), data.span()), data.fields().get(i).name());
+                        fields.put(data.fields().get(i).name(), refineTreeWithType(argTree, ft != null ? ft : data.fields().get(i).type()));
+                    }
+                    ValueTree<LeafTaint> tree = ValueTree.ofFields(fields);
+                    yield tree != null ? tree : ValueTree.ofLeaf(LeafTaint.CLEAN);
+                }
                 if (rawCallee instanceof IdentExpr id && !varTypes.containsKey(id.name())) {
                     RecordDecl rec = resolveRecordDecl(id.name(), null);
                     if (rec != null && rec.params().size() == c.args().size()) {

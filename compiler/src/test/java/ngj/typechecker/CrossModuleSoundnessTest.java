@@ -1,0 +1,180 @@
+package ngj.typechecker;
+
+import ngj.cli.Main;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class CrossModuleSoundnessTest {
+
+    @TempDir
+    Path tempDir;
+
+    private record RunResult(int exitCode, String stdout, String stderr) {}
+
+    private RunResult checkFiles(Path... files) {
+        String[] args = new String[files.length + 3];
+        args[0] = "check";
+        args[1] = "--format=json";
+        args[2] = "--diagnostic-detail=agent";
+        for (int i = 0; i < files.length; i++) {
+            args[i + 3] = files[i].toString();
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            args,
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        return new RunResult(
+            code,
+            out.toString(StandardCharsets.UTF_8),
+            err.toString(StandardCharsets.UTF_8)
+        );
+    }
+
+    @Test
+    void crossModuleTypeIdentityMismatchIsRejectedForQualifiedAndImportedCalls() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+
+            public record Token(x: Int);
+
+            public fn read(t: Token) -> Int effects() {
+                return t.x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+            import a.read;
+
+            public record Token(x: String);
+
+            public fn badQualified() -> Int effects() {
+                return a.read(Token("bad"));
+            }
+
+            public fn badImported() -> Int effects() {
+                return read(Token("bad"));
+            }
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(fileA, fileB);
+        assertEquals(1, res.exitCode(), "Cross-module Token mismatch must fail type checking: " + res.stdout());
+        assertTrue(res.stdout().contains("NGJ-TYPE-002"), "Expected NGJ-TYPE-002: " + res.stdout());
+    }
+
+    @Test
+    void crossModuleSameQualifiedTypeRemainsCompatible() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+
+            public record Token(x: Int);
+
+            public fn make(x: Int) -> Token effects() {
+                return Token(x);
+            }
+
+            public fn read(t: Token) -> Int effects() {
+                return t.x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+            import a.Token;
+            import a.make;
+            import a.read;
+
+            public fn good() -> Int effects() {
+                val t: Token = a.make(42);
+                return a.read(t);
+            }
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(fileA, fileB);
+        assertEquals(0, res.exitCode(), "Same qualified type a.Token must be accepted: " + res.stdout());
+    }
+
+    @Test
+    void qualifiedCallPreservesOwnershipAliasesAndRejectsDoubleSpend() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+
+            public fn echoBudget(b: Budget<Api>) -> Budget<Api> effects() {
+                return b;
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+            import a.echoBudget;
+
+            public fn spendTwice(b: Budget<Api>) -> Int effects() {
+                val c = a.echoBudget(b);
+                val b2 = Budget.spend(b, 1);
+                val c2 = Budget.spend(c, 1);
+                return 0;
+            }
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(fileA, fileB);
+        assertEquals(1, res.exitCode(), "Double-spending aliased budget via qualified call must fail: " + res.stdout());
+        assertTrue(
+            res.stdout().contains("NGJ-CAP-002") || res.stdout().contains("NGJ-BUDGET-001"),
+            "Expected NGJ-CAP-002 or NGJ-BUDGET-001: " + res.stdout()
+        );
+    }
+
+    @Test
+    void qualifiedCallConsumesProtocolTokenAndRejectsReuse() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+
+            public protocol Conn {
+                initial Open;
+                states Open, Closed;
+                final Closed;
+                transition close(Open) -> Closed effects();
+            }
+
+            public fn closeConn(consume c: Conn<Open>) -> Conn<Closed> effects() {
+                return c.close();
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+            import a.Conn;
+            import a.closeConn;
+
+            public fn useTwice() -> Int effects() {
+                val c1 = Conn.open();
+                val c2 = a.closeConn(c1);
+                val c3 = a.closeConn(c1);
+                return 0;
+            }
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(fileA, fileB);
+        assertEquals(1, res.exitCode(), "Reusing consumed protocol token across qualified call must fail: " + res.stdout());
+        assertTrue(res.stdout().contains("NGJ-PROTO-004"), "Expected NGJ-PROTO-004: " + res.stdout());
+    }
+}

@@ -192,7 +192,22 @@ public final class TypeNormalizer {
                     }
                 }
                 List<TypeExpr> args = g.typeArgs().stream().map(a -> resolve(a, seen, moduleContext)).toList();
-                yield new GenericTypeExpr(g.name(), args, g.span());
+                boolean changed = false;
+                for (int i = 0; i < args.size(); i++) {
+                    if (args.get(i) != g.typeArgs().get(i)) {
+                        changed = true;
+                        break;
+                    }
+                }
+                if (!changed) {
+                    yield g;
+                }
+                GenericTypeExpr resolved = new GenericTypeExpr(g.name(), args, g.span());
+                TopLevelDecl target = typeTargets.get(g);
+                if (target != null) {
+                    typeTargets.put(resolved, target);
+                }
+                yield resolved;
             }
             case UnitTypeExpr u -> u;
             case CapabilityTypeExpr c -> {

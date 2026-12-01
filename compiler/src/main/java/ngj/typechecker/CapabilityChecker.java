@@ -860,9 +860,9 @@ public final class CapabilityChecker {
         if (resolved == null) return false;
         return switch (resolved) {
             case CapabilityTypeExpr _ -> false;
-            case SimpleTypeExpr s -> isOwnedLinearNamedType(s.name(), List.of(), visiting);
+            case SimpleTypeExpr s -> isOwnedLinearNamedType(s, s.name(), List.of(), visiting);
             case GenericTypeExpr g -> {
-                if (isOwnedLinearNamedType(g.name(), g.typeArgs(), visiting)) yield true;
+                if (isOwnedLinearNamedType(g, g.name(), g.typeArgs(), visiting)) yield true;
                 if (g.name().equals("Option") || g.name().equals("Result") || g.name().equals("Pair")) {
                     yield g.typeArgs().stream().anyMatch(a -> typeContainsOwnedLinear(a, visiting));
                 }
@@ -875,29 +875,33 @@ public final class CapabilityChecker {
         };
     }
 
-    private boolean isOwnedLinearNamedType(String name, List<TypeExpr> typeArgs, Set<String> visiting) {
+    private boolean isOwnedLinearNamedType(TypeExpr typeNode, String name, List<TypeExpr> typeArgs, Set<String> visiting) {
         if (name.equals("Arena") || name.equals("OwnedBytes") || name.equals("Budget")) {
             return true;
         }
-        TopLevelDecl td = typeDecls.get(name);
-        if (td instanceof RecordDecl r && visiting.add(name)) {
+        TopLevelDecl td = typedProgram.resolveTypeTarget(typeNode);
+        if (td == null) {
+            td = typeDecls.get(name);
+        }
+        String visitKey = td != null && typedProgram.qualifiedName(td) != null ? typedProgram.qualifiedName(td) : name;
+        if (td instanceof RecordDecl r && visiting.add(visitKey)) {
             boolean found = r.params().stream().anyMatch(p -> typeContainsOwnedLinear(p.type(), visiting));
-            visiting.remove(name);
+            visiting.remove(visitKey);
             return found;
         }
-        if (td instanceof DataDecl d && visiting.add(name)) {
+        if (td instanceof DataDecl d && visiting.add(visitKey)) {
             boolean found = d.fields().stream().anyMatch(f -> typeContainsOwnedLinear(f.type(), visiting));
-            visiting.remove(name);
+            visiting.remove(visitKey);
             return found;
         }
-        if (td instanceof EnumDecl e && visiting.add(name)) {
+        if (td instanceof EnumDecl e && visiting.add(visitKey)) {
             Map<String, TypeExpr> subst = new LinkedHashMap<>();
             for (int i = 0; i < Math.min(e.typeParams().size(), typeArgs.size()); i++) {
                 subst.put(e.typeParams().get(i), typeArgs.get(i));
             }
             boolean found = e.variants().stream().anyMatch(v -> v.fields().stream().anyMatch(
                 f -> typeContainsOwnedLinear(TypeNormalizer.substituteTypeParams(f.type(), subst), visiting)));
-            visiting.remove(name);
+            visiting.remove(visitKey);
             return found;
         }
         return false;
@@ -1871,7 +1875,7 @@ public final class CapabilityChecker {
                     }
                     yield fields.isEmpty() ? AliasGraph.EMPTY : new AliasGraph(Set.of(), Map.of(), fields);
                 }
-                if (rawCallee instanceof IdentExpr id) {
+                if (callFnTarget == null && rawCallee instanceof IdentExpr id) {
                     TopLevelDecl td = typeDecls.get(id.name());
                     if (td instanceof RecordDecl r) {
                         Map<String, AliasGraph> fields = new LinkedHashMap<>();
@@ -1893,49 +1897,52 @@ public final class CapabilityChecker {
                         }
                         yield fields.isEmpty() ? AliasGraph.EMPTY : new AliasGraph(Set.of(), Map.of(), fields);
                     }
-                    FnDecl fn = callFnTarget != null ? callFnTarget : fnDecls.get(id.name());
-                    if (fn != null) {
-                        if (fn.body() != null && visitingFns.add(fn.name())) {
-                            try {
-                                Map<String, AliasGraph> paramGraphs = new LinkedHashMap<>();
-                                Map<String, TypeExpr> paramTypes = new LinkedHashMap<>();
-                                Set<String> calleeConsumed = getConsumedParamPaths(fn);
-                                for (int i = 0; i < fn.params().size(); i++) {
-                                    Param p = fn.params().get(i);
-                                    TypeExpr pt = typedProgram.resolveAlias(p.type());
-                                    if (pt != null) {
-                                        paramTypes.put(p.name(), pt);
-                                    }
-                                    if (!p.isConsume() && !calleeConsumed.contains(p.name()) && i < c.args().size()) {
-                                        paramGraphs.put(
-                                            p.name(),
-                                            computeAliasGraph(c.args().get(i), env, localGraphs, localTypes, inCalleeBody, visitingFns)
-                                        );
-                                    } else {
-                                        paramGraphs.put(p.name(), AliasGraph.EMPTY);
-                                    }
+                }
+                FnDecl fn = callFnTarget != null ? callFnTarget
+                    : (rawCallee instanceof IdentExpr id && !localTypes.containsKey(id.name()) && !env.types.containsKey(id.name())
+                        ? fnDecls.get(id.name()) : null);
+                if (fn != null) {
+                    String fnKey = typedProgram.qualifiedName(fn) != null ? typedProgram.qualifiedName(fn) : fn.name();
+                    if (fn.body() != null && visitingFns.add(fnKey)) {
+                        try {
+                            Map<String, AliasGraph> paramGraphs = new LinkedHashMap<>();
+                            Map<String, TypeExpr> paramTypes = new LinkedHashMap<>();
+                            Set<String> calleeConsumed = getConsumedParamPaths(fn);
+                            for (int i = 0; i < fn.params().size(); i++) {
+                                Param p = fn.params().get(i);
+                                TypeExpr pt = typedProgram.resolveAlias(p.type());
+                                if (pt != null) {
+                                    paramTypes.put(p.name(), pt);
                                 }
-                                yield collectBlockReturnAliasGraph(fn.body(), env, paramGraphs, paramTypes, visitingFns);
-                            } finally {
-                                visitingFns.remove(fn.name());
-                            }
-                        }
-                        // Recursive call fallback: conservatively preserve non-consumed resource args if returning non-primitive
-                        TypeExpr retType = typedProgram.resolveAlias(fn.returnType());
-                        if (!isPrimitiveValueType(retType)) {
-                            AliasGraph merged = AliasGraph.EMPTY;
-                            for (int i = 0; i < Math.min(fn.params().size(), c.args().size()); i++) {
-                                if (!fn.params().get(i).isConsume()) {
-                                    AliasGraph ag = computeAliasGraph(c.args().get(i), env, localGraphs, localTypes, inCalleeBody, visitingFns);
-                                    if (containsResourceOwnership(ag, env)) {
-                                        merged = AliasGraph.merge(merged, ag);
-                                    }
+                                if (!p.isConsume() && !calleeConsumed.contains(p.name()) && i < c.args().size()) {
+                                    paramGraphs.put(
+                                        p.name(),
+                                        computeAliasGraph(c.args().get(i), env, localGraphs, localTypes, inCalleeBody, visitingFns)
+                                    );
+                                } else {
+                                    paramGraphs.put(p.name(), AliasGraph.EMPTY);
                                 }
                             }
-                            yield merged;
+                            yield collectBlockReturnAliasGraph(fn.body(), env, paramGraphs, paramTypes, visitingFns);
+                        } finally {
+                            visitingFns.remove(fnKey);
                         }
-                        yield AliasGraph.EMPTY;
                     }
+                    // Recursive call fallback: conservatively preserve non-consumed resource args if returning non-primitive
+                    TypeExpr retType = typedProgram.resolveAlias(fn.returnType());
+                    if (!isPrimitiveValueType(retType)) {
+                        AliasGraph merged = AliasGraph.EMPTY;
+                        for (int i = 0; i < Math.min(fn.params().size(), c.args().size()); i++) {
+                            if (!fn.params().get(i).isConsume()) {
+                                AliasGraph ag = computeAliasGraph(c.args().get(i), env, localGraphs, localTypes, inCalleeBody, visitingFns);
+                                if (containsResourceOwnership(ag, env)) {
+                                    merged = AliasGraph.merge(merged, ag);
+                                }
+                            }
+                        }
+                        yield merged;
+                    }
+                    yield AliasGraph.EMPTY;
                 }
                 if (rawCallee instanceof FieldAccessExpr) {
                     yield AliasGraph.EMPTY;

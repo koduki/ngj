@@ -2585,22 +2585,30 @@ public final class TypeChecker {
                 }
             }
             if (matched != null) {
-                return new GenericTypeExpr(staticTarget,
+                GenericTypeExpr retType = new GenericTypeExpr(staticTarget,
                     List.of(new SimpleTypeExpr(matched.toState(), call.span())),
                     call.span());
+                typeTargets.put(retType, proto);
+                return retType;
             }
-            return new SimpleTypeExpr(staticTarget, call.span());
+            SimpleTypeExpr retType = new SimpleTypeExpr(staticTarget, call.span());
+            typeTargets.put(retType, proto);
+            return retType;
         }
         if (protocolEnv.containsKey(objTypeName)) {
             var proto = protocolEnv.get(objTypeName);
             for (var t : proto.transitions()) {
                 if (t.name().equals(method)) {
-                    return new GenericTypeExpr(objTypeName,
+                    GenericTypeExpr retType = new GenericTypeExpr(objTypeName,
                         List.of(new SimpleTypeExpr(t.toState(), call.span())),
                         call.span());
+                    typeTargets.put(retType, proto);
+                    return retType;
                 }
             }
-            return new SimpleTypeExpr(objTypeName, call.span());
+            SimpleTypeExpr retType = new SimpleTypeExpr(objTypeName, call.span());
+            typeTargets.put(retType, proto);
+            return retType;
         }
         if (objType != null && resolvedObjType instanceof TupleTypeExpr) {
             TypeExpr tupField = new TypeNormalizer(aliasEnv, recordEnv, dataEnv, enumEnv)
@@ -2716,9 +2724,42 @@ public final class TypeChecker {
         }
     }
 
+    private TypeNormalizer currentNormalizer() {
+        return new TypeNormalizer(
+            aliasEnv, recordEnv, dataEnv, enumEnv,
+            typeTargets, declModules,
+            qualifiedAliasEnv, qualifiedRecordEnv, qualifiedDataEnv, qualifiedEnumEnv
+        );
+    }
+
     private TypeExpr unwrapAndExpand(TypeExpr type, Set<String> visiting) {
         if (type == null) return null;
-        return TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(type);
+        return currentNormalizer().unwrapToCarrier(type);
+    }
+
+    private TopLevelDecl resolveTypeTargetForCompare(TypeExpr type) {
+        if (type == null) return null;
+        return typeTargets.get(type);
+    }
+
+    private boolean sameQualifiedDecl(TopLevelDecl a, TopLevelDecl b) {
+        if (a == b) return true;
+        String modA = declModules.getOrDefault(a, "");
+        String modB = declModules.getOrDefault(b, "");
+        return qualify(modA, declName(a)).equals(qualify(modB, declName(b)));
+    }
+
+    private static String declName(TopLevelDecl decl) {
+        return switch (decl) {
+            case FnDecl fn -> fn.name();
+            case RecordDecl r -> r.name();
+            case DataDecl d -> d.name();
+            case EnumDecl e -> e.name();
+            case TypeAliasDecl ta -> ta.name();
+            case ProtocolDecl p -> p.name();
+            case SpecFnDecl s -> s.name();
+            case LemmaDecl l -> l.name();
+        };
     }
 
     private boolean isAssignable(TypeExpr target, TypeExpr source) {
@@ -2764,6 +2805,26 @@ public final class TypeChecker {
             return true;
         }
 
+        TopLevelDecl targetDecl = resolveTypeTargetForCompare(expTarget);
+        TopLevelDecl sourceDecl = resolveTypeTargetForCompare(expSource);
+        if (targetDecl != null && sourceDecl != null) {
+            if (!sameQualifiedDecl(targetDecl, sourceDecl)) {
+                return false;
+            }
+            if (expTarget instanceof GenericTypeExpr targetGen && expSource instanceof GenericTypeExpr sourceGen) {
+                if (targetGen.typeArgs().size() != sourceGen.typeArgs().size()) return false;
+                for (int i = 0; i < targetGen.typeArgs().size(); i++) {
+                    if (!isAssignable(targetGen.typeArgs().get(i), sourceGen.typeArgs().get(i))) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if (targetDecl != null || sourceDecl != null) {
+            return false;
+        }
+
         if (targetName.equals(sourceName)) {
             if (targetName.equals("Bytes") && (expTarget instanceof SimpleTypeExpr || expSource instanceof SimpleTypeExpr)) {
                 return true;
@@ -2784,7 +2845,7 @@ public final class TypeChecker {
 
     private String getTypeName(TypeExpr type) {
         if (type == null) return "";
-        TypeExpr carrier = TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(type);
+        TypeExpr carrier = currentNormalizer().unwrapToCarrier(type);
         if (carrier == null) return "";
         return switch (carrier) {
             case SimpleTypeExpr simple -> simple.name();
