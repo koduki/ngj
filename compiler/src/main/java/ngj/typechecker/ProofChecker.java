@@ -356,12 +356,13 @@ public final class ProofChecker {
                 FnDecl resolvedFn = !localIdentCallee ? typedProgram.resolveCallTarget(call) : null;
                 if (resolvedFn != null) {
                     TypeExpr retType = ctx.vcGen.resolveAliasType(resolvedFn.returnType());
+                    String fnSym = typedProgram.qualifiedName(resolvedFn);
                     if (!resolvedFn.effects().isEmpty()) {
-                        yield EvalResult.unsupported("impure_fn_call:" + resolvedFn.name(), retType);
+                        yield EvalResult.unsupported("impure_fn_call:" + fnSym, retType);
                     }
                     boolean isLong = ctx.vcGen.isLong(retType);
                     SmtExpr.Sort retSort = ctx.vcGen.sortOf(retType);
-                    yield EvalResult.of(new SmtExpr.UfApp(resolvedFn.name(), evaluatedArgs, retSort), isLong, retType);
+                    yield EvalResult.of(new SmtExpr.UfApp(fnSym, evaluatedArgs, retSort), isLong, retType);
                 }
                 TopLevelDecl ctorTarget = !localIdentCallee ? typedProgram.resolveCallConstructorTarget(call) : null;
                 if (ctorTarget != null) {

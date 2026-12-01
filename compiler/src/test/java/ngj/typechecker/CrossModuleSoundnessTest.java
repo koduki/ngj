@@ -376,4 +376,77 @@ class CrossModuleSoundnessTest {
         assertEquals(1, res.exitCode(), "User-defined record Bool must not match builtin adapter carrier: " + res.stdout());
         assertTrue(res.stdout().contains("NGJ-INTEROP-003"), "Expected NGJ-INTEROP-003: " + res.stdout());
     }
+
+    @Test
+    void resolvedNominalDoesNotExpandUnrelatedAlias() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+            import b.read;
+
+            public type Value = Int;
+
+            public fn badCaller() -> Int effects() {
+                return b.read(42);
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+
+            public record Value(x: Int);
+
+            public fn read(v: Value) -> Int effects() {
+                return v.x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(fileA, fileB);
+        assertEquals(1, res.exitCode(), "b.read(42) must not expand a.Value alias over b.record Value: " + res.stdout());
+        assertTrue(res.stdout().contains("NGJ-TYPE-002"), "Expected NGJ-TYPE-002: " + res.stdout());
+    }
+
+    @Test
+    void smtVerificationQualifiesPureFunctionSymbolsByPackage() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+            import b.require;
+
+            public fn value() -> Int effects() {
+                return 1;
+            }
+
+            public fn badCaller() -> Int effects() {
+                return require(value());
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+
+            public fn value() -> Int effects() {
+                return 2;
+            }
+
+            public fn require(x: Int) -> Int effects()
+                requires (x == value())
+            {
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[] { "check", "--format=json", "--profile=proof-required", "--verify=smt", "--smt-backend=jvm", fileA.toString(), fileB.toString() },
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        String stdout = out.toString(StandardCharsets.UTF_8);
+        assertEquals(1, code, "a.value() != b.value() must not prove b.require precondition: " + stdout);
+        assertTrue(stdout.contains("NGJ-VERIFY-001"), "Expected NGJ-VERIFY-001: " + stdout);
+    }
 }

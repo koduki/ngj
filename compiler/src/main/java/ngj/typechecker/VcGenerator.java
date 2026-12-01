@@ -234,16 +234,15 @@ public final class VcGenerator {
                     .map(a -> translateExpr(a, varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, false)).toList();
                 FnDecl resolvedCallFn = typedProgram != null ? typedProgram.resolveCallTarget(call) : null;
                 if (resolvedCallFn != null && !(rawCallee instanceof IdentExpr id && isLocalBinding(id.name(), varSorts, ssaEnv, varTypes))) {
+                    String fnSym = typedProgram.qualifiedName(resolvedCallFn);
                     if (!resolvedCallFn.effects().isEmpty()) {
-                        yield new SmtExpr.UnsupportedExpr("impure_fn_call:" + resolvedCallFn.name());
+                        yield new SmtExpr.UnsupportedExpr("impure_fn_call:" + fnSym);
                     }
-                    yield new SmtExpr.UfApp(resolvedCallFn.name(), args, sortOf(resolvedCallFn.returnType()));
+                    yield new SmtExpr.UfApp(fnSym, args, sortOf(resolvedCallFn.returnType()));
                 }
                 TopLevelDecl ctorTarget = typedProgram != null ? typedProgram.resolveCallConstructorTarget(call) : null;
                 if (ctorTarget != null && !(rawCallee instanceof IdentExpr id && isLocalBinding(id.name(), varSorts, ssaEnv, varTypes))) {
-                    String sym = ctorTarget instanceof RecordDecl r ? r.name()
-                        : ctorTarget instanceof DataDecl d ? d.name()
-                        : call.callee().toString();
+                    String sym = typedProgram.qualifiedName(ctorTarget);
                     yield new SmtExpr.UfApp(sym, args, Sort.INT);
                 }
                 if (rawCallee instanceof IdentExpr id && !isLocalBinding(id.name(), varSorts, ssaEnv, varTypes)) {

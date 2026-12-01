@@ -147,8 +147,8 @@ public final class TypeNormalizer {
 
     private TypeAliasDecl findTypeAlias(TypeExpr typeNode, String name, String moduleContext) {
         TopLevelDecl target = typeTargets.get(typeNode);
-        if (target instanceof TypeAliasDecl ta) {
-            return ta;
+        if (target != null) {
+            return target instanceof TypeAliasDecl ta ? ta : null;
         }
         if (moduleContext != null) {
             TypeAliasDecl modAlias = qualifiedTypeAliases.get(qualify(moduleContext, name));
@@ -338,12 +338,16 @@ public final class TypeNormalizer {
                     return resolve(p.type());
                 }
             }
+            return null;
         } else if (target instanceof DataDecl data) {
             for (FieldDecl f : data.fields()) {
                 if (f.name().equals(fieldName)) {
                     return resolve(f.type());
                 }
             }
+            return null;
+        } else if (target != null) {
+            return null;
         }
         RecordDecl rec = qualifiedRecordDecls.getOrDefault(typeName, recordDecls.get(typeName));
         if (rec != null) {
