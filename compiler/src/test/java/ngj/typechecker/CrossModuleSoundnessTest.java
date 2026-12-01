@@ -359,4 +359,21 @@ class CrossModuleSoundnessTest {
         RunResult res = checkFiles(file);
         assertEquals(0, res.exitCode(), "Caller preceding callee with record param must succeed: " + res.stdout());
     }
+
+    @Test
+    void userDefinedNominalShadowingBuiltinRejectedInJavaAdapter() throws Exception {
+        Path file = tempDir.resolve("shadow_bool.ngj");
+        Files.writeString(file, """
+            package demo;
+
+            public record Bool(value: Int);
+
+            @java_adapter("java.lang.Boolean.parseBoolean")
+            public extern fn parse(s: String) -> Bool effects(FsRead);
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(file);
+        assertEquals(1, res.exitCode(), "User-defined record Bool must not match builtin adapter carrier: " + res.stdout());
+        assertTrue(res.stdout().contains("NGJ-INTEROP-003"), "Expected NGJ-INTEROP-003: " + res.stdout());
+    }
 }

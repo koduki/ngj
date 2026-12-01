@@ -236,6 +236,7 @@ public final class JavaInteropResolver {
     private static int paramMatchScore(TypeExpr ngjType, Class<?> javaType, TypeNormalizer normalizer) {
         TypeExpr carrier = normalizer != null ? normalizer.unwrapToCarrier(ngjType) : ngjType;
         if (carrier == null) return -1;
+        if (normalizer != null && normalizer.resolveTypeTarget(carrier) != null) return -1;
         return switch (carrier) {
             case SimpleTypeExpr s -> switch (s.name()) {
                 case "Int" -> javaType == int.class ? 2 : (javaType == Integer.class ? 1 : -1);
@@ -258,6 +259,7 @@ public final class JavaInteropResolver {
     private static int returnMatchScore(TypeExpr ngjType, Class<?> javaType, TypeNormalizer normalizer) {
         TypeExpr carrier = normalizer != null ? normalizer.unwrapToCarrier(ngjType) : ngjType;
         if (carrier == null) return -1;
+        if (normalizer != null && normalizer.resolveTypeTarget(carrier) != null) return -1;
         return switch (carrier) {
             case UnitTypeExpr _ -> javaType == void.class ? 2 : -1;
             case SimpleTypeExpr s -> {
@@ -278,7 +280,9 @@ public final class JavaInteropResolver {
                 }
                 if ("Result".equals(g.name()) && g.typeArgs().size() == 2) {
                     TypeExpr errCarrier = normalizer != null ? normalizer.unwrapToCarrier(g.typeArgs().get(1)) : g.typeArgs().get(1);
-                    if (errCarrier instanceof SimpleTypeExpr errSimple && "AdapterError".equals(errSimple.name())) {
+                    if ((normalizer == null || normalizer.resolveTypeTarget(errCarrier) == null)
+                        && errCarrier instanceof SimpleTypeExpr errSimple
+                        && "AdapterError".equals(errSimple.name())) {
                         yield returnMatchScore(g.typeArgs().get(0), javaType, normalizer);
                     }
                 }
@@ -291,6 +295,7 @@ public final class JavaInteropResolver {
 
     private static int boxedReferenceMatchScore(TypeExpr innerNgjType, Class<?> javaType, TypeNormalizer normalizer) {
         TypeExpr inner = normalizer != null ? normalizer.unwrapToCarrier(innerNgjType) : innerNgjType;
+        if (normalizer != null && normalizer.resolveTypeTarget(inner) != null) return -1;
         if (inner instanceof SimpleTypeExpr s) {
             return switch (s.name()) {
                 case "Int" -> javaType == Integer.class ? 2 : -1;

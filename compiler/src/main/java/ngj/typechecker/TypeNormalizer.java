@@ -64,6 +64,10 @@ public final class TypeNormalizer {
         return new TypeNormalizer(typeAliases, Map.of(), Map.of(), Map.of());
     }
 
+    public TopLevelDecl resolveTypeTarget(TypeExpr type) {
+        return type != null ? typeTargets.get(type) : null;
+    }
+
     public static TypeNormalizer fromDecls(
         Map<String, TypeAliasDecl> typeAliases,
         Map<String, TopLevelDecl> typeDecls
