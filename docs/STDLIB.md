@@ -116,19 +116,36 @@ fn fromInt(x: Int) -> Result<Byte, RangeError> effects() { ... }
 
 ### 2.5 Float / Double (IEEE 754)
 
-```
+```scala
 value data Float {
-    // Internal: wraps JVM float
+    // Internal: wraps JVM float (1-slot)
 }
 
 value data Double {
-    // Internal: wraps JVM double
+    // Internal: wraps JVM double (2-slot)
 }
 
-// Note: NaN == NaN is false (IEEE 754 semantics)
-// Use isNaN(x) for NaN checks
-fn isNaN(x: Float) -> Bool effects() { ... }
-fn isNaN(x: Double) -> Bool effects() { ... }
+// Arithmetic & comparisons: +, -, *, /, %, unary -, ==, !=, <, <=, >, >=
+// Note: NaN == NaN is false (IEEE 754 semantics via fcmpl/fcmpg/dcmpl/dcmpg)
+// Structural equals / hashCode on records and enum variants use Float.compare / Double.compare.
+
+// Receiver methods on Float:
+x.isNaN() -> Bool
+x.isInfinite() -> Bool
+x.toInt() -> Int
+x.toLong() -> Long
+x.toFloat() -> Float
+x.toDouble() -> Double
+x.toString() -> String
+
+// Receiver methods on Double:
+x.isNaN() -> Bool
+x.isInfinite() -> Bool
+x.toInt() -> Int
+x.toLong() -> Long
+x.toFloat() -> Float
+x.toDouble() -> Double
+x.toString() -> String
 ```
 
 ## 3. Option Type
@@ -457,3 +474,83 @@ JavaAdapter.process(nums)  // Int values boxed to Integer at boundary
 - Value types enable stack allocation and flattening (JVM optimization)
 - Immutable lists use structural sharing where possible
 - Generic specialization for value types is a future optimization
+
+## 10. String Type
+
+`String` is an immutable UTF-8 text value type backed by `ngj.runtime.StringRuntime` (locale-independent `Locale.ROOT`, null-rejecting, literal delimiter splitting).
+
+### 10.1 Concatenation & Formatting
+
+- `String + String -> String` performs string concatenation.
+- `.toString() -> String` is supported on `Int`, `Long`, `Bool`, `Float`, `Double`, and `String` (never on `Secret<T>`).
+
+### 10.2 Receiver Methods
+
+```scala
+s.length() -> Int
+s.isEmpty() -> Bool
+s.contains(sub: String) -> Bool
+s.startsWith(prefix: String) -> Bool
+s.endsWith(suffix: String) -> Bool
+s.trim() -> String
+s.toUpperCase() -> String
+s.toLowerCase() -> String
+s.replace(target: String, replacement: String) -> String
+s.split(delimiter: String) -> List<String>          // literal delimiter (non-regex)
+s.substring(start: Int, end: Int) -> Option<String> // None() on out-of-bounds
+s.indexOf(sub: String) -> Option<Int>               // None() when not found
+s.toString() -> String
+```
+
+### 10.3 Static Helpers
+
+```scala
+String.join(delimiter: String, parts: List<String>) -> String
+String.parseInt(s: String) -> Option<Int>
+String.parseLong(s: String) -> Option<Long>
+String.parseDouble(s: String) -> Option<Double>
+```
+
+Unknown methods on `String` (or `Map` / primitive receivers) emit `NGJ-TYPE-025`.
+
+## 11. Map<K, V> Type
+
+`Map<K, V>` is an **immutable** value-semantics map backed by `ngj.runtime.MapRuntime` (unmodifiable `LinkedHashMap` preserving deterministic insertion order, rejecting `null` keys and values, and supporting structural `==`).
+
+### 11.1 Construction & Operations
+
+```scala
+// Construction
+val empty: Map<String, Int> = Map.empty();
+val m: Map<String, Int> = Map.of("a", 1, "b", 2);
+
+// Pure receiver methods (all return new values without mutating m)
+m.get(key: K) -> Option<V>
+m.put(key: K, value: V) -> Map<K, V>
+m.remove(key: K) -> Map<K, V>
+m.containsKey(key: K) -> Bool
+m.keys() -> List<K>
+m.values() -> List<V>
+m.size() -> Int
+m.isEmpty() -> Bool
+```
+
+## 12. Reflectionless JSON Codec (`@derive(JsonCodec)`)
+
+`@derive(JsonCodec)` generates reflectionless JSON serialization and deserialization on `record` and `enum` declarations (extending `ngj.runtime.BoundaryCodec`).
+
+```scala
+@derive(JsonCodec)
+public record User(name: String, age: Int, token: Secret<String>);
+
+// Generated methods:
+user.toJson() -> String
+User.fromJson(json: String) -> Result<User, String>
+```
+
+- **Enum tagging**: `enum` values serialize with a `"$tag"` discriminator field (`{"$tag":"VariantName", ...}`).
+- **`Option<T>` fields**: `null` or omitted JSON fields decode to `None()`.
+- **`Secret<T>` masking**: `Secret<T>` fields serialize as `"Secret(****)"` (never leaking plaintext).
+- **Java `record`-style accessors**: `record`, `data`, and `enum` variant classes also emit `public T fieldName()` accessor methods for Java interop.
+- **Diagnostics**: Invalid `@derive` targets/arguments or `Map<K, V>` with non-`String` keys emit `NGJ-DERIVE-001`; non-serializable fields or cycles emit `NGJ-SCHEMA-001`.
+

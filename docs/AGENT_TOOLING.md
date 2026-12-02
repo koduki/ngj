@@ -146,3 +146,10 @@ Capture/Separation診断では`read`/`update`/`consume`/寿命境界の発生位
 ## 7. v0.3構文と診断境界
 
 [EBNF.md](EBNF.md)の正規構文だけをcontextの生成例に使用する。旧構文の混在は移行診断（`NGJ-MIGRATE-*`）で示す。Result伝播先のfunction/lambda/fork境界IDを保持し、for callback内の`?`および`return`は明示的に拒否する（`NGJ-PROP-002`）。関数の`return`漏れ（`NGJ-RETURN-001`）、非`Unit`式文による戻り値消失（`NGJ-TYPE-016`）、`Option`への`?`（`NGJ-PROP-001`）、constructorの括弧不足は原因に即した診断を返す。全関数の型・Effectは明示署名から取得する。
+
+Step 2で追加された主要診断ID：
+- `NGJ-LEX-002`: 不正またはオーバーフローした浮動小数点リテラル（`Float` / `Double`）。
+- `NGJ-DERIVE-001`: 無効な`@derive`対象・引数、または`JsonCodec`における`String`以外の`Map<K, V>`キー型。
+- `NGJ-SCHEMA-001`: `@derive(JsonCodec)` / `@boundary_schema`におけるシリアライズ不可フィールドまたは循環参照。
+- `NGJ-TYPE-025`: `String` / `Map` / プリミティブ（`Int`, `Long`, `Bool`, `Float`, `Double`）レシーバ上の未知メソッド呼び出し。
+

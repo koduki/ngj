@@ -111,6 +111,7 @@ public final class NameResolver {
         builtinSymbols.put("Result", new Symbol("Result", Symbol.Kind.TYPE, true));
         builtinSymbols.put("Option", new Symbol("Option", Symbol.Kind.TYPE, true));
         builtinSymbols.put("List", new Symbol("List", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("Map", new Symbol("Map", Symbol.Kind.TYPE, true));
 
         // Standard error types and variants (STDLIB-07)
         builtinSymbols.put("AdapterError", new Symbol("AdapterError", Symbol.Kind.TYPE, true));

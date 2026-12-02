@@ -305,6 +305,8 @@ public final class ProofChecker {
                 yield switch (lit.kind()) {
                     case INT -> EvalResult.of(SmtExpr.intConst(((Number) lit.value()).longValue()), false, new SimpleTypeExpr("Int", lit.span()));
                     case LONG -> EvalResult.of(SmtExpr.intConst(((Number) lit.value()).longValue()), true, new SimpleTypeExpr("Long", lit.span()));
+                    case FLOAT -> EvalResult.unsupported("Unsupported literal: " + lit.kind(), new SimpleTypeExpr("Float", lit.span()));
+                    case DOUBLE -> EvalResult.unsupported("Unsupported literal: " + lit.kind(), new SimpleTypeExpr("Double", lit.span()));
                     case BOOL -> EvalResult.of(SmtExpr.boolConst((Boolean) lit.value()), false, new SimpleTypeExpr("Bool", lit.span()));
                     case STRING -> EvalResult.unsupported("Unsupported literal: " + lit.kind(), new SimpleTypeExpr("String", lit.span()));
                     case UNIT -> EvalResult.unsupported("Unsupported literal: " + lit.kind());
@@ -324,6 +326,12 @@ public final class ProofChecker {
                 String ssaName = ctx.ssaEnv.getOrDefault(id.name(), id.name());
                 SmtExpr.Sort sort = ctx.sorts.getOrDefault(ssaName, ctx.sorts.getOrDefault(id.name(), SmtExpr.Sort.INT));
                 TypeExpr varType = ctx.varTypes.get(ssaName);
+                if (varType == null) {
+                    varType = ctx.vcGen.resolveAliasType(typedProgram.typeOf(id));
+                }
+                if (ctx.vcGen.isUnsupportedSmtCarrier(varType)) {
+                    yield EvalResult.unsupported("Unsupported variable type: " + id.name(), varType);
+                }
                 boolean isLong = ctx.longVars.contains(ssaName) || ctx.vcGen.isLong(varType);
                 yield EvalResult.of(new SmtExpr.Var(ssaName, sort), isLong, varType);
             }
@@ -360,6 +368,9 @@ public final class ProofChecker {
                     if (!resolvedFn.effects().isEmpty()) {
                         yield EvalResult.unsupported("impure_fn_call:" + fnSym, retType);
                     }
+                    if (ctx.vcGen.isUnsupportedSmtCarrier(retType)) {
+                        yield EvalResult.unsupported("unsupported_fn_return:" + fnSym, retType);
+                    }
                     boolean isLong = ctx.vcGen.isLong(retType);
                     SmtExpr.Sort retSort = ctx.vcGen.sortOf(retType);
                     yield EvalResult.of(new SmtExpr.UfApp(fnSym, evaluatedArgs, retSort), isLong, retType);
@@ -382,6 +393,9 @@ public final class ProofChecker {
                         TypeExpr retType = ctx.vcGen.resolveAliasType(decl.returnType());
                         if (!decl.effects().isEmpty()) {
                             yield EvalResult.unsupported("impure_fn_call:" + id.name(), retType);
+                        }
+                        if (ctx.vcGen.isUnsupportedSmtCarrier(retType)) {
+                            yield EvalResult.unsupported("unsupported_fn_return:" + id.name(), retType);
                         }
                         boolean isLong = ctx.vcGen.isLong(retType);
                         SmtExpr.Sort retSort = ctx.vcGen.sortOf(retType);
@@ -409,6 +423,9 @@ public final class ProofChecker {
                         if (!fnType.effects().isEmpty()) {
                             yield EvalResult.unsupported("impure_callback_call", retType);
                         }
+                        if (ctx.vcGen.isUnsupportedSmtCarrier(retType)) {
+                            yield EvalResult.unsupported("unsupported_callback_return", retType);
+                        }
                         List<SmtExpr> allArgs = new ArrayList<>(evaluatedArgs.size() + 1);
                         allArgs.add(calleeRes.smt());
                         allArgs.addAll(evaluatedArgs);
@@ -428,13 +445,30 @@ public final class ProofChecker {
                             new SimpleTypeExpr(objId.name(), call.span())
                         );
                     }
-                    boolean isLong = fa.fieldName().equals("toLong");
-                    TypeExpr methodType = isLong ? new SimpleTypeExpr("Long", call.span()) : null;
+                    TypeExpr recvType = ctx.vcGen.inferExprType(fa.object(), ctx.varTypes, ctx.ssaEnv);
+                    if (recvType == null) {
+                        recvType = ctx.vcGen.resolveAliasType(typedProgram.typeOf(fa.object()));
+                    }
+                    TypeExpr methodType = ctx.vcGen.resolveAliasType(typedProgram.typeOf(call));
+                    if (methodType == null || (methodType instanceof SimpleTypeExpr s && s.name().equals("_"))) {
+                        methodType = ctx.vcGen.inferMethodCallReturnType(fa, call, ctx.varTypes, ctx.ssaEnv);
+                        if (methodType != null) {
+                            methodType = ctx.vcGen.resolveAliasType(methodType);
+                        }
+                    }
+                    if (ctx.vcGen.isUnsupportedSmtCarrier(recvType) || ctx.vcGen.isUnsupportedSmtCarrier(methodType)) {
+                        yield EvalResult.unsupported("Unsupported method call in VC: " + fa.fieldName(), methodType);
+                    }
+                    boolean isLong = ctx.vcGen.isLong(methodType);
+                    SmtExpr.Sort retSort = methodType != null ? ctx.vcGen.sortOf(methodType) : SmtExpr.Sort.INT;
+                    SmtExpr objSmt = calleeRes.smt() instanceof SmtExpr.UfApp uf && !uf.args().isEmpty()
+                        ? uf.args().get(0)
+                        : calleeRes.smt();
                     List<SmtExpr> methodArgs = new ArrayList<>(evaluatedArgs.size() + 1);
-                    methodArgs.add(calleeRes.smt());
+                    methodArgs.add(objSmt);
                     methodArgs.addAll(evaluatedArgs);
                     yield EvalResult.of(
-                        new SmtExpr.UfApp(VcGenerator.methodCallSymbol(fa.fieldName(), SmtExpr.Sort.INT, methodArgs), methodArgs, SmtExpr.Sort.INT),
+                        new SmtExpr.UfApp(VcGenerator.methodCallSymbol(fa.fieldName(), retSort, methodArgs), methodArgs, retSort),
                         isLong,
                         methodType
                     );
@@ -445,6 +479,9 @@ public final class ProofChecker {
                     TypeExpr retType = ctx.vcGen.resolveAliasType(fnType.returnType());
                     if (!fnType.effects().isEmpty()) {
                         yield EvalResult.unsupported("impure_callback_call", retType);
+                    }
+                    if (ctx.vcGen.isUnsupportedSmtCarrier(retType)) {
+                        yield EvalResult.unsupported("unsupported_callback_return", retType);
                     }
                     List<SmtExpr> allArgs = new ArrayList<>(evaluatedArgs.size() + 1);
                     allArgs.add(calleeRes.smt());
@@ -636,6 +673,16 @@ public final class ProofChecker {
                     ? new SimpleTypeExpr("Long", b.span())
                     : (left.type() != null ? left.type() : right.type());
                 TypeExpr boolType = new SimpleTypeExpr("Bool", b.span());
+                if (ctx.vcGen.isUnsupportedSmtCarrier(left.type())
+                    || ctx.vcGen.isUnsupportedSmtCarrier(right.type())
+                    || ctx.vcGen.isUnsupportedSmtCarrier(typedProgram.typeOf(b.left()))
+                    || ctx.vcGen.isUnsupportedSmtCarrier(typedProgram.typeOf(b.right()))) {
+                    TypeExpr resType = switch (b.op()) {
+                        case EQ, NE, LT, LE, GT, GE, AND, OR -> boolType;
+                        case ADD, SUB, MUL, DIV, MOD -> arithType;
+                    };
+                    yield EvalResult.unsupported("Unsupported binary operand type: " + b.op(), resType);
+                }
                 yield switch (b.op()) {
                     case ADD -> EvalResult.of(new SmtExpr.Add(l, r), arithLong, arithType);
                     case SUB -> EvalResult.of(new SmtExpr.Sub(l, r), arithLong, arithType);
@@ -658,6 +705,11 @@ public final class ProofChecker {
                 }
                 yield switch (u.op()) {
                     case NEG -> {
+                        if (ctx.vcGen.isUnsupportedSmtCarrier(op.type())
+                            || ctx.vcGen.isUnsupportedSmtCarrier(typedProgram.typeOf(u.operand()))
+                            || VcGenerator.containsUnsupported(op.smt())) {
+                            yield EvalResult.unsupported("Unsupported unary operand type", op.type());
+                        }
                         boolean isLong = op.isLong() || ctx.vcGen.isLong(op.type());
                         long minVal = isLong ? Long.MIN_VALUE : Integer.MIN_VALUE;
                         SmtExpr neg = new SmtExpr.Ite(
@@ -685,6 +737,11 @@ public final class ProofChecker {
                 TypeExpr fieldType = (recorded != null && !(recorded instanceof SimpleTypeExpr s && s.name().equals("_")))
                     ? recorded
                     : ctx.vcGen.resolveFieldType(obj.type(), fa.fieldName());
+                if (ctx.vcGen.isUnsupportedSmtCarrier(fieldType)
+                    || ctx.vcGen.isUnsupportedSmtCarrier(obj.type())
+                    || VcGenerator.containsUnsupported(obj.smt())) {
+                    yield EvalResult.unsupported("Unsupported field access type in VC", fieldType);
+                }
                 boolean isLong = ctx.vcGen.isLong(fieldType);
                 SmtExpr.Sort fieldSort = fieldType != null ? ctx.vcGen.sortOf(fieldType) : SmtExpr.Sort.INT;
                 yield EvalResult.of(

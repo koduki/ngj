@@ -27,8 +27,10 @@ their implementation status, and explicit exclusions.
 |------|-------------|--------|-------|
 | `Int` (i32) | Yes | ✅ | Overflow = fault |
 | `Long` (i64) | Yes | ✅ | Overflow = fault |
+| `Float` (f32) | Yes | ✅ | IEEE 754, 1-slot JVM `float`, `NGJ-LEX-002` on malformed literal |
+| `Double` (f64) | Yes | ✅ | IEEE 754, 2-slot JVM `double`, `NGJ-LEX-002` on malformed literal |
 | `Bool` | Yes | ✅ | `true`/`false` |
-| `String` | Yes | ✅ | Immutable UTF-8 |
+| `String` | Yes | ✅ | Immutable UTF-8 (`StringRuntime`, `+` concat, `.toString()`, helpers) |
 | `Unit` | Yes | ✅ | Implicit for side-effect statements |
 
 ### Value Types
@@ -105,6 +107,7 @@ their implementation status, and explicit exclusions.
 | `List<T>` | Yes | ✅ | Eager list backed by `java.util.List` |
 | `Nil()` | Yes | ✅ | Empty list constructor |
 | `listOf(...)` | Yes | ✅ | List literal constructor |
+| `Map<K, V>` | Yes | ✅ | Immutable ordered map (`MapRuntime`), `Map.empty()`, `Map.of(...)`, null-rejecting |
 
 ### Loops and Iteration
 
@@ -127,16 +130,18 @@ their implementation status, and explicit exclusions.
 | Integer overflow fault | Yes | ✅ | Runtime check via `Math.xxxExact` |
 | Short-circuit evaluation | Yes | ✅ | Left-to-right |
 
-### Java Interop
+### Java Interop & Serialization
 
 | Feature | MVP Required | Status | Notes |
 |---------|-------------|--------|-------|
 | `@java_adapter` / `extern fn` | Yes | ✅ | Static Java adapter boundary (`NGJ-INTEROP-001`/`002`/`003`), `null -> Option.None()`, `Result<T, AdapterError>` |
 | `@trusted_pure` + `--trusted-allowlist` | Yes | ✅ | Required for pure `effects()` `extern fn` declarations |
+| `@derive(JsonCodec)` / `@boundary_schema` | Yes | ✅ | Reflectionless `toJson()` / `fromJson()`, `enum` `$tag`, `Secret(****)` masking, `NGJ-DERIVE-001` / `NGJ-SCHEMA-001` |
+| Java `record`-style accessors | Yes | ✅ | `public T fieldName()` emitted on `record`, `data`, and `enum` variants |
 
-## CLI Coverage
+## CLI & Build Integration Coverage
 
-| Command | MVP Required | Status | Notes |
+| Command / Plugin | MVP Required | Status | Notes |
 |---------|-------------|--------|-------|
 | `ngjc check` | Yes | ✅ | Validate source (files or recursive directory walk) |
 | `ngjc context` | Yes | ✅ | Hole context retrieval |
@@ -148,6 +153,7 @@ their implementation status, and explicit exclusions.
 | `--classpath=<cp>` | Yes | ✅ | Classpath entries for `@java_adapter` Java signature verification |
 | `--target=java25` / `valhalla-compat` / `valhalla` | Yes | ✅ | `java25`/`valhalla-compat` emit major `69` w/ `ACC_IDENTITY`; `valhalla` emits major `72` preview |
 | Recursive directory input | Yes | ✅ | Deterministic sorted `*.ngj` discovery for `check`/`build` |
+| `dev.ngj` Gradle plugin & `mavenLocal()` | Yes | ✅ | `NgjExtension` (`target = "valhalla"`), `ngjCheck`, `compileNgj`, `ngj-compiler` + `ngj-runtime` |
 
 ### Exit Codes
 

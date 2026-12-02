@@ -55,9 +55,9 @@ public final class Main {
             }
 
             boolean bypassJdkCheck = false;
-            if ("build".equals(command)) {
-                var buildOpts = parseOptions(remainingArgs);
-                if ("java25".equals(buildOpts.target()) || "valhalla-compat".equals(buildOpts.target())) {
+            if ("build".equals(command) || "check".equals(command)) {
+                var targetOpts = parseOptions(remainingArgs);
+                if ("java25".equals(targetOpts.target()) || "valhalla-compat".equals(targetOpts.target())) {
                     bypassJdkCheck = true;
                 }
             }

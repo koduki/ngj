@@ -269,8 +269,9 @@ public final class TypeChecker {
         );
         typeEnv.put("Result", new TypeInfo(TypeInfo.Kind.GENERIC_ENUM, resultVariants));
 
-        // STDLIB-04: List is a value type generic collection
+        // STDLIB-04: List and Map are value type generic collections
         typeEnv.put("List", new TypeInfo(TypeInfo.Kind.GENERIC_VALUE, List.of("T")));
+        typeEnv.put("Map", new TypeInfo(TypeInfo.Kind.GENERIC_VALUE, List.of("K", "V")));
 
         // Phase 2-4 built-in types, capabilities, effects, and errors
         for (String name : List.of(
@@ -1052,6 +1053,8 @@ public final class TypeChecker {
             case LiteralExpr lit -> switch (lit.kind()) {
                 case INT -> new SimpleTypeExpr("Int", lit.span());
                 case LONG -> new SimpleTypeExpr("Long", lit.span());
+                case FLOAT -> new SimpleTypeExpr("Float", lit.span());
+                case DOUBLE -> new SimpleTypeExpr("Double", lit.span());
                 case BOOL -> new SimpleTypeExpr("Bool", lit.span());
                 case STRING -> new SimpleTypeExpr("String", lit.span());
                 case UNIT -> new UnitTypeExpr(lit.span());
@@ -1414,6 +1417,9 @@ public final class TypeChecker {
                         TypeExpr target = !call.typeArgs().isEmpty()
                             ? call.typeArgs().get(0)
                             : new SimpleTypeExpr("_", call.span());
+                        if (!call.typeArgs().isEmpty()) {
+                            checkTypeExists(target);
+                        }
                         yield new GenericTypeExpr("Result",
                             List.of(target, new SimpleTypeExpr("RefinementError", call.span())),
                             call.span());
@@ -2027,7 +2033,33 @@ public final class TypeChecker {
         var rightType = checkExpr(binary.right());
         
         return switch (binary.op()) {
-            case ADD, SUB, MUL, DIV, MOD -> {
+            case ADD -> {
+                if (leftType != null && rightType != null) {
+                    var leftName = getTypeName(leftType);
+                    var rightName = getTypeName(rightType);
+                    if (!leftName.equals(rightName)) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-TYPE-005",
+                            "Binary operation requires same types",
+                            binary.span(),
+                            new ExpectedActual(leftName),
+                            new ExpectedActual(rightName)
+                        ));
+                    }
+                    if (!leftName.equals("Int") && !leftName.equals("Long")
+                        && !leftName.equals("Float") && !leftName.equals("Double")
+                        && !leftName.equals("String")) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-TYPE-006",
+                            "Addition requires Int, Long, Float, Double, or String",
+                            binary.span()
+                        ));
+                    }
+                }
+                yield leftType;
+            }
+
+            case SUB, MUL, DIV, MOD -> {
                 if (leftType != null && rightType != null) {
                     var leftName = getTypeName(leftType);
                     var rightName = getTypeName(rightType);
@@ -2042,10 +2074,11 @@ public final class TypeChecker {
                         ));
                     }
                     
-                    if (!leftName.equals("Int") && !leftName.equals("Long")) {
+                    if (!leftName.equals("Int") && !leftName.equals("Long")
+                        && !leftName.equals("Float") && !leftName.equals("Double")) {
                         diagnostics.add(Diagnostic.error(
                             "NGJ-TYPE-006",
-                            "Arithmetic operation requires Int or Long",
+                            "Arithmetic operation requires Int, Long, Float, or Double",
                             binary.span()
                         ));
                     }
@@ -2053,7 +2086,43 @@ public final class TypeChecker {
                 yield leftType;
             }
             
-            case EQ, NE, LT, LE, GT, GE -> {
+            case EQ, NE -> {
+                if (leftType != null && rightType != null
+                    && !isAssignable(leftType, rightType) && !isAssignable(rightType, leftType)) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-005",
+                        "Comparison requires same types",
+                        binary.span(),
+                        new ExpectedActual(leftType.toString()),
+                        new ExpectedActual(rightType.toString())
+                    ));
+                }
+                yield new SimpleTypeExpr("Bool", binary.span());
+            }
+
+            case LT, LE, GT, GE -> {
+                if (leftType != null && rightType != null) {
+                    var leftName = getTypeName(leftType);
+                    var rightName = getTypeName(rightType);
+                    if (!leftName.equals(rightName) && !leftName.equals("_") && !rightName.equals("_")) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-TYPE-005",
+                            "Comparison requires same types",
+                            binary.span(),
+                            new ExpectedActual(leftName),
+                            new ExpectedActual(rightName)
+                        ));
+                    }
+                    if (!leftName.equals("Int") && !leftName.equals("Long")
+                        && !leftName.equals("Float") && !leftName.equals("Double")
+                        && !leftName.equals("_")) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-TYPE-006",
+                            "Ordering comparison requires Int, Long, Float, or Double",
+                            binary.span()
+                        ));
+                    }
+                }
                 yield new SimpleTypeExpr("Bool", binary.span());
             }
             
@@ -2084,10 +2153,11 @@ public final class TypeChecker {
             case NEG -> {
                 if (operandType != null) {
                     var name = getTypeName(operandType);
-                    if (!name.equals("Int") && !name.equals("Long")) {
+                    if (!name.equals("Int") && !name.equals("Long")
+                        && !name.equals("Float") && !name.equals("Double")) {
                         diagnostics.add(Diagnostic.error(
                             "NGJ-TYPE-008",
-                            "Negation requires Int or Long",
+                            "Negation requires Int, Long, Float, or Double",
                             unary.span()
                         ));
                     }
@@ -2593,6 +2663,13 @@ public final class TypeChecker {
                     }
                 }
                 if (!generic.name().equals("Budget")) {
+                    if (generic.name().equals("Map") && generic.typeArgs().size() != 2) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-TYPE-014",
+                            "Map requires exactly 2 type arguments <K, V>, got " + generic.typeArgs().size(),
+                            generic.span()
+                        ));
+                    }
                     for (var arg : generic.typeArgs()) {
                         checkTypeExists(arg, inScopeTypeParams);
                     }
@@ -2620,10 +2697,14 @@ public final class TypeChecker {
         for (var arg : call.args()) {
             argTypes.add(checkExpr(arg));
         }
-        var normalizer = TypeNormalizer.ofAliases(aliasEnv);
+        var normalizer = currentNormalizer();
         TypeExpr resolvedObjType = objType != null ? normalizer.unwrapToCarrier(objType) : null;
         String objTypeName = resolvedObjType != null ? getTypeName(resolvedObjType) : "";
-        String staticTarget = fa.object() instanceof IdentExpr id ? id.name() : "";
+        String qObjPath = extractQualifiedPath(fa.object());
+        String rootIdent = qObjPath != null
+            ? (qObjPath.contains(".") ? qObjPath.substring(0, qObjPath.indexOf('.')) : qObjPath)
+            : null;
+        String staticTarget = qObjPath != null && (rootIdent == null || lookupLocal(rootIdent) == null) ? qObjPath : "";
 
         if (staticTarget.equals("Arena")) {
             if (method.equals("new")) return new SimpleTypeExpr("Arena", call.span());
@@ -2666,6 +2747,50 @@ public final class TypeChecker {
         }
         if (staticTarget.equals("List") && method.equals("filter") && !argTypes.isEmpty()) {
             return argTypes.get(0);
+        }
+        if (staticTarget.equals("String")) {
+            return checkStringStaticMethod(method, call, argTypes);
+        }
+        if (staticTarget.equals("Map")) {
+            return checkMapStaticMethod(method, call, argTypes, normalizer);
+        }
+        if (!staticTarget.isEmpty()) {
+            TopLevelDecl staticDecl = resolveDeclByTypePath(staticTarget);
+            if (staticDecl instanceof TypeAliasDecl ta) {
+                TypeExpr target = normalizer.unwrapToCarrier(ta.targetType());
+                staticDecl = target != null ? resolveTypeTargetForCompare(target) : null;
+                if (staticDecl == null && target != null) {
+                    staticDecl = resolveDeclByTypePath(getTypeName(target));
+                }
+            }
+            if (hasJsonCodecOrBoundarySchema(staticDecl) && method.equals("fromJson")) {
+                checkFixedArgMethod("NGJ-TYPE-002", staticTarget + ".fromJson", call, argTypes,
+                    List.of(new SimpleTypeExpr("String", call.span())));
+                SimpleTypeExpr okType = new SimpleTypeExpr(staticTarget, call.span());
+                typeTargets.put(okType, staticDecl);
+                return new GenericTypeExpr("Result",
+                    List.of(okType, new SimpleTypeExpr("String", call.span())),
+                    call.span());
+            }
+            if (staticDecl instanceof RecordDecl rec
+                && rec.annotations().stream().anyMatch(a -> "boundary_schema".equals(a.name()))
+                && (method.equals("decodeJson") || method.equals("decodeBinary"))) {
+                SimpleTypeExpr okType = new SimpleTypeExpr(staticTarget, call.span());
+                typeTargets.put(okType, rec);
+                return new GenericTypeExpr("Result",
+                    List.of(okType, new SimpleTypeExpr("String", call.span())),
+                    call.span());
+            }
+            if (staticDecl instanceof RecordDecl || staticDecl instanceof EnumDecl) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-TYPE-025",
+                    method.equals("fromJson")
+                        ? "Type '" + staticTarget + "' does not have @derive(JsonCodec) or @boundary_schema for .fromJson()"
+                        : "Unknown static method '" + method + "' on type " + staticTarget,
+                    call.span()
+                ));
+                return null;
+            }
         }
         if (protocolEnv.containsKey(staticTarget)) {
             var proto = protocolEnv.get(staticTarget);
@@ -2744,6 +2869,65 @@ public final class TypeChecker {
                 }
             }
         }
+        if (objTypeName.equals("String")) {
+            return checkStringInstanceMethod(method, fa, call, argTypes);
+        }
+        if (objTypeName.equals("Map")) {
+            return checkMapInstanceMethod(method, fa, call, resolvedObjType, argTypes);
+        }
+        if (objTypeName.equals("List")) {
+            return checkListInstanceMethod(method, fa, call, resolvedObjType, argTypes);
+        }
+        if (objTypeName.equals("Int") || objTypeName.equals("Long")) {
+            return switch (method) {
+                case "toInt" -> { checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".toInt", call, argTypes, List.of()); yield new SimpleTypeExpr("Int", call.span()); }
+                case "toLong" -> { checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".toLong", call, argTypes, List.of()); yield new SimpleTypeExpr("Long", call.span()); }
+                case "toFloat" -> { checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".toFloat", call, argTypes, List.of()); yield new SimpleTypeExpr("Float", call.span()); }
+                case "toDouble" -> { checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".toDouble", call, argTypes, List.of()); yield new SimpleTypeExpr("Double", call.span()); }
+                case "toString" -> { checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".toString", call, argTypes, List.of()); yield new SimpleTypeExpr("String", call.span()); }
+                default -> {
+                    diagnostics.add(Diagnostic.error("NGJ-TYPE-025", "Unknown method '" + method + "' on type " + objTypeName, fa.span()));
+                    yield null;
+                }
+            };
+        }
+        if (objTypeName.equals("Float") || objTypeName.equals("Double")) {
+            return switch (method) {
+                case "toInt" -> { checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".toInt", call, argTypes, List.of()); yield new SimpleTypeExpr("Int", call.span()); }
+                case "toLong" -> { checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".toLong", call, argTypes, List.of()); yield new SimpleTypeExpr("Long", call.span()); }
+                case "toFloat" -> { checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".toFloat", call, argTypes, List.of()); yield new SimpleTypeExpr("Float", call.span()); }
+                case "toDouble" -> { checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".toDouble", call, argTypes, List.of()); yield new SimpleTypeExpr("Double", call.span()); }
+                case "isNaN" -> { checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".isNaN", call, argTypes, List.of()); yield new SimpleTypeExpr("Bool", call.span()); }
+                case "isInfinite" -> { checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".isInfinite", call, argTypes, List.of()); yield new SimpleTypeExpr("Bool", call.span()); }
+                case "toString" -> { checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".toString", call, argTypes, List.of()); yield new SimpleTypeExpr("String", call.span()); }
+                default -> {
+                    diagnostics.add(Diagnostic.error("NGJ-TYPE-025", "Unknown method '" + method + "' on type " + objTypeName, fa.span()));
+                    yield null;
+                }
+            };
+        }
+        if (objTypeName.equals("Bool")) {
+            if (method.equals("toString")) {
+                checkFixedArgMethod("NGJ-TYPE-014", "Bool.toString", call, argTypes, List.of());
+                return new SimpleTypeExpr("String", call.span());
+            }
+            diagnostics.add(Diagnostic.error("NGJ-TYPE-025", "Unknown method '" + method + "' on type Bool", fa.span()));
+            return null;
+        }
+        if (objTypeName.equals("Secret")) {
+            diagnostics.add(Diagnostic.error("NGJ-TYPE-025", "Method '" + method + "' is not allowed on Secret<T>", fa.span()));
+            return null;
+        }
+        if (objType != null && !objTypeName.isEmpty()) {
+            TopLevelDecl targetDecl = resolveTypeTargetForCompare(resolvedObjType);
+            if (targetDecl == null) {
+                targetDecl = resolveDeclByTypePath(objTypeName);
+            }
+            if (hasJsonCodecOrBoundarySchema(targetDecl) && method.equals("toJson")) {
+                checkFixedArgMethod("NGJ-TYPE-014", objTypeName + ".toJson", call, argTypes, List.of());
+                return new SimpleTypeExpr("String", call.span());
+            }
+        }
         if (method.equals("len") || method.equals("remaining") || method.equals("toLong")) {
             return new SimpleTypeExpr("Long", call.span());
         }
@@ -2772,7 +2956,7 @@ public final class TypeChecker {
         }
         if (objType != null && !objTypeName.isEmpty()) {
             var typeInfo = typeEnv.get(objTypeName);
-            if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.DATA) {
+            if (typeInfo != null && (typeInfo.kind() == TypeInfo.Kind.DATA || typeInfo.kind() == TypeInfo.Kind.ENUM)) {
                 diagnostics.add(Diagnostic.error(
                     "NGJ-TYPE-025",
                     "Unknown field '" + method + "' on type " + objTypeName,
@@ -2781,6 +2965,266 @@ public final class TypeChecker {
             }
         }
         return null;
+    }
+
+    private static boolean hasJsonCodecOrBoundarySchema(TopLevelDecl decl) {
+        List<Annotation> anns = switch (decl) {
+            case RecordDecl r -> r.annotations();
+            case EnumDecl e -> e.annotations();
+            case null, default -> List.of();
+        };
+        return anns.stream().anyMatch(a ->
+            "boundary_schema".equals(a.name())
+                || ("derive".equals(a.name()) && a.args().size() == 1 && "JsonCodec".equals(a.args().get(0)))
+        );
+    }
+
+    private void checkFixedArgMethod(
+        String typeErrorCode,
+        String label,
+        CallExpr call,
+        List<TypeExpr> argTypes,
+        List<TypeExpr> expectedTypes
+    ) {
+        if (call.args().size() != expectedTypes.size()) {
+            diagnostics.add(Diagnostic.error(
+                "NGJ-TYPE-014",
+                label + " requires " + expectedTypes.size() + " argument(s), got " + call.args().size(),
+                call.span()
+            ));
+            return;
+        }
+        for (int i = 0; i < expectedTypes.size(); i++) {
+            TypeExpr expected = expectedTypes.get(i);
+            TypeExpr actual = i < argTypes.size() ? argTypes.get(i) : null;
+            if (actual != null && expected != null && !isAssignable(expected, actual)) {
+                diagnostics.add(Diagnostic.error(
+                    typeErrorCode,
+                    "Type mismatch in argument " + (i + 1) + " of " + label,
+                    call.args().get(i).span(),
+                    new ExpectedActual(expected.toString()),
+                    new ExpectedActual(actual.toString())
+                ));
+            }
+        }
+    }
+
+    private TypeExpr checkStringStaticMethod(String method, CallExpr call, List<TypeExpr> argTypes) {
+        TypeExpr strType = new SimpleTypeExpr("String", call.span());
+        return switch (method) {
+            case "join" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "String.join", call, argTypes,
+                    List.of(strType, new GenericTypeExpr("List", List.of(strType), call.span())));
+                yield strType;
+            }
+            case "parseInt" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "String.parseInt", call, argTypes, List.of(strType));
+                yield new GenericTypeExpr("Option", List.of(new SimpleTypeExpr("Int", call.span())), call.span());
+            }
+            case "parseLong" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "String.parseLong", call, argTypes, List.of(strType));
+                yield new GenericTypeExpr("Option", List.of(new SimpleTypeExpr("Long", call.span())), call.span());
+            }
+            case "parseDouble" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "String.parseDouble", call, argTypes, List.of(strType));
+                yield new GenericTypeExpr("Option", List.of(new SimpleTypeExpr("Double", call.span())), call.span());
+            }
+            default -> {
+                diagnostics.add(Diagnostic.error("NGJ-TYPE-025", "Unknown static method '" + method + "' on String", call.span()));
+                yield null;
+            }
+        };
+    }
+
+    private TypeExpr checkStringInstanceMethod(String method, FieldAccessExpr fa, CallExpr call, List<TypeExpr> argTypes) {
+        TypeExpr strType = new SimpleTypeExpr("String", call.span());
+        TypeExpr intType = new SimpleTypeExpr("Int", call.span());
+        return switch (method) {
+            case "length" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.length", call, argTypes, List.of()); yield intType; }
+            case "isEmpty" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.isEmpty", call, argTypes, List.of()); yield new SimpleTypeExpr("Bool", call.span()); }
+            case "contains" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.contains", call, argTypes, List.of(strType)); yield new SimpleTypeExpr("Bool", call.span()); }
+            case "startsWith" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.startsWith", call, argTypes, List.of(strType)); yield new SimpleTypeExpr("Bool", call.span()); }
+            case "endsWith" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.endsWith", call, argTypes, List.of(strType)); yield new SimpleTypeExpr("Bool", call.span()); }
+            case "trim" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.trim", call, argTypes, List.of()); yield strType; }
+            case "toUpperCase" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.toUpperCase", call, argTypes, List.of()); yield strType; }
+            case "toLowerCase" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.toLowerCase", call, argTypes, List.of()); yield strType; }
+            case "replace" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.replace", call, argTypes, List.of(strType, strType)); yield strType; }
+            case "split" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.split", call, argTypes, List.of(strType)); yield new GenericTypeExpr("List", List.of(strType), call.span()); }
+            case "substring" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.substring", call, argTypes, List.of(intType, intType)); yield new GenericTypeExpr("Option", List.of(strType), call.span()); }
+            case "indexOf" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.indexOf", call, argTypes, List.of(strType)); yield new GenericTypeExpr("Option", List.of(intType), call.span()); }
+            case "toString" -> { checkFixedArgMethod("NGJ-TYPE-014", "String.toString", call, argTypes, List.of()); yield strType; }
+            default -> {
+                diagnostics.add(Diagnostic.error("NGJ-TYPE-025", "Unknown method '" + method + "' on type String", fa.span()));
+                yield null;
+            }
+        };
+    }
+
+    private TypeExpr checkMapStaticMethod(String method, CallExpr call, List<TypeExpr> argTypes, TypeNormalizer normalizer) {
+        if (method.equals("empty")) {
+            if (!call.args().isEmpty()) {
+                diagnostics.add(Diagnostic.error("NGJ-TYPE-014", "Map.empty takes no arguments", call.span()));
+            }
+            if (call.typeArgs().size() == 2) {
+                checkTypeExists(call.typeArgs().get(0));
+                checkTypeExists(call.typeArgs().get(1));
+                return new GenericTypeExpr("Map", List.of(call.typeArgs().get(0), call.typeArgs().get(1)), call.span());
+            }
+            if (!call.typeArgs().isEmpty()) {
+                diagnostics.add(Diagnostic.error("NGJ-TYPE-014", "Map.empty requires 0 or 2 type arguments", call.span()));
+            }
+            if (currentExpectedType != null) {
+                TypeExpr exp = normalizer.unwrapToCarrier(currentExpectedType);
+                if (exp instanceof GenericTypeExpr g && g.name().equals("Map") && g.typeArgs().size() == 2) {
+                    return new GenericTypeExpr("Map", List.of(g.typeArgs().get(0), g.typeArgs().get(1)), call.span());
+                }
+            }
+            return new GenericTypeExpr("Map",
+                List.of(new SimpleTypeExpr("_", call.span()), new SimpleTypeExpr("_", call.span())),
+                call.span());
+        }
+        if (method.equals("of")) {
+            if (call.args().size() % 2 != 0) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-TYPE-014",
+                    "Map.of requires an even number of arguments (key, value pairs)",
+                    call.span()
+                ));
+                return new GenericTypeExpr("Map",
+                    List.of(new SimpleTypeExpr("_", call.span()), new SimpleTypeExpr("_", call.span())),
+                    call.span());
+            }
+            if (call.args().isEmpty()) {
+                return new GenericTypeExpr("Map",
+                    List.of(new SimpleTypeExpr("_", call.span()), new SimpleTypeExpr("_", call.span())),
+                    call.span());
+            }
+            TypeExpr keyType = argTypes.get(0);
+            TypeExpr valType = argTypes.get(1);
+            for (int i = 2; i < argTypes.size(); i += 2) {
+                TypeExpr k = argTypes.get(i);
+                TypeExpr v = argTypes.get(i + 1);
+                if (keyType != null && k != null && !isAssignable(keyType, k)) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        "Map.of requires all keys to have the same type",
+                        call.args().get(i).span(),
+                        new ExpectedActual(keyType.toString()),
+                        new ExpectedActual(k.toString())
+                    ));
+                }
+                if (valType != null && v != null && !isAssignable(valType, v)) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        "Map.of requires all values to have the same type",
+                        call.args().get(i + 1).span(),
+                        new ExpectedActual(valType.toString()),
+                        new ExpectedActual(v.toString())
+                    ));
+                }
+            }
+            return new GenericTypeExpr("Map",
+                List.of(keyType != null ? keyType : new SimpleTypeExpr("_", call.span()),
+                    valType != null ? valType : new SimpleTypeExpr("_", call.span())),
+                call.span());
+        }
+        diagnostics.add(Diagnostic.error("NGJ-TYPE-025", "Unknown static method '" + method + "' on Map", call.span()));
+        return null;
+    }
+
+    private TypeExpr checkMapInstanceMethod(
+        String method,
+        FieldAccessExpr fa,
+        CallExpr call,
+        TypeExpr resolvedObjType,
+        List<TypeExpr> argTypes
+    ) {
+        TypeExpr keyType = resolvedObjType instanceof GenericTypeExpr g && g.typeArgs().size() >= 1
+            ? g.typeArgs().get(0) : new SimpleTypeExpr("_", call.span());
+        TypeExpr valType = resolvedObjType instanceof GenericTypeExpr g && g.typeArgs().size() >= 2
+            ? g.typeArgs().get(1) : new SimpleTypeExpr("_", call.span());
+        GenericTypeExpr mapType = new GenericTypeExpr("Map", List.of(keyType, valType), call.span());
+        return switch (method) {
+            case "get" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "Map.get", call, argTypes, List.of(keyType));
+                yield new GenericTypeExpr("Option", List.of(valType), call.span());
+            }
+            case "put" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "Map.put", call, argTypes, List.of(keyType, valType));
+                TypeExpr refinedKey = (keyType instanceof SimpleTypeExpr s && s.name().equals("_"))
+                    && !argTypes.isEmpty() && argTypes.get(0) != null
+                    ? argTypes.get(0) : keyType;
+                TypeExpr refinedVal = (valType instanceof SimpleTypeExpr s && s.name().equals("_"))
+                    && argTypes.size() >= 2 && argTypes.get(1) != null
+                    ? argTypes.get(1) : valType;
+                yield new GenericTypeExpr("Map", List.of(refinedKey, refinedVal), call.span());
+            }
+            case "remove" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "Map.remove", call, argTypes, List.of(keyType));
+                yield mapType;
+            }
+            case "containsKey" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "Map.containsKey", call, argTypes, List.of(keyType));
+                yield new SimpleTypeExpr("Bool", call.span());
+            }
+            case "keys" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "Map.keys", call, argTypes, List.of());
+                yield new GenericTypeExpr("List", List.of(keyType), call.span());
+            }
+            case "values" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "Map.values", call, argTypes, List.of());
+                yield new GenericTypeExpr("List", List.of(valType), call.span());
+            }
+            case "size" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "Map.size", call, argTypes, List.of());
+                yield new SimpleTypeExpr("Int", call.span());
+            }
+            case "isEmpty" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "Map.isEmpty", call, argTypes, List.of());
+                yield new SimpleTypeExpr("Bool", call.span());
+            }
+            default -> {
+                diagnostics.add(Diagnostic.error("NGJ-TYPE-025", "Unknown method '" + method + "' on type Map", fa.span()));
+                yield null;
+            }
+        };
+    }
+
+    private TypeExpr checkListInstanceMethod(
+        String method,
+        FieldAccessExpr fa,
+        CallExpr call,
+        TypeExpr resolvedObjType,
+        List<TypeExpr> argTypes
+    ) {
+        TypeExpr elemType = resolvedObjType instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()
+            ? g.typeArgs().get(0) : new SimpleTypeExpr("_", call.span());
+        return switch (method) {
+            case "length" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "List.length", call, argTypes, List.of());
+                yield new SimpleTypeExpr("Int", call.span());
+            }
+            case "isEmpty" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "List.isEmpty", call, argTypes, List.of());
+                yield new SimpleTypeExpr("Bool", call.span());
+            }
+            case "get" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "List.get", call, argTypes, List.of(new SimpleTypeExpr("Int", call.span())));
+                yield new GenericTypeExpr("Option", List.of(elemType), call.span());
+            }
+            case "head" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "List.head", call, argTypes, List.of());
+                yield new GenericTypeExpr("Option", List.of(elemType), call.span());
+            }
+            case "contains" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "List.contains", call, argTypes, List.of(elemType));
+                yield new SimpleTypeExpr("Bool", call.span());
+            }
+            default -> {
+                diagnostics.add(Diagnostic.error("NGJ-TYPE-025", "Unknown method '" + method + "' on type List", fa.span()));
+                yield null;
+            }
+        };
     }
 
     private void validateFunctionCallArgs(

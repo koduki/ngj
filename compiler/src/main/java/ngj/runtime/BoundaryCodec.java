@@ -5,8 +5,13 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractMap;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -34,8 +39,18 @@ public final class BoundaryCodec {
     }
 
     public static int requireInt(Object value) {
+        if (value instanceof Double || value instanceof Float) {
+            throw new IllegalArgumentException("Expected integral Int value, got floating-point: " + value);
+        }
         if (!(value instanceof Number n)) {
             throw new IllegalArgumentException("Expected numeric Int value, got: " + value);
+        }
+        if (value instanceof BigInteger bi) {
+            try {
+                return bi.intValueExact();
+            } catch (ArithmeticException e) {
+                throw new IllegalArgumentException("Int overflow: " + bi, e);
+            }
         }
         long lv = n.longValue();
         if (lv < Integer.MIN_VALUE || lv > Integer.MAX_VALUE) {
@@ -45,10 +60,56 @@ public final class BoundaryCodec {
     }
 
     public static long requireLong(Object value) {
+        if (value instanceof Double || value instanceof Float) {
+            throw new IllegalArgumentException("Expected integral Long value, got floating-point: " + value);
+        }
         if (!(value instanceof Number n)) {
             throw new IllegalArgumentException("Expected numeric Long value, got: " + value);
         }
+        if (value instanceof BigInteger bi) {
+            try {
+                return bi.longValueExact();
+            } catch (ArithmeticException e) {
+                throw new IllegalArgumentException("Long overflow: " + bi, e);
+            }
+        }
         return n.longValue();
+    }
+
+    public static float requireFloat(Object value) {
+        if (!(value instanceof Number n)) {
+            throw new IllegalArgumentException("Expected numeric Float value, got: " + value);
+        }
+        float f = n.floatValue();
+        if (Float.isNaN(f) || Float.isInfinite(f)) {
+            throw new IllegalArgumentException("Non-finite Float value: " + value);
+        }
+        return f;
+    }
+
+    public static double requireDouble(Object value) {
+        if (!(value instanceof Number n)) {
+            throw new IllegalArgumentException("Expected numeric Double value, got: " + value);
+        }
+        double d = n.doubleValue();
+        if (Double.isNaN(d) || Double.isInfinite(d)) {
+            throw new IllegalArgumentException("Non-finite Double value: " + value);
+        }
+        return d;
+    }
+
+    public static boolean requireBool(Object value) {
+        if (!(value instanceof Boolean b)) {
+            throw new IllegalArgumentException("Expected Bool value, got: " + value);
+        }
+        return b;
+    }
+
+    public static String requireString(Object value) {
+        if (!(value instanceof String s)) {
+            throw new IllegalArgumentException("Expected String value, got: " + value);
+        }
+        return s;
     }
 
     // -------------------------------------------------------------------------
@@ -61,6 +122,20 @@ public final class BoundaryCodec {
 
     public static String encodeJsonLong(long value) {
         return Long.toString(value);
+    }
+
+    public static String encodeJsonFloat(float value) {
+        if (Float.isNaN(value) || Float.isInfinite(value)) {
+            throw new IllegalArgumentException("Cannot encode non-finite Float to JSON: " + value);
+        }
+        return Float.toString(value);
+    }
+
+    public static String encodeJsonDouble(double value) {
+        if (Double.isNaN(value) || Double.isInfinite(value)) {
+            throw new IllegalArgumentException("Cannot encode non-finite Double to JSON: " + value);
+        }
+        return Double.toString(value);
     }
 
     public static String encodeJsonBool(boolean value) {
@@ -78,6 +153,69 @@ public final class BoundaryCodec {
         return "\"" + SECRET_MASK + "\"";
     }
 
+    public static String encodeJsonArray(List<?> items) {
+        Objects.requireNonNull(items, "items");
+        StringBuilder sb = new StringBuilder();
+        sb.append('[');
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(encodeJsonValue(items.get(i)));
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
+    public static String encodeJsonValue(Object v) {
+        if (v == null) {
+            return "null";
+        }
+        if (v instanceof Integer i) {
+            return encodeJsonInt(i);
+        }
+        if (v instanceof Long l) {
+            return encodeJsonLong(l);
+        }
+        if (v instanceof Float f) {
+            return encodeJsonFloat(f);
+        }
+        if (v instanceof Double d) {
+            return encodeJsonDouble(d);
+        }
+        if (v instanceof Boolean b) {
+            return encodeJsonBool(b);
+        }
+        if (v instanceof String s) {
+            return encodeJsonString(s);
+        }
+        if (v instanceof SecretValue<?> sec) {
+            return encodeJsonSecret(sec);
+        }
+        if (v instanceof Optional<?> opt) {
+            return opt.isPresent() ? encodeJsonValue(opt.get()) : "null";
+        }
+        if (v instanceof ValidatedValue<?> vv) {
+            return encodeScalar(vv.value());
+        }
+        if (v instanceof RawJson rj) {
+            return rj.json();
+        }
+        if (v instanceof List<?> list) {
+            return encodeJsonArray(list);
+        }
+        if (v instanceof Map<?, ?> nested) {
+            Map<String, Object> nestedFields = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> ne : nested.entrySet()) {
+                nestedFields.put(String.valueOf(ne.getKey()), ne.getValue());
+            }
+            return encodeJsonObject(nestedFields);
+        }
+        throw new IllegalArgumentException(
+            "Unsupported BoundaryCodec JSON value type: " + v.getClass().getName()
+        );
+    }
+
     public static String encodeJsonObject(Map<String, Object> fields) {
         Objects.requireNonNull(fields, "fields");
         StringBuilder sb = new StringBuilder();
@@ -89,40 +227,41 @@ public final class BoundaryCodec {
             }
             first = false;
             sb.append(encodeJsonString(entry.getKey())).append(':');
-            Object v = entry.getValue();
-            if (v instanceof Integer i) {
-                sb.append(encodeJsonInt(i));
-            } else if (v instanceof Long l) {
-                sb.append(encodeJsonLong(l));
-            } else if (v instanceof Boolean b) {
-                sb.append(encodeJsonBool(b));
-            } else if (v instanceof String s) {
-                sb.append(encodeJsonString(s));
-            } else if (v instanceof SecretValue<?> sec) {
-                sb.append(encodeJsonSecret(sec));
-            } else if (v instanceof ValidatedValue<?> vv) {
-                sb.append(encodeScalar(vv.value()));
-            } else if (v instanceof RawJson rj) {
-                sb.append(rj.json());
-            } else if (v instanceof Map<?, ?> nested) {
-                Map<String, Object> nestedFields = new LinkedHashMap<>();
-                for (Map.Entry<?, ?> ne : nested.entrySet()) {
-                    nestedFields.put(String.valueOf(ne.getKey()), ne.getValue());
-                }
-                sb.append(encodeJsonObject(nestedFields));
-            } else {
-                throw new IllegalArgumentException(
-                    "Unsupported BoundaryCodec JSON value type: " + (v == null ? "null" : v.getClass().getName())
-                );
-            }
+            sb.append(encodeJsonValue(entry.getValue()));
         }
         sb.append('}');
         return sb.toString();
     }
 
+    public static String toJsonString(String value) {
+        return encodeJsonString(value);
+    }
+
+    public static String toJsonNumber(int value) {
+        return encodeJsonInt(value);
+    }
+
+    public static String toJsonNumber(long value) {
+        return encodeJsonLong(value);
+    }
+
+    public static String toJsonNumber(float value) {
+        return encodeJsonFloat(value);
+    }
+
+    public static String toJsonNumber(double value) {
+        return encodeJsonDouble(value);
+    }
+
+    public static String toJsonBool(boolean value) {
+        return encodeJsonBool(value);
+    }
+
     private static String encodeScalar(Object v) {
         if (v instanceof Integer i) return encodeJsonInt(i);
         if (v instanceof Long l) return encodeJsonLong(l);
+        if (v instanceof Float f) return encodeJsonFloat(f);
+        if (v instanceof Double d) return encodeJsonDouble(d);
         if (v instanceof Boolean b) return encodeJsonBool(b);
         if (v instanceof String s) return encodeJsonString(s);
         if (v instanceof SecretValue<?> sec) return encodeJsonSecret(sec);
@@ -154,6 +293,36 @@ public final class BoundaryCodec {
             return Long.parseLong(json.trim());
         } catch (NumberFormatException e) {
             throw new IllegalArgumentException("Invalid JSON Long: " + json, e);
+        }
+    }
+
+    public static float decodeJsonFloat(String json) {
+        if (json == null) {
+            throw new IllegalArgumentException("JSON input must not be null");
+        }
+        try {
+            float f = Float.parseFloat(json.trim());
+            if (Float.isNaN(f) || Float.isInfinite(f)) {
+                throw new IllegalArgumentException("Non-finite JSON Float: " + json);
+            }
+            return f;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid JSON Float: " + json, e);
+        }
+    }
+
+    public static double decodeJsonDouble(String json) {
+        if (json == null) {
+            throw new IllegalArgumentException("JSON input must not be null");
+        }
+        try {
+            double d = Double.parseDouble(json.trim());
+            if (Double.isNaN(d) || Double.isInfinite(d)) {
+                throw new IllegalArgumentException("Non-finite JSON Double: " + json);
+            }
+            return d;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid JSON Double: " + json, e);
         }
     }
 
@@ -191,6 +360,52 @@ public final class BoundaryCodec {
             throw new IllegalArgumentException("Trailing characters after JSON object");
         }
         return result;
+    }
+
+    public static List<Object> decodeJsonArray(String json) {
+        if (json == null) {
+            throw new IllegalArgumentException("JSON input must not be null");
+        }
+        JsonCursor cursor = new JsonCursor(json.trim());
+        List<Object> result = cursor.readArray();
+        cursor.skipWhitespace();
+        if (!cursor.isAtEnd()) {
+            throw new IllegalArgumentException("Trailing characters after JSON array");
+        }
+        return result;
+    }
+
+    public static Object decodeJsonValue(String json) {
+        if (json == null) {
+            throw new IllegalArgumentException("JSON input must not be null");
+        }
+        JsonCursor cursor = new JsonCursor(json.trim());
+        Object result = cursor.readScalarValue();
+        cursor.skipWhitespace();
+        if (!cursor.isAtEnd()) {
+            throw new IllegalArgumentException("Trailing characters after JSON value");
+        }
+        return result;
+    }
+
+    public static Map<String, Object> parseJsonObject(String json) {
+        return decodeJsonObject(json);
+    }
+
+    public static List<Object> parseJsonArray(String json) {
+        return decodeJsonArray(json);
+    }
+
+    public static Object parseJsonValue(String json) {
+        return decodeJsonValue(json);
+    }
+
+    public static Map.Entry<String, Object> okResult(Object value) {
+        return new AbstractMap.SimpleImmutableEntry<>("Ok", value);
+    }
+
+    public static Map.Entry<String, Object> errResult(String message) {
+        return new AbstractMap.SimpleImmutableEntry<>("Err", message);
     }
 
     // -------------------------------------------------------------------------
@@ -360,7 +575,7 @@ public final class BoundaryCodec {
     // Internal Helpers
     // -------------------------------------------------------------------------
 
-    private static String escapeJson(String s) {
+    public static String escapeJson(String s) {
         StringBuilder sb = new StringBuilder(s.length() + 8);
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
@@ -432,6 +647,30 @@ public final class BoundaryCodec {
             }
         }
 
+        List<Object> readArray() {
+            skipWhitespace();
+            expect('[');
+            List<Object> list = new ArrayList<>();
+            skipWhitespace();
+            if (peek(']')) {
+                pos++;
+                return Collections.unmodifiableList(list);
+            }
+            while (true) {
+                skipWhitespace();
+                list.add(readScalarValue());
+                skipWhitespace();
+                if (peek(',')) {
+                    pos++;
+                } else if (peek(']')) {
+                    pos++;
+                    return Collections.unmodifiableList(list);
+                } else {
+                    throw new IllegalArgumentException("Expected ',' or ']' at position " + pos);
+                }
+            }
+        }
+
         Object readScalarValue() {
             skipWhitespace();
             if (isAtEnd()) {
@@ -440,6 +679,9 @@ public final class BoundaryCodec {
             char c = input.charAt(pos);
             if (c == '{') {
                 return readObject();
+            }
+            if (c == '[') {
+                return readArray();
             }
             if (c == '"') {
                 return readString();
@@ -452,6 +694,10 @@ public final class BoundaryCodec {
                 expectLiteral("false");
                 return Boolean.FALSE;
             }
+            if (c == 'n') {
+                expectLiteral("null");
+                return null;
+            }
             if (c == '-' || (c >= '0' && c <= '9')) {
                 return readNumber();
             }
@@ -463,18 +709,55 @@ public final class BoundaryCodec {
             if (input.charAt(pos) == '-') {
                 pos++;
             }
+            int intStart = pos;
             while (pos < input.length() && Character.isDigit(input.charAt(pos))) {
                 pos++;
             }
+            if (pos == intStart) {
+                throw new IllegalArgumentException("Invalid JSON number at position " + start);
+            }
+            boolean isFloat = false;
+            if (pos < input.length() && input.charAt(pos) == '.') {
+                isFloat = true;
+                pos++;
+                int fracStart = pos;
+                while (pos < input.length() && Character.isDigit(input.charAt(pos))) {
+                    pos++;
+                }
+                if (pos == fracStart) {
+                    throw new IllegalArgumentException("Invalid JSON number fraction at position " + start);
+                }
+            }
+            if (pos < input.length() && (input.charAt(pos) == 'e' || input.charAt(pos) == 'E')) {
+                isFloat = true;
+                pos++;
+                if (pos < input.length() && (input.charAt(pos) == '+' || input.charAt(pos) == '-')) {
+                    pos++;
+                }
+                int expStart = pos;
+                while (pos < input.length() && Character.isDigit(input.charAt(pos))) {
+                    pos++;
+                }
+                if (pos == expStart) {
+                    throw new IllegalArgumentException("Invalid JSON number exponent at position " + start);
+                }
+            }
             String numStr = input.substring(start, pos);
             try {
+                if (isFloat) {
+                    double d = Double.parseDouble(numStr);
+                    if (Double.isNaN(d) || Double.isInfinite(d)) {
+                        throw new IllegalArgumentException("Non-finite JSON number: " + numStr);
+                    }
+                    return d;
+                }
                 long l = Long.parseLong(numStr);
                 if (l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE) {
                     return (int) l;
                 }
                 return l;
             } catch (NumberFormatException e) {
-                throw new IllegalArgumentException("Invalid JSON integer: " + numStr, e);
+                throw new IllegalArgumentException("Invalid JSON number: " + numStr, e);
             }
         }
 

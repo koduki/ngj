@@ -200,29 +200,119 @@ public final class Lexer {
         while (pos < source.length() && isDigit(peek())) {
             pos++;
         }
-        
-        boolean isLong = false;
-        if (pos < source.length() && (peek() == 'L' || peek() == 'l')) {
-            isLong = true;
-            pos++;
+
+        boolean isFloatingPoint = false;
+
+        // Only consume '.' as decimal point if followed by a digit (preserves 1..10, 1..<10, and 1.toString())
+        if (pos + 1 < source.length() && peek() == '.' && isDigit(source.charAt(pos + 1))) {
+            isFloatingPoint = true;
+            pos++; // consume '.'
+            while (pos < source.length() && isDigit(peek())) {
+                pos++;
+            }
         }
-        
-        String text = source.substring(start, isLong ? pos - 1 : pos);
+
+        // Optional exponent part: ('e' | 'E') ['+' | '-'] digits
+        if (pos < source.length() && (peek() == 'e' || peek() == 'E')) {
+            isFloatingPoint = true;
+            pos++; // consume 'e' or 'E'
+            if (pos < source.length() && (peek() == '+' || peek() == '-')) {
+                pos++;
+            }
+            if (pos >= source.length() || !isDigit(peek())) {
+                // Consume any trailing suffix characters for cleaner error span
+                while (pos < source.length() && isAlphaNumeric(peek())) {
+                    pos++;
+                }
+                String badText = source.substring(start, pos);
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-LEX-002",
+                    "Malformed float/double literal exponent: " + badText,
+                    span(start, pos)
+                ));
+                return new Token(TokenType.ERROR, badText, span(start, pos));
+            }
+            while (pos < source.length() && isDigit(peek())) {
+                pos++;
+            }
+        }
+
+        int numEnd = pos;
+        boolean isLong = false;
+        boolean isFloatSuffix = false;
+        boolean isDoubleSuffix = false;
+
+        if (pos < source.length()) {
+            char suffix = peek();
+            if (!isFloatingPoint && (suffix == 'L' || suffix == 'l')) {
+                isLong = true;
+                pos++;
+            } else if (suffix == 'f' || suffix == 'F') {
+                isFloatSuffix = true;
+                isFloatingPoint = true;
+                pos++;
+            } else if (suffix == 'd' || suffix == 'D') {
+                isDoubleSuffix = true;
+                isFloatingPoint = true;
+                pos++;
+            }
+        }
+
+        // Reject invalid trailing suffix characters (e.g., 3.14L, 3.14g, 123x)
+        if (pos < source.length() && isAlpha(peek())) {
+            while (pos < source.length() && isAlphaNumeric(peek())) {
+                pos++;
+            }
+            String badText = source.substring(start, pos);
+            diagnostics.add(Diagnostic.error(
+                "NGJ-LEX-002",
+                "Invalid number literal suffix: " + badText,
+                span(start, pos)
+            ));
+            return new Token(TokenType.ERROR, badText, span(start, pos));
+        }
+
+        String numText = source.substring(start, numEnd);
+        String fullText = source.substring(start, pos);
         try {
-            if (isLong) {
-                long value = Long.parseLong(text);
-                return new Token(TokenType.LONG_LITERAL, source.substring(start, pos), value, span(start, pos));
+            if (isFloatingPoint) {
+                if (isFloatSuffix) {
+                    float value = Float.parseFloat(numText);
+                    if (Float.isInfinite(value) || Float.isNaN(value)) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-LEX-002",
+                            "Float literal out of range: " + fullText,
+                            span(start, pos)
+                        ));
+                        return new Token(TokenType.ERROR, fullText, span(start, pos));
+                    }
+                    return new Token(TokenType.FLOAT_LITERAL, fullText, value, span(start, pos));
+                } else {
+                    double value = Double.parseDouble(numText);
+                    if (Double.isInfinite(value) || Double.isNaN(value)) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-LEX-002",
+                            "Double literal out of range: " + fullText,
+                            span(start, pos)
+                        ));
+                        return new Token(TokenType.ERROR, fullText, span(start, pos));
+                    }
+                    return new Token(TokenType.DOUBLE_LITERAL, fullText, value, span(start, pos));
+                }
+            } else if (isLong) {
+                long value = Long.parseLong(numText);
+                return new Token(TokenType.LONG_LITERAL, fullText, value, span(start, pos));
             } else {
-                int value = Integer.parseInt(text);
-                return new Token(TokenType.INT_LITERAL, text, value, span(start, pos));
+                int value = Integer.parseInt(numText);
+                return new Token(TokenType.INT_LITERAL, numText, value, span(start, pos));
             }
         } catch (NumberFormatException e) {
             diagnostics.add(Diagnostic.error(
                 "NGJ-LEX-002",
-                "Invalid number literal: " + text,
+                "Invalid number literal: " + fullText,
                 span(start, pos)
             ));
-            return new Token(TokenType.ERROR, text, span(start, pos));
+            return new Token(TokenType.ERROR, fullText, span(start, pos));
         }
     }
     
