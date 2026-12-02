@@ -10,37 +10,84 @@ import java.util.*;
  */
 public final class NameResolver {
     private final List<Diagnostic> diagnostics = new ArrayList<>();
-    private final Map<String, Symbol> globalSymbols = new HashMap<>();
+    private final Map<String, Symbol> builtinSymbols = new HashMap<>();
+    private final Map<String, RegisteredSymbol> qualifiedSymbols = new HashMap<>();
+    private final Map<String, Map<String, Symbol>> packageSymbols = new HashMap<>();
+    private Map<String, Symbol> unitSymbols = new HashMap<>();
     private final Deque<Map<String, Symbol>> scopes = new ArrayDeque<>();
-    private String currentModule;
-    
+    private String currentModule = "";
+
+    private record RegisteredSymbol(Symbol symbol, String modulePath, TopLevelDecl decl) {}
+
+    private static String qualify(String modulePath, String name) {
+        return (modulePath == null || modulePath.isEmpty()) ? name : modulePath + "." + name;
+    }
+
     public List<Diagnostic> getDiagnostics() {
         return diagnostics;
     }
-    
+
     public void resolve(CompilationUnit unit) {
         resolveAll(List.of(unit));
     }
-    
+
     public void resolveAll(List<CompilationUnit> units) {
+        diagnostics.clear();
+        builtinSymbols.clear();
+        qualifiedSymbols.clear();
+        packageSymbols.clear();
+        unitSymbols = new HashMap<>();
+
         // Register built-in types
         registerBuiltins();
-        
-        // First pass: register all top-level declarations across all units
+
+        // First pass: register all top-level declarations across all units by qualified name
         for (var unit : units) {
-            currentModule = unit.modulePath();
+            currentModule = unit.modulePath() != null ? unit.modulePath() : "";
             for (var decl : unit.declarations()) {
                 registerTopLevel(decl);
             }
         }
-        
-        // Second pass: resolve imports and references in bodies
+
+        // Second pass: resolve imports and references per unit
         for (var unit : units) {
-            currentModule = unit.modulePath();
+            currentModule = unit.modulePath() != null ? unit.modulePath() : "";
+            unitSymbols = new HashMap<>(builtinSymbols);
+            Map<String, Symbol> samePkg = packageSymbols.getOrDefault(currentModule, Map.of());
+            unitSymbols.putAll(samePkg);
+
             for (var imp : unit.imports()) {
+                String impMod = imp.modulePath() != null ? imp.modulePath() : "";
                 for (var importedName : imp.names()) {
-                    String fullId = imp.modulePath().isEmpty() ? importedName : imp.modulePath() + "." + importedName;
-                    globalSymbols.putIfAbsent(importedName, new Symbol(fullId, Symbol.Kind.FUNCTION, true));
+                    String fullId = qualify(impMod, importedName);
+                    RegisteredSymbol reg = qualifiedSymbols.get(fullId);
+                    if (reg != null) {
+                        if (!reg.symbol().isPublic() && !Objects.equals(impMod, currentModule)) {
+                            diagnostics.add(Diagnostic.error(
+                                "NGJ-NAME-001",
+                                "Cannot import non-public symbol '" + fullId + "'",
+                                imp.span()
+                            ));
+                        } else {
+                            unitSymbols.put(importedName, reg.symbol());
+                            unitSymbols.put(fullId, reg.symbol());
+                            if (reg.decl() instanceof EnumDecl enumDecl) {
+                                for (var variant : enumDecl.variants()) {
+                                    String variantId = fullId + "." + variant.name();
+                                    Symbol vSym = new Symbol(variantId, Symbol.Kind.CONSTRUCTOR, enumDecl.isPublic());
+                                    unitSymbols.putIfAbsent(variant.name(), vSym);
+                                    unitSymbols.putIfAbsent(enumDecl.name() + "." + variant.name(), vSym);
+                                    unitSymbols.putIfAbsent(variantId, vSym);
+                                }
+                            }
+                        }
+                    } else {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-NAME-001",
+                            "Unknown imported symbol: " + fullId,
+                            imp.span()
+                        ));
+                    }
                 }
             }
             for (var decl : unit.declarations()) {
@@ -48,70 +95,71 @@ public final class NameResolver {
             }
         }
     }
-    
+
     private void registerBuiltins() {
         // Built-in value types (STDLIB-01)
-        globalSymbols.put("Int", new Symbol("Int", Symbol.Kind.TYPE, true));
-        globalSymbols.put("Long", new Symbol("Long", Symbol.Kind.TYPE, true));
-        globalSymbols.put("Bool", new Symbol("Bool", Symbol.Kind.TYPE, true));
-        globalSymbols.put("Byte", new Symbol("Byte", Symbol.Kind.TYPE, true));
-        globalSymbols.put("Float", new Symbol("Float", Symbol.Kind.TYPE, true));
-        globalSymbols.put("Double", new Symbol("Double", Symbol.Kind.TYPE, true));
-        globalSymbols.put("String", new Symbol("String", Symbol.Kind.TYPE, true));
-        globalSymbols.put("Unit", new Symbol("Unit", Symbol.Kind.TYPE, true));
-        
+        builtinSymbols.put("Int", new Symbol("Int", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("Long", new Symbol("Long", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("Bool", new Symbol("Bool", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("Byte", new Symbol("Byte", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("Float", new Symbol("Float", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("Double", new Symbol("Double", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("String", new Symbol("String", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("Unit", new Symbol("Unit", Symbol.Kind.TYPE, true));
+
         // Generic types (STDLIB-02, STDLIB-03, STDLIB-04)
-        globalSymbols.put("Result", new Symbol("Result", Symbol.Kind.TYPE, true));
-        globalSymbols.put("Option", new Symbol("Option", Symbol.Kind.TYPE, true));
-        globalSymbols.put("List", new Symbol("List", Symbol.Kind.TYPE, true));
-        
+        builtinSymbols.put("Result", new Symbol("Result", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("Option", new Symbol("Option", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("List", new Symbol("List", Symbol.Kind.TYPE, true));
+
         // Standard error types and variants (STDLIB-07)
-        globalSymbols.put("OverflowError", new Symbol("OverflowError", Symbol.Kind.TYPE, true));
-        globalSymbols.put("IntOverflow", new Symbol("OverflowError.IntOverflow", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("OverflowError.IntOverflow", new Symbol("OverflowError.IntOverflow", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("LongOverflow", new Symbol("OverflowError.LongOverflow", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("OverflowError.LongOverflow", new Symbol("OverflowError.LongOverflow", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("RangeError", new Symbol("RangeError", Symbol.Kind.TYPE, true));
-        globalSymbols.put("OutOfRange", new Symbol("RangeError.OutOfRange", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("RangeError.OutOfRange", new Symbol("RangeError.OutOfRange", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("IndexError", new Symbol("IndexError", Symbol.Kind.TYPE, true));
-        globalSymbols.put("IndexOutOfBounds", new Symbol("IndexError.IndexOutOfBounds", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("IndexError.IndexOutOfBounds", new Symbol("IndexError.IndexOutOfBounds", Symbol.Kind.CONSTRUCTOR, true));
-        
+        builtinSymbols.put("AdapterError", new Symbol("AdapterError", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("OverflowError", new Symbol("OverflowError", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("IntOverflow", new Symbol("OverflowError.IntOverflow", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("OverflowError.IntOverflow", new Symbol("OverflowError.IntOverflow", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("LongOverflow", new Symbol("OverflowError.LongOverflow", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("OverflowError.LongOverflow", new Symbol("OverflowError.LongOverflow", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("RangeError", new Symbol("RangeError", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("OutOfRange", new Symbol("RangeError.OutOfRange", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("RangeError.OutOfRange", new Symbol("RangeError.OutOfRange", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("IndexError", new Symbol("IndexError", Symbol.Kind.TYPE, true));
+        builtinSymbols.put("IndexOutOfBounds", new Symbol("IndexError.IndexOutOfBounds", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("IndexError.IndexOutOfBounds", new Symbol("IndexError.IndexOutOfBounds", Symbol.Kind.CONSTRUCTOR, true));
+
         // Built-in constructors (STDLIB-02, STDLIB-03)
-        globalSymbols.put("Ok", new Symbol("Ok", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("Result.Ok", new Symbol("Ok", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("Err", new Symbol("Err", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("Result.Err", new Symbol("Err", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("Some", new Symbol("Some", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("Option.Some", new Symbol("Some", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("None", new Symbol("None", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("Option.None", new Symbol("None", Symbol.Kind.CONSTRUCTOR, true));
-        
+        builtinSymbols.put("Ok", new Symbol("Ok", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("Result.Ok", new Symbol("Ok", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("Err", new Symbol("Err", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("Result.Err", new Symbol("Err", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("Some", new Symbol("Some", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("Option.Some", new Symbol("Some", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("None", new Symbol("None", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("Option.None", new Symbol("None", Symbol.Kind.CONSTRUCTOR, true));
+
         // List constructors (STDLIB-04)
-        globalSymbols.put("Nil", new Symbol("Nil", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("Cons", new Symbol("Cons", Symbol.Kind.CONSTRUCTOR, true));
-        globalSymbols.put("listOf", new Symbol("listOf", Symbol.Kind.FUNCTION, true));
-        
+        builtinSymbols.put("Nil", new Symbol("Nil", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("Cons", new Symbol("Cons", Symbol.Kind.CONSTRUCTOR, true));
+        builtinSymbols.put("listOf", new Symbol("listOf", Symbol.Kind.FUNCTION, true));
+
         // Checked arithmetic functions (STDLIB-07)
-        globalSymbols.put("checkedAdd", new Symbol("checkedAdd", Symbol.Kind.FUNCTION, true));
-        globalSymbols.put("checkedSub", new Symbol("checkedSub", Symbol.Kind.FUNCTION, true));
-        globalSymbols.put("checkedMul", new Symbol("checkedMul", Symbol.Kind.FUNCTION, true));
-        
+        builtinSymbols.put("checkedAdd", new Symbol("checkedAdd", Symbol.Kind.FUNCTION, true));
+        builtinSymbols.put("checkedSub", new Symbol("checkedSub", Symbol.Kind.FUNCTION, true));
+        builtinSymbols.put("checkedMul", new Symbol("checkedMul", Symbol.Kind.FUNCTION, true));
+
         // List operations (STDLIB-08)
-        globalSymbols.put("head", new Symbol("head", Symbol.Kind.FUNCTION, true));
-        globalSymbols.put("get", new Symbol("get", Symbol.Kind.FUNCTION, true));
-        globalSymbols.put("length", new Symbol("length", Symbol.Kind.FUNCTION, true));
-        globalSymbols.put("isEmpty", new Symbol("isEmpty", Symbol.Kind.FUNCTION, true));
-        
+        builtinSymbols.put("head", new Symbol("head", Symbol.Kind.FUNCTION, true));
+        builtinSymbols.put("get", new Symbol("get", Symbol.Kind.FUNCTION, true));
+        builtinSymbols.put("length", new Symbol("length", Symbol.Kind.FUNCTION, true));
+        builtinSymbols.put("isEmpty", new Symbol("isEmpty", Symbol.Kind.FUNCTION, true));
+
         // Option/Result utility functions
-        globalSymbols.put("isSome", new Symbol("isSome", Symbol.Kind.FUNCTION, true));
-        globalSymbols.put("isNone", new Symbol("isNone", Symbol.Kind.FUNCTION, true));
-        globalSymbols.put("isOk", new Symbol("isOk", Symbol.Kind.FUNCTION, true));
-        globalSymbols.put("isErr", new Symbol("isErr", Symbol.Kind.FUNCTION, true));
-        globalSymbols.put("getOrElse", new Symbol("getOrElse", Symbol.Kind.FUNCTION, true));
-        globalSymbols.put("toOption", new Symbol("toOption", Symbol.Kind.FUNCTION, true));
-        globalSymbols.put("toResult", new Symbol("toResult", Symbol.Kind.FUNCTION, true));
+        builtinSymbols.put("isSome", new Symbol("isSome", Symbol.Kind.FUNCTION, true));
+        builtinSymbols.put("isNone", new Symbol("isNone", Symbol.Kind.FUNCTION, true));
+        builtinSymbols.put("isOk", new Symbol("isOk", Symbol.Kind.FUNCTION, true));
+        builtinSymbols.put("isErr", new Symbol("isErr", Symbol.Kind.FUNCTION, true));
+        builtinSymbols.put("getOrElse", new Symbol("getOrElse", Symbol.Kind.FUNCTION, true));
+        builtinSymbols.put("toOption", new Symbol("toOption", Symbol.Kind.FUNCTION, true));
+        builtinSymbols.put("toResult", new Symbol("toResult", Symbol.Kind.FUNCTION, true));
 
         // Phase 2-4 stdlib, capability, effect, and verification types
         for (String typeName : List.of(
@@ -120,7 +168,7 @@ public final class NameResolver {
             "DbRead", "DbWrite", "FsRead", "FsWrite", "Net", "PaymentWrite", "Declassify",
             "RefinementError", "ValidationError", "TaskError", "ScopeError", "MathInt"
         )) {
-            globalSymbols.put(typeName, new Symbol(typeName, Symbol.Kind.TYPE, true));
+            builtinSymbols.put(typeName, new Symbol(typeName, Symbol.Kind.TYPE, true));
         }
 
         // Phase 2-4 stdlib functions and error constructors
@@ -128,59 +176,70 @@ public final class NameResolver {
             "refine", "declassify", "validate", "close", "split", "spend", "join",
             "alloc", "slice", "sliceExact", "len", "map", "filter", "push", "pop", "assert"
         )) {
-            globalSymbols.put(fnName, new Symbol(fnName, Symbol.Kind.FUNCTION, true));
+            builtinSymbols.put(fnName, new Symbol(fnName, Symbol.Kind.FUNCTION, true));
         }
     }
-    
+
+    private void registerPkgSymbol(String simpleName, String id, Symbol sym, TopLevelDecl decl) {
+        Map<String, Symbol> pkgMap = packageSymbols.computeIfAbsent(currentModule, _ -> new HashMap<>());
+        pkgMap.put(simpleName, sym);
+        pkgMap.put(id, sym);
+        qualifiedSymbols.put(id, new RegisteredSymbol(sym, currentModule, decl));
+    }
+
     private void registerTopLevel(TopLevelDecl decl) {
         switch (decl) {
             case FnDecl fn -> {
-                String id = currentModule + "." + fn.name();
-                globalSymbols.put(fn.name(), new Symbol(id, Symbol.Kind.FUNCTION, fn.isPublic()));
+                String id = qualify(currentModule, fn.name());
+                registerPkgSymbol(fn.name(), id, new Symbol(id, Symbol.Kind.FUNCTION, fn.isPublic()), fn);
             }
             case DataDecl data -> {
-                String id = currentModule + "." + data.name();
-                globalSymbols.put(data.name(), new Symbol(id, Symbol.Kind.TYPE, data.isPublic()));
+                String id = qualify(currentModule, data.name());
+                registerPkgSymbol(data.name(), id, new Symbol(id, Symbol.Kind.TYPE, data.isPublic()), data);
             }
             case RecordDecl record -> {
-                String id = currentModule + "." + record.name();
-                globalSymbols.put(record.name(), new Symbol(id, Symbol.Kind.TYPE, record.isPublic()));
+                String id = qualify(currentModule, record.name());
+                registerPkgSymbol(record.name(), id, new Symbol(id, Symbol.Kind.TYPE, record.isPublic()), record);
             }
             case EnumDecl enumDecl -> {
-                String id = currentModule + "." + enumDecl.name();
-                globalSymbols.put(enumDecl.name(), new Symbol(id, Symbol.Kind.TYPE, enumDecl.isPublic()));
+                String id = qualify(currentModule, enumDecl.name());
+                registerPkgSymbol(enumDecl.name(), id, new Symbol(id, Symbol.Kind.TYPE, enumDecl.isPublic()), enumDecl);
+                Map<String, Symbol> pkgMap = packageSymbols.computeIfAbsent(currentModule, _ -> new HashMap<>());
                 for (var variant : enumDecl.variants()) {
                     String variantId = id + "." + variant.name();
                     var sym = new Symbol(variantId, Symbol.Kind.CONSTRUCTOR, enumDecl.isPublic());
-                    globalSymbols.put(variant.name(), sym);
-                    globalSymbols.put(enumDecl.name() + "." + variant.name(), sym);
+                    pkgMap.put(variant.name(), sym);
+                    pkgMap.put(enumDecl.name() + "." + variant.name(), sym);
+                    pkgMap.put(variantId, sym);
+                    qualifiedSymbols.put(variantId, new RegisteredSymbol(sym, currentModule, enumDecl));
                 }
             }
             case TypeAliasDecl alias -> {
-                String id = currentModule + "." + alias.name();
-                globalSymbols.put(alias.name(), new Symbol(id, Symbol.Kind.TYPE, alias.isPublic()));
+                String id = qualify(currentModule, alias.name());
+                registerPkgSymbol(alias.name(), id, new Symbol(id, Symbol.Kind.TYPE, alias.isPublic()), alias);
             }
             case ProtocolDecl protocol -> {
-                String id = currentModule + "." + protocol.name();
-                globalSymbols.put(protocol.name(), new Symbol(id, Symbol.Kind.TYPE, protocol.isPublic()));
+                String id = qualify(currentModule, protocol.name());
+                registerPkgSymbol(protocol.name(), id, new Symbol(id, Symbol.Kind.TYPE, protocol.isPublic()), protocol);
+                Map<String, Symbol> pkgMap = packageSymbols.computeIfAbsent(currentModule, _ -> new HashMap<>());
                 if (protocol.initialState() != null && !protocol.initialState().isEmpty()) {
-                    globalSymbols.putIfAbsent(protocol.initialState(),
+                    pkgMap.putIfAbsent(protocol.initialState(),
                         new Symbol(id + "." + protocol.initialState(), Symbol.Kind.TYPE, protocol.isPublic()));
                 }
                 for (var st : protocol.states()) {
-                    globalSymbols.putIfAbsent(st, new Symbol(id + "." + st, Symbol.Kind.TYPE, protocol.isPublic()));
+                    pkgMap.putIfAbsent(st, new Symbol(id + "." + st, Symbol.Kind.TYPE, protocol.isPublic()));
                 }
                 for (var fst : protocol.finalStates()) {
-                    globalSymbols.putIfAbsent(fst, new Symbol(id + "." + fst, Symbol.Kind.TYPE, protocol.isPublic()));
+                    pkgMap.putIfAbsent(fst, new Symbol(id + "." + fst, Symbol.Kind.TYPE, protocol.isPublic()));
                 }
             }
             case SpecFnDecl specFn -> {
-                String id = currentModule + "." + specFn.name();
-                globalSymbols.put(specFn.name(), new Symbol(id, Symbol.Kind.FUNCTION, specFn.isPublic()));
+                String id = qualify(currentModule, specFn.name());
+                registerPkgSymbol(specFn.name(), id, new Symbol(id, Symbol.Kind.FUNCTION, specFn.isPublic()), specFn);
             }
             case LemmaDecl lemma -> {
-                String id = currentModule + "." + lemma.name();
-                globalSymbols.put(lemma.name(), new Symbol(id, Symbol.Kind.FUNCTION, lemma.isPublic()));
+                String id = qualify(currentModule, lemma.name());
+                registerPkgSymbol(lemma.name(), id, new Symbol(id, Symbol.Kind.FUNCTION, lemma.isPublic()), lemma);
             }
         }
     }
@@ -238,7 +297,9 @@ public final class NameResolver {
         }
         
         // Resolve body
-        resolveBlock(fn.body());
+        if (fn.body() != null) {
+            resolveBlock(fn.body());
+        }
         
         popScope();
     }
@@ -450,7 +511,10 @@ public final class NameResolver {
             }
             case UnaryExpr unary -> resolveExpr(unary.operand());
             case CallExpr call -> {
-                resolveExpr(call.callee());
+                String qCallee = extractQualifiedPath(call.callee());
+                if (qCallee == null || !unitSymbols.containsKey(qCallee)) {
+                    resolveExpr(call.callee());
+                }
                 boolean isBudgetCall = call.callee() instanceof FieldAccessExpr fa
                     && fa.object() instanceof IdentExpr id && id.name().equals("Budget");
                 if (!isBudgetCall) {
@@ -464,7 +528,7 @@ public final class NameResolver {
             }
             case FieldAccessExpr access -> resolveExpr(access.object());
             case ConstructorExpr ctor -> {
-                if (!globalSymbols.containsKey(ctor.typePath())) {
+                if (!unitSymbols.containsKey(ctor.typePath())) {
                     diagnostics.add(Diagnostic.error(
                         "NGJ-NAME-003",
                         "Unknown type: " + ctor.typePath(),
@@ -536,7 +600,7 @@ public final class NameResolver {
             case LiteralPattern _ -> {}
             case BindingPattern _ -> {}
             case ConstructorPattern ctor -> {
-                if (!globalSymbols.containsKey(ctor.typePath())) {
+                if (!unitSymbols.containsKey(ctor.typePath())) {
                     diagnostics.add(Diagnostic.error(
                         "NGJ-NAME-003",
                         "Unknown constructor: " + ctor.typePath(),
@@ -591,8 +655,19 @@ public final class NameResolver {
                 return true;
             }
         }
-        // Check global scope
-        return globalSymbols.containsKey(name);
+        // Check current unit scope
+        return unitSymbols.containsKey(name);
+    }
+
+    private static String extractQualifiedPath(Expr expr) {
+        if (expr instanceof IdentExpr id) {
+            return id.name();
+        }
+        if (expr instanceof FieldAccessExpr fa) {
+            String prefix = extractQualifiedPath(fa.object());
+            return prefix != null ? prefix + "." + fa.fieldName() : null;
+        }
+        return null;
     }
     
     public record Symbol(String id, Kind kind, boolean isPublic) {

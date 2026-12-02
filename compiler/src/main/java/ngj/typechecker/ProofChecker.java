@@ -115,9 +115,9 @@ public final class ProofChecker {
         if (fn.body() != null) {
             CallSiteCtx ctx = CallSiteCtx.forFn(fn, vcGen);
             checkBlock(fn.body(), false, ctx);
-        }
-        if ("smt".equals(verifyMode)) {
-            verifyFnWithSmt(fn, vcGen);
+            if ("smt".equals(verifyMode)) {
+                verifyFnWithSmt(fn, vcGen);
+            }
         }
     }
 
@@ -346,11 +346,35 @@ public final class ProofChecker {
                 for (var arg : call.args()) {
                     evaluatedArgs.add(checkAndEvalExpr(arg, inProofContext, ctx).smt());
                 }
-                if (!inProofContext && ctx != null && rawCallee instanceof IdentExpr id && !localIdentCallee) {
-                    verifyCalleePreconditions(call, id.name(), evaluatedArgs, ctx);
+                if (!inProofContext && ctx != null && !localIdentCallee) {
+                    String calleeLabel = rawCallee instanceof IdentExpr id ? id.name() : call.callee().toString();
+                    verifyCalleePreconditions(call, calleeLabel, evaluatedArgs, ctx);
                 }
                 if (inProofContext || ctx == null) {
                     yield EvalResult.unsupported("no_ctx");
+                }
+                FnDecl resolvedFn = !localIdentCallee ? typedProgram.resolveCallTarget(call) : null;
+                if (resolvedFn != null) {
+                    TypeExpr retType = ctx.vcGen.resolveAliasType(resolvedFn.returnType());
+                    String fnSym = typedProgram.qualifiedName(resolvedFn);
+                    if (!resolvedFn.effects().isEmpty()) {
+                        yield EvalResult.unsupported("impure_fn_call:" + fnSym, retType);
+                    }
+                    boolean isLong = ctx.vcGen.isLong(retType);
+                    SmtExpr.Sort retSort = ctx.vcGen.sortOf(retType);
+                    yield EvalResult.of(new SmtExpr.UfApp(fnSym, evaluatedArgs, retSort), isLong, retType);
+                }
+                TopLevelDecl ctorTarget = !localIdentCallee ? typedProgram.resolveCallConstructorTarget(call) : null;
+                if (ctorTarget != null) {
+                    TypeExpr recorded = typedProgram.typeOf(call);
+                    TypeExpr ctorType = recorded != null ? recorded : new SimpleTypeExpr(
+                        ctorTarget instanceof RecordDecl r ? r.name()
+                            : ctorTarget instanceof DataDecl d ? d.name()
+                            : ctorTarget instanceof EnumDecl e ? e.name() : call.callee().toString(),
+                        call.span());
+                    String sym = ctorTarget instanceof EnumDecl ? call.callee().toString()
+                        : (ctorTarget instanceof RecordDecl r ? r.name() : ((DataDecl) ctorTarget).name());
+                    yield EvalResult.of(new SmtExpr.UfApp(sym, evaluatedArgs, SmtExpr.Sort.INT), false, ctorType);
                 }
                 if (rawCallee instanceof IdentExpr id && !localIdentCallee) {
                     FnDecl decl = fnDecls.get(id.name());
@@ -754,7 +778,8 @@ public final class ProofChecker {
     }
 
     private void verifyCalleePreconditions(CallExpr call, String calleeName, List<SmtExpr> evaluatedArgs, CallSiteCtx ctx) {
-        FnDecl callee = fnDecls.get(calleeName);
+        FnDecl resolved = typedProgram.resolveCallTarget(call);
+        FnDecl callee = resolved != null ? resolved : fnDecls.get(calleeName);
         if (callee == null || callee.params().size() != evaluatedArgs.size()) {
             return;
         }
@@ -1184,7 +1209,16 @@ public final class ProofChecker {
                 expr.span()
             ));
             case CallExpr call -> {
-                if (call.callee() instanceof IdentExpr id) {
+                FnDecl resolvedFn = typedProgram.resolveCallTarget(call);
+                if (resolvedFn != null) {
+                    if (!resolvedFn.effects().isEmpty()) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-PROOF-002",
+                            "Proof/spec expression cannot call effectful function '" + resolvedFn.name() + "'",
+                            call.span()
+                        ));
+                    }
+                } else if (call.callee() instanceof IdentExpr id) {
                     var fn = fnDecls.get(id.name());
                     if (fn != null && !fn.effects().isEmpty()) {
                         diagnostics.add(Diagnostic.error(

@@ -29,7 +29,7 @@ public final class SymbolFinder {
                 if (id.equals(symbolId) || fn.name().equals(symbolId)) {
                     yield new SymbolInfo(
                         id,
-                        "function",
+                        fn.isExtern() ? "extern_function" : "function",
                         fn.name(),
                         modulePath,
                         fn.returnType(),

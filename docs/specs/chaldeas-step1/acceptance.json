@@ -1,0 +1,62 @@
+{
+  "slug": "chaldeas-step1",
+  "oracleFile": "compiler/src/test/java/ngj/oracle/ChaldeasStep1OracleTest.java",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "requirement": "INTEROP-01",
+      "description": "Parse and typecheck @java_adapter(\"fqcn.method\") [public] extern fn ...; declarations; reject missing/malformed @java_adapter with NGJ-INTEROP-001 and missing/mismatched Java class/method on --classpath with NGJ-INTEROP-003.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED (oracle 11/11, gradle 327/327)"
+    },
+    {
+      "id": "AC-2",
+      "requirement": "INTEROP-02",
+      "description": "Execute compiled @java_adapter extern fn bytecode: map Java null -> Option.None(), non-null -> Option.Some(v), recoverable Java exceptions -> Result.Err(AdapterError), non-null contract violation -> boundary fault, and preserve Option<T> parameter unwrapping.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED (oracle 11/11, gradle 327/327)"
+    },
+    {
+      "id": "AC-3",
+      "requirement": "INTEROP-EFFECT-01",
+      "description": "Enforce effects(...) on extern fn: reject empty effects() without @trusted_pure + --trusted-allowlist (NGJ-INTEROP-002 / NGJ-CAP-004), propagate extern effects to callers (NGJ-EFFECT-001), enforce IfcPcChecker privileged effects (NGJ-IFC-PC-001), and support dotted effect paths in effects(...).",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED (oracle 11/11, gradle 327/327)"
+    },
+    {
+      "id": "AC-4",
+      "requirement": "MODULE-01",
+      "description": "Resolve and generate bytecode across multiple packages/files (cross-package fn, extern fn, record, enum via import pkg.Sym without flat-name collisions), and reject unimported/private cross-package access.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED (oracle 11/11, gradle 327/327)"
+    },
+    {
+      "id": "AC-5",
+      "requirement": "CLI-01",
+      "description": "ngjc build supports --out=<dir>, --classpath=<cp>, and recursive *.ngj directory inputs (deterministic ordering); ngjc check supports recursive directory inputs.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED (oracle 11/11, gradle 327/327)"
+    },
+    {
+      "id": "AC-6",
+      "requirement": "TARGET-01",
+      "description": "ngjc build --target=java25 and --target=valhalla-compat bypass checkValhallaJdk() without NGJ_SKIP_JDK_CHECK, emit major version 69, minor 0, ACC_IDENTITY (0x0020), preserve structural equals/hashCode and sealed enums, and execute cleanly on standard JDK 25; default --target=valhalla and ngjc check preserve TARGET-02 (exit 3 on non-Valhalla JDK).",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED (oracle 11/11, gradle 327/327)"
+    },
+    {
+      "id": "AC-7",
+      "requirement": "VALHALLA-CI-01",
+      "description": "JDK 28 EA Valhalla --enable-preview execution and Docker runtime image checks pass in GitHub Actions CI.",
+      "automated": false,
+      "passed": false,
+      "status": "NOT RUN"
+    }
+  ]
+}

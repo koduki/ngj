@@ -16,7 +16,7 @@ release buildは全穴を拒否する。MVPでは穴を含む成果物の実行�
 ## 2. CLI契約
 
 ```text
-ngjc check --format=json --diagnostic-detail=agent --profile=restricted --revision=<hash> <files>
+ngjc check --format=json --diagnostic-detail=agent --profile=restricted --revision=<hash> [--classpath=<cp>] <files_or_dirs>
 ngjc context --format=json --hole=<id> --revision=<hash> --max-bytes=16000
 ngjc context --format=json --proof-hole=<id> --revision=<hash> --max-bytes=16000
 ngjc inspect --format=json --symbol=<id> --revision=<hash>
@@ -24,10 +24,17 @@ ngjc inspect --protocol=<id> --format=mermaid --revision=<hash>
 ngjc obligations --format=json --revision=<hash> <files>
 ngjc check-patch --format=json --policy=strict-gates --base-revision=<hash> --patch=<file>
 ngjc certify-spec --format=json --symbol=<id> --revision=<hash>
-ngjc build --target=valhalla --profile=restricted
+ngjc build --target=valhalla|valhalla-compat|java25 --profile=restricted [--out=<dir>] [--classpath=<cp>] <files_or_dirs>
 ```
 
 全応答に`schema_version`, `compiler_version`, `source_revision`, `policy_digest`, `target_profile`を含む。revisionはソースと依存lockの内容digestから生成する。診断の再利用時はpolicy digestも一致させる。JSONはstdout、進捗はstderr。通常診断でstack traceや環境変数を漏らさない。
+
+- **ディレクトリ入力（`<files_or_dirs>`）**: `ngjc check`および`ngjc build`にディレクトリを指定した場合、配下の`*.ngj`ファイルを決定的なパス辞書順で再帰的に収集する。
+- **`--out=<dir>`**: `ngjc build`の`.class`出力先ディレクトリを指定する（既定: `build/classes`）。
+- **`--classpath=<cp>`**: OSパス区切り文字で区切られたJARまたはクラスディレクトリを指定し、`@java_adapter`のJavaクラス・`public static`メソッド署名検証に使用する。
+- **`--target=valhalla|valhalla-compat|java25`**:
+  - `valhalla`（既定）: classfile major `72`（`NGJ_RUNTIME_CLASS_VERSION`指定時はその値）、minor `65535`、`ACC_IDENTITY`なしで出力する。`ngjc check`および`--target=valhalla`はJDK 28 EA + `--enable-preview`を要求し、非Valhalla環境では`TARGET-02`（exit 3）で明示的に失敗する。
+  - `valhalla-compat` / `java25`: classfile major `69`、minor `0`、`ACC_IDENTITY`（`0x0020`）付きで出力し、標準JDK 25上で`--enable-preview`なしにロード・実行可能とする（構造的`equals`/`hashCode`・sealed enum階層は維持）。`--version`・`--help`と同様、JDK 25環境での`TARGET-02`チェックをバイパスする。
 
 | exit | 意味 |
 |---|---|

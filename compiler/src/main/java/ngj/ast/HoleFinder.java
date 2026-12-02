@@ -28,7 +28,7 @@ public final class HoleFinder {
     
     private boolean hasHolesInDecl(TopLevelDecl decl) {
         return switch (decl) {
-            case FnDecl fn -> hasHolesInContracts(fn.contracts()) || hasHolesInExpr(fn.body());
+            case FnDecl fn -> hasHolesInContracts(fn.contracts()) || (fn.body() != null && hasHolesInExpr(fn.body()));
             case SpecFnDecl specFn -> hasHolesInExpr(specFn.body());
             case LemmaDecl lemma -> hasHolesInContracts(lemma.contracts()) || hasHolesInExpr(lemma.body());
             case DataDecl _, EnumDecl _, RecordDecl _, TypeAliasDecl _, ProtocolDecl _ -> false;
@@ -46,7 +46,7 @@ public final class HoleFinder {
         return switch (decl) {
             case FnDecl fn -> {
                 var inContracts = findHoleInContracts(fn.contracts(), holeId);
-                yield inContracts != null ? inContracts : findHoleInExpr(fn.body(), holeId);
+                yield inContracts != null ? inContracts : (fn.body() != null ? findHoleInExpr(fn.body(), holeId) : null);
             }
             case SpecFnDecl specFn -> findHoleInExpr(specFn.body(), holeId);
             case LemmaDecl lemma -> {

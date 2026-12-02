@@ -51,8 +51,13 @@ compilerとテストはリポジトリに存在する。以下は受入条件で
 | ENUM-03 | ネストパターンマッチ | ネスト分解エラー | 1 |
 | ENUM-04 | Result/Optionが通常enumとして動作 | 特別扱いによる不整合 | 1 |
 | GENERIC-01 | `List<Int>`が型検査通過 | value型ジェネリクス拒否 | 1 |
-| TARGET-01 | backend間で意味論一致 | 未対応preview/ABIを黙ってfallbackしない | 4 |
-| TARGET-02 | Valhalla未対応時の明示エラー | 黙ってidentity fallback | 1 |
+| TARGET-01 | backend間で意味論一致（`valhalla` / `valhalla-compat` / `java25`、構造的等価性とsealed enum維持） | 未対応preview/ABIを黙ってfallbackしない | 1/4 |
+| TARGET-02 | Valhalla未対応時の明示エラー（`--target=valhalla`および`ngjc check`でexit 3） | 黙ってidentity fallback | 1 |
+| INTEROP-01 | `@java_adapter("fqcn.method")`付き`extern fn`の署名解決、`null -> Option.None()`、例外 -> `Result.Err(AdapterError)`変換 | `@java_adapter`欠落/不正（`NGJ-INTEROP-001`）、クラス/メソッド未発見・型不一致（`NGJ-INTEROP-003`）、非`Option`の`null`返却時の境界fault | 2 |
+| INTEROP-02 | `@trusted_pure`と`--trusted-allowlist`によるpure `extern fn`（`effects()`）の許可 | allowlist外または`@trusted_pure`なしのpure `extern fn`を拒否（`NGJ-INTEROP-002`） | 2 |
+| INTEROP-EFFECT-01 | `extern fn`の`effects(...)`伝播と`Untrusted<T>`制御分岐外の特権Effect呼び出し | 呼び出し元`effects(...)`超過（`NGJ-EFFECT-001`）、`Untrusted<T>`分岐内の特権Effect呼び出し（`NGJ-IFC-PC-001`） | 2 |
+| MODULE-01 | `package.Symbol`による複数ファイル/クロスモジュール解決・コード生成と`public`可視性検査 | 同名シンボルのフラット名衝突、非`public`シンボルのクロスモジュール参照 | 1 |
+| CLI-01 | `ngjc check`/`build`の再帰的`.ngj`ディレクトリ走査、`--out=<dir>`、`--classpath=<cp>` | 決定性欠如、不正パス/出力先エラー（exit 3） | 1 |
 | DIAG-01 | `agent`モードで導出スタック・式断片・マスク済反例を返却 | `human`モードとの診断ID不一致、機密文字列の露出 | 2 |
 | GATE-01 | `spec-drift`/`axiom-drift`/`sibling-check`通過パッチのみ受理 | 契約弱化・無許可公理追加・兄弟破壊パッチの受理 | 2 |
 | CAP-02 | `Secret.map`へ`effects()`クロージャのみ受理 | 外部Capability捕捉クロージャの受理 | 2 |

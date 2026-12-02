@@ -14,6 +14,12 @@ public final class TypeNormalizer {
     private final Map<String, RecordDecl> recordDecls;
     private final Map<String, DataDecl> dataDecls;
     private final Map<String, EnumDecl> enumDecls;
+    private final IdentityHashMap<TypeExpr, TopLevelDecl> typeTargets;
+    private final IdentityHashMap<TopLevelDecl, String> declModules;
+    private final Map<String, TypeAliasDecl> qualifiedTypeAliases;
+    private final Map<String, RecordDecl> qualifiedRecordDecls;
+    private final Map<String, DataDecl> qualifiedDataDecls;
+    private final Map<String, EnumDecl> qualifiedEnumDecls;
 
     public TypeNormalizer(
         Map<String, TypeAliasDecl> typeAliases,
@@ -21,14 +27,45 @@ public final class TypeNormalizer {
         Map<String, DataDecl> dataDecls,
         Map<String, EnumDecl> enumDecls
     ) {
+        this(typeAliases, recordDecls, dataDecls, enumDecls,
+            new IdentityHashMap<>(), new IdentityHashMap<>(),
+            Map.of(), Map.of(), Map.of(), Map.of());
+    }
+
+    public TypeNormalizer(
+        Map<String, TypeAliasDecl> typeAliases,
+        Map<String, RecordDecl> recordDecls,
+        Map<String, DataDecl> dataDecls,
+        Map<String, EnumDecl> enumDecls,
+        IdentityHashMap<TypeExpr, TopLevelDecl> typeTargets,
+        IdentityHashMap<TopLevelDecl, String> declModules,
+        Map<String, TypeAliasDecl> qualifiedTypeAliases,
+        Map<String, RecordDecl> qualifiedRecordDecls,
+        Map<String, DataDecl> qualifiedDataDecls,
+        Map<String, EnumDecl> qualifiedEnumDecls
+    ) {
         this.typeAliases = typeAliases != null ? Collections.unmodifiableMap(new LinkedHashMap<>(typeAliases)) : Map.of();
         this.recordDecls = recordDecls != null ? Collections.unmodifiableMap(new LinkedHashMap<>(recordDecls)) : Map.of();
         this.dataDecls = dataDecls != null ? Collections.unmodifiableMap(new LinkedHashMap<>(dataDecls)) : Map.of();
         this.enumDecls = enumDecls != null ? Collections.unmodifiableMap(new LinkedHashMap<>(enumDecls)) : Map.of();
+        this.typeTargets = typeTargets != null ? new IdentityHashMap<>(typeTargets) : new IdentityHashMap<>();
+        this.declModules = declModules != null ? new IdentityHashMap<>(declModules) : new IdentityHashMap<>();
+        this.qualifiedTypeAliases = qualifiedTypeAliases != null ? Collections.unmodifiableMap(new LinkedHashMap<>(qualifiedTypeAliases)) : Map.of();
+        this.qualifiedRecordDecls = qualifiedRecordDecls != null ? Collections.unmodifiableMap(new LinkedHashMap<>(qualifiedRecordDecls)) : Map.of();
+        this.qualifiedDataDecls = qualifiedDataDecls != null ? Collections.unmodifiableMap(new LinkedHashMap<>(qualifiedDataDecls)) : Map.of();
+        this.qualifiedEnumDecls = qualifiedEnumDecls != null ? Collections.unmodifiableMap(new LinkedHashMap<>(qualifiedEnumDecls)) : Map.of();
+    }
+
+    private static String qualify(String modulePath, String name) {
+        return (modulePath == null || modulePath.isEmpty()) ? name : modulePath + "." + name;
     }
 
     public static TypeNormalizer ofAliases(Map<String, TypeAliasDecl> typeAliases) {
         return new TypeNormalizer(typeAliases, Map.of(), Map.of(), Map.of());
+    }
+
+    public TopLevelDecl resolveTypeTarget(TypeExpr type) {
+        return type != null ? typeTargets.get(type) : null;
     }
 
     public static TypeNormalizer fromDecls(
@@ -54,17 +91,34 @@ public final class TypeNormalizer {
         Map<String, RecordDecl> recs = new LinkedHashMap<>();
         Map<String, DataDecl> datas = new LinkedHashMap<>();
         Map<String, EnumDecl> enums = new LinkedHashMap<>();
+        IdentityHashMap<TopLevelDecl, String> declMods = new IdentityHashMap<>();
+        Map<String, TypeAliasDecl> qAliases = new LinkedHashMap<>();
+        Map<String, RecordDecl> qRecs = new LinkedHashMap<>();
+        Map<String, DataDecl> qDatas = new LinkedHashMap<>();
+        Map<String, EnumDecl> qEnums = new LinkedHashMap<>();
         if (units != null) {
             for (CompilationUnit unit : units) {
+                String mod = unit.modulePath() != null ? unit.modulePath() : "";
                 for (TopLevelDecl decl : unit.declarations()) {
-                    if (decl instanceof TypeAliasDecl ta) aliases.put(ta.name(), ta);
-                    else if (decl instanceof RecordDecl r) recs.put(r.name(), r);
-                    else if (decl instanceof DataDecl d) datas.put(d.name(), d);
-                    else if (decl instanceof EnumDecl e) enums.put(e.name(), e);
+                    declMods.put(decl, mod);
+                    if (decl instanceof TypeAliasDecl ta) {
+                        aliases.putIfAbsent(ta.name(), ta);
+                        qAliases.put(qualify(mod, ta.name()), ta);
+                    } else if (decl instanceof RecordDecl r) {
+                        recs.putIfAbsent(r.name(), r);
+                        qRecs.put(qualify(mod, r.name()), r);
+                    } else if (decl instanceof DataDecl d) {
+                        datas.putIfAbsent(d.name(), d);
+                        qDatas.put(qualify(mod, d.name()), d);
+                    } else if (decl instanceof EnumDecl e) {
+                        enums.putIfAbsent(e.name(), e);
+                        qEnums.put(qualify(mod, e.name()), e);
+                    }
                 }
             }
         }
-        return new TypeNormalizer(aliases, recs, datas, enums);
+        return new TypeNormalizer(aliases, recs, datas, enums,
+            new IdentityHashMap<>(), declMods, qAliases, qRecs, qDatas, qEnums);
     }
 
     public Map<String, TypeAliasDecl> typeAliases() {
@@ -88,52 +142,111 @@ public final class TypeNormalizer {
      * constructs with cycle protection.
      */
     public TypeExpr resolve(TypeExpr type) {
-        return resolve(type, new LinkedHashSet<>());
+        return resolve(type, new LinkedHashSet<>(), null);
     }
 
-    private TypeExpr resolve(TypeExpr type, Set<String> seen) {
+    private static final Set<String> BUILTIN_TYPE_NAMES = Set.of(
+        "Int", "Long", "Bool", "String", "Unit", "Byte", "Float", "Double",
+        "Option", "Result", "List", "Map", "Pair", "Secret", "Untrusted",
+        "Validated", "Budget", "Arena", "AdapterError", "MathInt"
+    );
+
+    private TypeAliasDecl findTypeAlias(TypeExpr typeNode, String name, String moduleContext) {
+        TopLevelDecl target = typeTargets.get(typeNode);
+        if (target != null) {
+            return target instanceof TypeAliasDecl ta ? ta : null;
+        }
+        if (moduleContext != null) {
+            TypeAliasDecl modAlias = qualifiedTypeAliases.get(qualify(moduleContext, name));
+            if (modAlias != null) return modAlias;
+            return null;
+        }
+        TypeAliasDecl qAlias = qualifiedTypeAliases.get(name);
+        if (qAlias != null) return qAlias;
+        if (!qualifiedTypeAliases.isEmpty() && BUILTIN_TYPE_NAMES.contains(name)) {
+            return null;
+        }
+        return typeAliases.get(name);
+    }
+
+    private TypeExpr resolve(TypeExpr type, Set<String> seen, String moduleContext) {
         if (type == null) return null;
         return switch (type) {
             case SimpleTypeExpr s -> {
-                TypeAliasDecl alias = typeAliases.get(s.name());
-                if (alias != null && seen.add(s.name())) {
-                    TypeExpr resolved = resolve(alias.targetType(), seen);
-                    seen.remove(s.name());
-                    yield resolved;
+                TypeAliasDecl alias = findTypeAlias(s, s.name(), moduleContext);
+                if (alias != null) {
+                    String aliasMod = declModules.get(alias);
+                    String seenKey = (aliasMod != null && !aliasMod.isEmpty())
+                        ? aliasMod + "." + alias.name()
+                        : alias.name();
+                    if (seen.add(seenKey)) {
+                        TypeExpr resolved = resolve(alias.targetType(), seen, aliasMod);
+                        seen.remove(seenKey);
+                        yield resolved;
+                    }
                 }
                 yield s;
             }
             case GenericTypeExpr g -> {
-                TypeAliasDecl alias = typeAliases.get(g.name());
-                if (alias != null && seen.add(g.name())) {
-                    Map<String, TypeExpr> subst = new LinkedHashMap<>();
-                    for (int i = 0; i < Math.min(alias.typeParams().size(), g.typeArgs().size()); i++) {
-                        subst.put(alias.typeParams().get(i), resolve(g.typeArgs().get(i), seen));
+                TypeAliasDecl alias = findTypeAlias(g, g.name(), moduleContext);
+                if (alias != null) {
+                    String aliasMod = declModules.get(alias);
+                    String seenKey = (aliasMod != null && !aliasMod.isEmpty())
+                        ? aliasMod + "." + alias.name()
+                        : alias.name();
+                    if (seen.add(seenKey)) {
+                        Map<String, TypeExpr> subst = new LinkedHashMap<>();
+                        for (int i = 0; i < Math.min(alias.typeParams().size(), g.typeArgs().size()); i++) {
+                            subst.put(alias.typeParams().get(i), resolve(g.typeArgs().get(i), seen, moduleContext));
+                        }
+                        TypeExpr substituted = substituteTypeParams(alias.targetType(), subst, typeTargets);
+                        TypeExpr resolved = resolve(substituted, seen, aliasMod);
+                        seen.remove(seenKey);
+                        yield resolved;
                     }
-                    TypeExpr substituted = substituteTypeParams(alias.targetType(), subst);
-                    TypeExpr resolved = resolve(substituted, seen);
-                    seen.remove(g.name());
-                    yield resolved;
                 }
-                List<TypeExpr> args = g.typeArgs().stream().map(a -> resolve(a, seen)).toList();
-                yield new GenericTypeExpr(g.name(), args, g.span());
+                List<TypeExpr> args = g.typeArgs().stream().map(a -> resolve(a, seen, moduleContext)).toList();
+                boolean changed = false;
+                for (int i = 0; i < args.size(); i++) {
+                    if (args.get(i) != g.typeArgs().get(i)) {
+                        changed = true;
+                        break;
+                    }
+                }
+                if (!changed) {
+                    yield g;
+                }
+                GenericTypeExpr resolved = new GenericTypeExpr(g.name(), args, g.span());
+                TopLevelDecl target = typeTargets.get(g);
+                if (target != null) {
+                    typeTargets.put(resolved, target);
+                }
+                yield resolved;
             }
             case UnitTypeExpr u -> u;
-            case CapabilityTypeExpr c -> new CapabilityTypeExpr(c.mode(), resolve(c.inner(), seen), c.span());
+            case CapabilityTypeExpr c -> {
+                TypeExpr inner = resolve(c.inner(), seen, moduleContext);
+                yield inner == c.inner() ? c : new CapabilityTypeExpr(c.mode(), inner, c.span());
+            }
             case CaptureSetTypeExpr cs -> cs;
-            case RefinedTypeExpr r -> new RefinedTypeExpr(
-                r.binderName(), resolve(r.baseType(), seen), r.predicate(), r.span());
-            case RangeTypeExpr r -> new RangeTypeExpr(
-                resolve(r.baseType(), seen), r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
+            case RefinedTypeExpr r -> {
+                TypeExpr base = resolve(r.baseType(), seen, moduleContext);
+                yield base == r.baseType() ? r : new RefinedTypeExpr(r.binderName(), base, r.predicate(), r.span());
+            }
+            case RangeTypeExpr r -> {
+                TypeExpr base = resolve(r.baseType(), seen, moduleContext);
+                yield base == r.baseType() ? r : new RangeTypeExpr(
+                    base, r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
+            }
             case FunctionTypeExpr f -> new FunctionTypeExpr(
-                f.paramTypes().stream().map(p -> resolve(p, seen)).toList(),
-                resolve(f.returnType(), seen),
+                f.paramTypes().stream().map(p -> resolve(p, seen, moduleContext)).toList(),
+                resolve(f.returnType(), seen, moduleContext),
                 f.effects(),
                 f.captureBounds(),
                 f.span()
             );
             case TupleTypeExpr t -> new TupleTypeExpr(
-                t.elements().stream().map(e -> resolve(e, seen)).toList(),
+                t.elements().stream().map(e -> resolve(e, seen, moduleContext)).toList(),
                 t.span()
             );
         };
@@ -143,32 +256,47 @@ public final class TypeNormalizer {
      * Exhaustively substitutes generic type parameters across all {@link TypeExpr} forms.
      */
     public static TypeExpr substituteTypeParams(TypeExpr type, Map<String, TypeExpr> subst) {
+        return substituteTypeParams(type, subst, null);
+    }
+
+    private static TypeExpr substituteTypeParams(
+        TypeExpr type,
+        Map<String, TypeExpr> subst,
+        IdentityHashMap<TypeExpr, TopLevelDecl> typeTargets
+    ) {
         if (type == null || subst == null || subst.isEmpty()) return type;
         return switch (type) {
             case SimpleTypeExpr s -> subst.getOrDefault(s.name(), s);
-            case GenericTypeExpr g -> new GenericTypeExpr(
-                g.name(),
-                g.typeArgs().stream().map(a -> substituteTypeParams(a, subst)).toList(),
-                g.span()
-            );
+            case GenericTypeExpr g -> {
+                GenericTypeExpr substituted = new GenericTypeExpr(
+                    g.name(),
+                    g.typeArgs().stream().map(a -> substituteTypeParams(a, subst, typeTargets)).toList(),
+                    g.span()
+                );
+                TopLevelDecl target = typeTargets != null ? typeTargets.get(g) : null;
+                if (target != null) {
+                    typeTargets.put(substituted, target);
+                }
+                yield substituted;
+            }
             case UnitTypeExpr u -> u;
             case CapabilityTypeExpr c -> new CapabilityTypeExpr(
-                c.mode(), substituteTypeParams(c.inner(), subst), c.span());
+                c.mode(), substituteTypeParams(c.inner(), subst, typeTargets), c.span());
             case CaptureSetTypeExpr cs -> cs;
             case RefinedTypeExpr r -> new RefinedTypeExpr(
-                r.binderName(), substituteTypeParams(r.baseType(), subst), r.predicate(), r.span());
+                r.binderName(), substituteTypeParams(r.baseType(), subst, typeTargets), r.predicate(), r.span());
             case RangeTypeExpr r -> new RangeTypeExpr(
-                substituteTypeParams(r.baseType(), subst),
+                substituteTypeParams(r.baseType(), subst, typeTargets),
                 r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
             case FunctionTypeExpr f -> new FunctionTypeExpr(
-                f.paramTypes().stream().map(p -> substituteTypeParams(p, subst)).toList(),
-                substituteTypeParams(f.returnType(), subst),
+                f.paramTypes().stream().map(p -> substituteTypeParams(p, subst, typeTargets)).toList(),
+                substituteTypeParams(f.returnType(), subst, typeTargets),
                 f.effects(),
                 f.captureBounds(),
                 f.span()
             );
             case TupleTypeExpr t -> new TupleTypeExpr(
-                t.elements().stream().map(e -> substituteTypeParams(e, subst)).toList(),
+                t.elements().stream().map(e -> substituteTypeParams(e, subst, typeTargets)).toList(),
                 t.span()
             );
         };
@@ -214,15 +342,39 @@ public final class TypeNormalizer {
                 }
                 yield null;
             }
-            case SimpleTypeExpr s -> resolveNamedDeclField(s.name(), fieldName);
-            case GenericTypeExpr g -> resolveNamedDeclField(g.name(), fieldName);
+            case SimpleTypeExpr s -> resolveNamedDeclField(s, s.name(), fieldName);
+            case GenericTypeExpr g -> resolveNamedDeclField(g, g.name(), fieldName);
             case UnitTypeExpr _, CapabilityTypeExpr _, CaptureSetTypeExpr _,
                  RefinedTypeExpr _, RangeTypeExpr _, FunctionTypeExpr _ -> null;
         };
     }
 
-    private TypeExpr resolveNamedDeclField(String typeName, String fieldName) {
-        RecordDecl rec = recordDecls.get(typeName);
+    private TypeExpr resolveNamedDeclField(TypeExpr typeNode, String typeName, String fieldName) {
+        TopLevelDecl target = typeTargets.get(typeNode);
+        if (target instanceof RecordDecl rec) {
+            for (Param p : rec.params()) {
+                if (p.name().equals(fieldName)) {
+                    return resolve(p.type());
+                }
+            }
+            return null;
+        } else if (target instanceof DataDecl data) {
+            for (FieldDecl f : data.fields()) {
+                if (f.name().equals(fieldName)) {
+                    return resolve(f.type());
+                }
+            }
+            return null;
+        } else if (target != null) {
+            return null;
+        }
+        if ("AdapterError".equals(typeName)) {
+            if ("errorType".equals(fieldName) || "message".equals(fieldName)) {
+                return new SimpleTypeExpr("String", null);
+            }
+            return null;
+        }
+        RecordDecl rec = qualifiedRecordDecls.getOrDefault(typeName, recordDecls.get(typeName));
         if (rec != null) {
             for (Param p : rec.params()) {
                 if (p.name().equals(fieldName)) {
@@ -230,7 +382,7 @@ public final class TypeNormalizer {
                 }
             }
         }
-        DataDecl data = dataDecls.get(typeName);
+        DataDecl data = qualifiedDataDecls.getOrDefault(typeName, dataDecls.get(typeName));
         if (data != null) {
             for (FieldDecl f : data.fields()) {
                 if (f.name().equals(fieldName)) {

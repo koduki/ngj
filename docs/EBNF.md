@@ -8,9 +8,10 @@
 
 Every construct has one source spelling. Package/import declarations and statements end with semicolons. Blocks use braces. Newlines are whitespace. Keywords cannot be used as identifiers, including path segments.
 
-- Declarations and statements use `package`, `public`, `fn`, `record`, `enum`, `val`, `var`, `return`.
+- Declarations and statements use `package`, `public`, `fn`, `extern`, `record`, `enum`, `val`, `var`, `return`.
 - Type names are `Int`, `Long`, `Bool`, `String`, `Unit`, `Result<T,E>`, `Option<T>`.
-- Functions require parameter types, result types and `effects(...)`, including private functions.
+- Functions (and `extern fn` adapter declarations) require parameter types, result types and `effects(...)`, including private functions. `effects` uses `path` (supporting both `FsRead` and dotted `Fs.Read`).
+- External Java adapter declarations use `@java_adapter("fqcn.method")` on `[ "public" ] extern fn ... -> type effects(...);` with no body (optional `@trusted_pure` when `effects()` is empty).
 - Arguments and constructor fields are positional, in declaration order. Named/default/variadic arguments are deferred.
 - Imports name one symbol per declaration. Grouped imports, aliases and wildcards are deferred.
 - Functions with non-`Unit` return types require explicit `return <expr>;` statements along all execution paths (`NGJ-RETURN-001`). Expression blocks (`if`, `match`, `for-yield`) evaluate to their tail expression (or exit the enclosing function early via `return`).
@@ -37,8 +38,10 @@ Notation: brackets denote optional grammar items, braces denote repetition, quot
 file = "package" path ";" { importDecl } { declaration } EOF ;
 path = IDENT { "." IDENT } ;
 importDecl = "import" path ";" ;
-declaration = [ "public" ] ( function | record | enum ) ;
+declaration = { annotation } [ "public" ] ( function | externFunction | record | enum ) ;
+annotation = "@" IDENT [ "(" STRING ")" ] ;
 function = "fn" IDENT "(" [ parameters ] ")" "->" type effects block ;
+externFunction = "extern" "fn" IDENT "(" [ parameters ] ")" "->" type effects ";" ;
 parameters = parameter { "," parameter } ;
 parameter = IDENT ":" type ;
 effects = "effects" "(" [ path { "," path } ] ")" ;

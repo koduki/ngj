@@ -232,6 +232,19 @@ public final class VcGenerator {
                 }
                 List<SmtExpr> args = call.args().stream()
                     .map(a -> translateExpr(a, varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, false)).toList();
+                FnDecl resolvedCallFn = typedProgram != null ? typedProgram.resolveCallTarget(call) : null;
+                if (resolvedCallFn != null && !(rawCallee instanceof IdentExpr id && isLocalBinding(id.name(), varSorts, ssaEnv, varTypes))) {
+                    String fnSym = typedProgram.qualifiedName(resolvedCallFn);
+                    if (!resolvedCallFn.effects().isEmpty()) {
+                        yield new SmtExpr.UnsupportedExpr("impure_fn_call:" + fnSym);
+                    }
+                    yield new SmtExpr.UfApp(fnSym, args, sortOf(resolvedCallFn.returnType()));
+                }
+                TopLevelDecl ctorTarget = typedProgram != null ? typedProgram.resolveCallConstructorTarget(call) : null;
+                if (ctorTarget != null && !(rawCallee instanceof IdentExpr id && isLocalBinding(id.name(), varSorts, ssaEnv, varTypes))) {
+                    String sym = typedProgram.qualifiedName(ctorTarget);
+                    yield new SmtExpr.UfApp(sym, args, Sort.INT);
+                }
                 if (rawCallee instanceof IdentExpr id && !isLocalBinding(id.name(), varSorts, ssaEnv, varTypes)) {
                     FnDecl decl = fnDecls.get(id.name());
                     if (decl != null) {
@@ -913,7 +926,10 @@ public final class VcGenerator {
                  RefinedTypeExpr _, RangeTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> null;
         };
         if (ownerName == null) return null;
-        TopLevelDecl decl = typeDecls.get(ownerName);
+        TopLevelDecl decl = typedProgram != null ? typedProgram.resolveTypeTarget(resolved) : null;
+        if (decl == null) {
+            decl = typeDecls.get(ownerName);
+        }
         if (decl instanceof EnumDecl e) {
             Map<String, TypeExpr> subst = new HashMap<>();
             if (resolved instanceof GenericTypeExpr g && g.name().equals(e.name())) {
@@ -974,6 +990,10 @@ public final class VcGenerator {
                 }
                 Expr rawCallee = c.callee();
                 while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
+                FnDecl resolvedCallFn = typedProgram != null ? typedProgram.resolveCallTarget(c) : null;
+                if (resolvedCallFn != null && !(rawCallee instanceof IdentExpr id && isLocalBinding(id.name(), null, ssaEnv, varTypes))) {
+                    yield resolveAliasType(resolvedCallFn.returnType());
+                }
                 if (rawCallee instanceof IdentExpr id) {
                     if (isLocalBinding(id.name(), null, ssaEnv, varTypes)) {
                         TypeExpr localCallee = resolveAliasType(inferExprType(rawCallee, varTypes, ssaEnv));
@@ -1165,6 +1185,10 @@ public final class VcGenerator {
             }
             case CallExpr c -> {
                 if (c.callee() instanceof FieldAccessExpr fa && fa.fieldName().equals("toLong")) {
+                    yield true;
+                }
+                FnDecl resolvedCallFn = typedProgram != null ? typedProgram.resolveCallTarget(c) : null;
+                if (resolvedCallFn != null && isLong(resolvedCallFn.returnType())) {
                     yield true;
                 }
                 if (c.callee() instanceof IdentExpr id) {

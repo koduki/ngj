@@ -50,7 +50,7 @@ public final class AstDigest {
     private static void appendDecl(StringBuilder sb, TopLevelDecl decl) {
         switch (decl) {
             case FnDecl fn -> {
-                sb.append("FN(").append(fn.isPublic()).append(",").append(fn.name()).append(",");
+                sb.append("FN(").append(fn.isPublic()).append(",").append(fn.isExtern()).append(",").append(fn.name()).append(",");
                 appendAnnotations(sb, fn.annotations());
                 appendParams(sb, fn.params());
                 appendType(sb, fn.returnType());

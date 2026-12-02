@@ -381,10 +381,14 @@ public final class Compiler {
     }
 
     public BuildResult build(List<Path> files, String target) {
-        return build(files, target, CheckOptions.defaults());
+        return build(files, target, Path.of("build/classes"), CheckOptions.defaults());
     }
 
     public BuildResult build(List<Path> files, String target, CheckOptions options) {
+        return build(files, target, Path.of("build/classes"), options);
+    }
+
+    public BuildResult build(List<Path> files, String target, Path outputDir, CheckOptions options) {
         var checkResult = check(files, options);
 
         if (checkResult.status() == CheckStatus.INVALID) {
@@ -412,6 +416,10 @@ public final class Compiler {
 
         try {
             var generator = new Java25CodeGenerator();
+            generator.setOutputDir(outputDir != null ? outputDir : Path.of("build/classes"));
+            generator.setTarget(target);
+            generator.setTypedProgram(lastTypedIR.typedProgram());
+            generator.registerUnits(checkResult.units());
             var outputFiles = new ArrayList<Path>();
 
             for (var unit : checkResult.units()) {
