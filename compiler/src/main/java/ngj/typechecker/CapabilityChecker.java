@@ -334,7 +334,7 @@ public final class CapabilityChecker {
                         if (!elemGraph.isEmpty() || !views.isEmpty()) {
                             bindAliasGraphAndViews(elemName, elemGraph, views, env);
                         } else if (!initGraph.directRoots().isEmpty()
-                            && (isLin || isSec || env.isCapabilityOrBorrowed(elemName))) {
+                            && (isLin || isSec || env.isCapabilityOrBorrowed(elemName, typedProgram.normalizer()))) {
                             bindAliasGraph(elemName, new AliasGraph(initGraph.directRoots(), Map.of(), Map.of()), env);
                         }
                     }
@@ -566,7 +566,7 @@ public final class CapabilityChecker {
                 checkHigherOrderPurity(call, env, isSecretExpr(fa.object(), env));
                 return;
             }
-            if (method.equals("split") || method.equals("spend")) {
+            if (method.equals("spend") || (method.equals("split") && isBudgetSplitCall(call, env))) {
                 checkExpr(fa.object(), env);
                 checkBudgetOp(call, env);
                 if (fa.object() instanceof IdentExpr objId && objId.name().equals("Budget")) {
@@ -1041,7 +1041,7 @@ public final class CapabilityChecker {
         if (expr == null) return;
         switch (expr) {
             case IdentExpr id -> {
-                if (outerVars.contains(id.name()) && env.isCapabilityOrBorrowed(id.name())) {
+                if (outerVars.contains(id.name()) && env.isCapabilityOrBorrowed(id.name(), typedProgram.normalizer())) {
                     diagnostics.add(Diagnostic.error(
                         "NGJ-CAP-003",
                         "Pure callback cannot capture capability-bearing variable '" + id.name() + "'",
@@ -1300,7 +1300,7 @@ public final class CapabilityChecker {
     }
 
     private boolean isOwnedOrCapRoot(String root, CapEnv env) {
-        if (env.isLinear(root) || env.isCapabilityOrBorrowed(root)) {
+        if (env.isLinear(root) || env.isCapabilityOrBorrowed(root, typedProgram.normalizer())) {
             return true;
         }
         TypeExpr t = env.types.get(root);
@@ -1472,9 +1472,8 @@ public final class CapabilityChecker {
     }
 
     private void linkCaptureTargets(String varName, TypeExpr type, CapEnv env) {
-        if (type instanceof CapabilityTypeExpr cap) {
-            linkCaptureTargets(varName, cap.inner(), env);
-        } else if (type instanceof GenericTypeExpr gen) {
+        TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(type);
+        if (carrier instanceof GenericTypeExpr gen) {
             for (var arg : gen.typeArgs()) {
                 if (arg instanceof CaptureSetTypeExpr caps) {
                     for (String target : caps.targets()) {
@@ -2178,7 +2177,7 @@ public final class CapabilityChecker {
     private boolean containsResourceOwnership(AliasGraph graph, CapEnv env) {
         if (graph == null || graph.isEmpty()) return false;
         for (String r : graph.directRoots()) {
-            if (env.isLinear(r) || env.isCapabilityOrBorrowed(r)) {
+            if (env.isLinear(r) || env.isCapabilityOrBorrowed(r, typedProgram.normalizer())) {
                 return true;
             }
         }
@@ -2484,8 +2483,7 @@ public final class CapabilityChecker {
             if (first instanceof ConsumeExpr ce) first = ce.target();
             if (first instanceof ParenExpr pe) first = pe.inner();
             if (first instanceof IdentExpr id) {
-                TypeExpr t = env.types.get(id.name());
-                if (t instanceof CapabilityTypeExpr cap) t = cap.inner();
+                TypeExpr t = typedProgram.normalizer().unwrapToCarrier(env.types.get(id.name()));
                 if (t instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()
                     && g.typeArgs().get(0) instanceof SimpleTypeExpr st) {
                     knownFromState = st.name();
@@ -2752,13 +2750,16 @@ public final class CapabilityChecker {
             this.captureBounds = new LinkedHashSet<>(captureBounds != null ? captureBounds : List.of());
         }
 
-        boolean isCapabilityOrBorrowed(String name) {
+        boolean isCapabilityOrBorrowed(String name, TypeNormalizer normalizer) {
             VarMode m = modes.get(name);
             if (m == VarMode.READ || m == VarMode.UPDATE) return true;
             if (linearVars.contains(name) || viewOf.containsKey(name)) return true;
             TypeExpr t = types.get(name);
-            return t instanceof CapabilityTypeExpr
-                || (t instanceof GenericTypeExpr g && g.typeArgs().stream().anyMatch(a -> a instanceof CaptureSetTypeExpr));
+            TypeExpr resolved = normalizer != null ? normalizer.resolve(t) : t;
+            if (resolved instanceof CapabilityTypeExpr) return true;
+            TypeExpr carrier = normalizer != null ? normalizer.unwrapToCarrier(resolved) : resolved;
+            return carrier instanceof GenericTypeExpr g
+                && g.typeArgs().stream().anyMatch(a -> a instanceof CaptureSetTypeExpr);
         }
 
         void declare(String name, TypeExpr type, VarMode mode, boolean isLinear, boolean isSecret, int depth) {

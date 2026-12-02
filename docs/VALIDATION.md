@@ -68,6 +68,13 @@ compilerとテストはリポジトリに存在する。以下は受入条件で
 | IFC-03 | `Validated`昇格後の特権Effect実行 | `Untrusted`分岐直下での`PaymentWrite`等の受理 | 3 |
 | CERT-01 | 非空虚性・凍結`spec`拘束・`Post2Exe`負例拒否 | 矛盾事前条件、空`ensures`、テスト漏れ仕様の強仕様扱い | 4 |
 | PROOF-01 | 消去可能`proof`/`lemma`検証と`?proof_hole`局所化 | `MathInt`の実行部混入、`?proof_hole`残存での`proof-required`合格 | 4 |
+| STEP2-FLOAT-01 | `Float`/`Double`リテラル（`1..10`範囲分離）、IEEE 754 `NaN`比較、明示変換、1/2スロットJVM命令 | 不正リテラル（`NGJ-LEX-002`）、暗黙ワイドニング、未知メソッド（`NGJ-TYPE-025`） | 2 |
+| STEP2-STR-01 | `String`メソッド（`Locale.ROOT`・リテラル`split`）・静的パーサ・`+`連結・`.toString()` | `null`受入、`Secret.toString()`許可、未知メソッド（`NGJ-TYPE-025`） | 2 |
+| STEP2-MAP-01 | 不変`Map<K, V>`（`Map.empty`/`of`・構造的`==`・順序保持） | `null`キー/値受入、ミューテーション、未知メソッド（`NGJ-TYPE-025`） | 2 |
+| STEP2-JSON-01 | `@derive(JsonCodec)` / `@boundary_schema`（`enum` `$tag`、`Secret(****)`マスク、Java `record`アクセサ） | 不正対象/非`String`キー（`NGJ-DERIVE-001`）、循環/非直列化フィールド（`NGJ-SCHEMA-001`） | 2 |
+| STEP2-GRADLE-01 | `dev.ngj` Gradleプラグイン（`ngjCheck`/`compileNgj`、`target`既定`valhalla`）と`mavenLocal()`公開 | Javaプロジェクトへの`compileNgj`/`ngj-runtime`配線欠落 | 2 |
+
+> **Truthfulness Invariant:** ホストJDK 25単体テスト（`NGJ_SKIP_JDK_CHECK=true`）ではJDK 28 EA Valhalla `--enable-preview`実行およびDockerランタイム検証は実施されない（ローカルでは `NOT RUN`、CIで検証）。
 
 fault/cancel/cleanup試験はfailure injectionで全退出経路を通す。プロセスクラッシュ時の業務復旧はadapter integration testで別に検証し、言語の静的保証と混ぜない。
 

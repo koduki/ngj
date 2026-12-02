@@ -145,18 +145,28 @@ public final class VcGenerator {
             case LiteralExpr lit -> switch (lit.kind()) {
                 case INT, LONG -> SmtExpr.intConst(((Number) lit.value()).longValue());
                 case BOOL -> SmtExpr.boolConst((Boolean) lit.value());
-                case STRING, UNIT -> new SmtExpr.UnsupportedExpr("Unsupported literal: " + lit.kind());
+                case FLOAT, DOUBLE, STRING, UNIT -> new SmtExpr.UnsupportedExpr("Unsupported literal: " + lit.kind());
             };
             case IdentExpr id -> {
+                if (isUnsupportedSmtCarrier(inferExprType(id, varTypes, ssaEnv))) {
+                    yield new SmtExpr.UnsupportedExpr("Unsupported variable type in VC: " + id.name());
+                }
                 String ssaName = ssaEnv.getOrDefault(id.name(), id.name());
                 Sort sort = varSorts.getOrDefault(ssaName, varSorts.getOrDefault(id.name(), Sort.INT));
                 yield new SmtExpr.Var(ssaName, sort);
             }
             case ParenExpr p -> translateExpr(p.inner(), varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, allowBranchReturn);
             case UnaryExpr u -> {
+                if (u.op() == UnaryExpr.UnaryOp.NEG
+                    && isUnsupportedSmtCarrier(inferExprType(u.operand(), varTypes, ssaEnv))) {
+                    yield new SmtExpr.UnsupportedExpr("Unsupported unary operand type in VC");
+                }
                 SmtExpr op = translateExpr(u.operand(), varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, false);
                 yield switch (u.op()) {
                     case NEG -> {
+                        if (op instanceof SmtExpr.UnsupportedExpr) {
+                            yield op;
+                        }
                         if (executableIntOverflow) {
                             long minVal = isLongExpr(u.operand(), longVars, ssaEnv, varTypes) ? Long.MIN_VALUE : Integer.MIN_VALUE;
                             yield new SmtExpr.Ite(
@@ -171,6 +181,10 @@ public final class VcGenerator {
                 };
             }
             case BinaryExpr b -> {
+                if (isUnsupportedSmtCarrier(inferExprType(b.left(), varTypes, ssaEnv))
+                    || isUnsupportedSmtCarrier(inferExprType(b.right(), varTypes, ssaEnv))) {
+                    yield new SmtExpr.UnsupportedExpr("Unsupported binary operand type in VC: " + b.op());
+                }
                 SmtExpr l = translateExpr(b.left(), varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, false);
                 SmtExpr r = translateExpr(b.right(), varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, false);
                 yield switch (b.op()) {
@@ -201,6 +215,9 @@ public final class VcGenerator {
                 yield new SmtExpr.Ite(cond, thenSmt, elseSmt);
             }
             case CallExpr call -> {
+                if (isUnsupportedSmtCarrier(inferExprType(call, varTypes, ssaEnv))) {
+                    yield new SmtExpr.UnsupportedExpr("Unsupported call return type in VC: " + call.callee());
+                }
                 Expr rawCallee = call.callee();
                 while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
                 if (rawCallee instanceof IdentExpr id
@@ -233,10 +250,19 @@ public final class VcGenerator {
                 List<SmtExpr> args = call.args().stream()
                     .map(a -> translateExpr(a, varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, false)).toList();
                 FnDecl resolvedCallFn = typedProgram != null ? typedProgram.resolveCallTarget(call) : null;
+                if (resolvedCallFn == null && typedProgram != null && !(rawCallee instanceof IdentExpr id && isLocalBinding(id.name(), varSorts, ssaEnv, varTypes))) {
+                    String qPath = extractQualifiedPath(rawCallee);
+                    if (qPath != null) {
+                        resolvedCallFn = typedProgram.qualifiedFnDecls().get(qPath);
+                    }
+                }
                 if (resolvedCallFn != null && !(rawCallee instanceof IdentExpr id && isLocalBinding(id.name(), varSorts, ssaEnv, varTypes))) {
                     String fnSym = typedProgram.qualifiedName(resolvedCallFn);
                     if (!resolvedCallFn.effects().isEmpty()) {
                         yield new SmtExpr.UnsupportedExpr("impure_fn_call:" + fnSym);
+                    }
+                    if (isUnsupportedSmtCarrier(resolvedCallFn.returnType())) {
+                        yield new SmtExpr.UnsupportedExpr("Unsupported call return type in VC: " + fnSym);
                     }
                     yield new SmtExpr.UfApp(fnSym, args, sortOf(resolvedCallFn.returnType()));
                 }
@@ -251,6 +277,9 @@ public final class VcGenerator {
                         if (!decl.effects().isEmpty()) {
                             yield new SmtExpr.UnsupportedExpr("impure_fn_call:" + id.name());
                         }
+                        if (isUnsupportedSmtCarrier(decl.returnType())) {
+                            yield new SmtExpr.UnsupportedExpr("Unsupported call return type in VC: " + id.name());
+                        }
                         yield new SmtExpr.UfApp(id.name(), args, sortOf(decl.returnType()));
                     }
                     if (typeDecls.containsKey(id.name())) {
@@ -262,10 +291,17 @@ public final class VcGenerator {
                     yield new SmtExpr.UnsupportedExpr("unknown_call:" + id.name());
                 }
                 if (rawCallee instanceof FieldAccessExpr fa) {
+                    TypeExpr recvType = inferExprType(fa.object(), varTypes, ssaEnv);
+                    if (isUnsupportedSmtCarrier(recvType)) {
+                        yield new SmtExpr.UnsupportedExpr("Unsupported receiver type in VC: " + fa.fieldName());
+                    }
                     TypeExpr fieldType = resolveAliasType(inferExprType(rawCallee, varTypes, ssaEnv));
                     if (fieldType instanceof FunctionTypeExpr fnType) {
                         if (!fnType.effects().isEmpty()) {
                             yield new SmtExpr.UnsupportedExpr("impure_callback_call");
+                        }
+                        if (isUnsupportedSmtCarrier(fnType.returnType())) {
+                            yield new SmtExpr.UnsupportedExpr("Unsupported callback return type in VC");
                         }
                         SmtExpr calleeSmt = translateExpr(rawCallee, varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, false);
                         List<SmtExpr> allArgs = new ArrayList<>(args.size() + 1);
@@ -283,13 +319,17 @@ public final class VcGenerator {
                     List<SmtExpr> methodArgs = new ArrayList<>(args.size() + 1);
                     methodArgs.add(objSmt);
                     methodArgs.addAll(args);
-                    Sort retSort = fieldType != null ? sortOf(fieldType) : Sort.INT;
+                    TypeExpr callRetType = inferExprType(call, varTypes, ssaEnv);
+                    Sort retSort = callRetType != null ? sortOf(callRetType) : (fieldType != null ? sortOf(fieldType) : Sort.INT);
                     yield new SmtExpr.UfApp(methodCallSymbol(fa.fieldName(), retSort, methodArgs), methodArgs, retSort);
                 }
                 // Local callback variable or arbitrary expression callee
                 TypeExpr calleeType = resolveAliasType(inferExprType(rawCallee, varTypes, ssaEnv));
                 if (calleeType instanceof FunctionTypeExpr fnType && !fnType.effects().isEmpty()) {
                     yield new SmtExpr.UnsupportedExpr("impure_callback_call");
+                }
+                if (calleeType instanceof FunctionTypeExpr fnType && isUnsupportedSmtCarrier(fnType.returnType())) {
+                    yield new SmtExpr.UnsupportedExpr("Unsupported callback return type in VC");
                 }
                 SmtExpr calleeSmt = translateExpr(rawCallee, varSorts, ssaEnv, inliningSpecFns, executableIntOverflow, longVars, varTypes, false);
                 List<SmtExpr> allArgs = new ArrayList<>(args.size() + 1);
@@ -299,7 +339,11 @@ public final class VcGenerator {
                 yield new SmtExpr.UfApp(indirectCallSymbol(retSort, allArgs), allArgs, retSort);
             }
             case FieldAccessExpr fa -> {
-                TypeExpr fieldType = resolveFieldType(inferExprType(fa.object(), varTypes, ssaEnv), fa.fieldName());
+                TypeExpr objType = inferExprType(fa.object(), varTypes, ssaEnv);
+                TypeExpr fieldType = resolveFieldType(objType, fa.fieldName());
+                if (isUnsupportedSmtCarrier(objType) || isUnsupportedSmtCarrier(fieldType)) {
+                    yield new SmtExpr.UnsupportedExpr("Unsupported field access type in VC");
+                }
                 Sort fieldSort = fieldType != null ? sortOf(fieldType) : Sort.INT;
                 yield new SmtExpr.UfApp(
                     "field_" + fa.fieldName(),
@@ -433,7 +477,9 @@ public final class VcGenerator {
                 if (longInit) {
                     longVars.add(lhs);
                 }
-                premises.add(new SmtExpr.Eq(new SmtExpr.Var(lhs, sort), init));
+                if (!containsUnsupported(init)) {
+                    premises.add(new SmtExpr.Eq(new SmtExpr.Var(lhs, sort), init));
+                }
                 return translateBlockResult(stmts, idx + 1, tailExpr, sorts, premises, ssaEnv, ssaCounter, longVars, varTypes);
             }
             case LetStmt l -> {
@@ -457,7 +503,9 @@ public final class VcGenerator {
                 if (longInit) {
                     longVars.add(lhs);
                 }
-                premises.add(new SmtExpr.Eq(new SmtExpr.Var(lhs, sort), init));
+                if (!containsUnsupported(init)) {
+                    premises.add(new SmtExpr.Eq(new SmtExpr.Var(lhs, sort), init));
+                }
                 return translateBlockResult(stmts, idx + 1, tailExpr, sorts, premises, ssaEnv, ssaCounter, longVars, varTypes);
             }
             case VarStmt v -> {
@@ -477,7 +525,9 @@ public final class VcGenerator {
                 if (longInit) {
                     longVars.add(lhs);
                 }
-                premises.add(new SmtExpr.Eq(new SmtExpr.Var(lhs, sort), init));
+                if (!containsUnsupported(init)) {
+                    premises.add(new SmtExpr.Eq(new SmtExpr.Var(lhs, sort), init));
+                }
                 return translateBlockResult(stmts, idx + 1, tailExpr, sorts, premises, ssaEnv, ssaCounter, longVars, varTypes);
             }
             case AssignStmt a -> {
@@ -496,7 +546,9 @@ public final class VcGenerator {
                 if (longRhs) {
                     longVars.add(lhs);
                 }
-                premises.add(new SmtExpr.Eq(new SmtExpr.Var(lhs, sort), rhs));
+                if (!containsUnsupported(rhs)) {
+                    premises.add(new SmtExpr.Eq(new SmtExpr.Var(lhs, sort), rhs));
+                }
                 return translateBlockResult(stmts, idx + 1, tailExpr, sorts, premises, ssaEnv, ssaCounter, longVars, varTypes);
             }
             case AssumeStmt a -> {
@@ -861,6 +913,12 @@ public final class VcGenerator {
         return resolved instanceof SimpleTypeExpr s && (s.name().equals("Int") || s.name().equals("Long"));
     }
 
+    public boolean isUnsupportedSmtCarrier(TypeExpr type) {
+        TypeExpr resolved = resolveAliasType(type);
+        return resolved instanceof SimpleTypeExpr s
+            && (s.name().equals("Float") || s.name().equals("Double") || s.name().equals("String"));
+    }
+
     public TypeExpr resolveAliasType(TypeExpr type) {
         return typeNormalizer.unwrapToCarrier(type);
     }
@@ -960,6 +1018,8 @@ public final class VcGenerator {
             case LiteralExpr lit -> switch (lit.kind()) {
                 case INT -> new SimpleTypeExpr("Int", lit.span());
                 case LONG -> new SimpleTypeExpr("Long", lit.span());
+                case FLOAT -> new SimpleTypeExpr("Float", lit.span());
+                case DOUBLE -> new SimpleTypeExpr("Double", lit.span());
                 case BOOL -> new SimpleTypeExpr("Bool", lit.span());
                 case STRING -> new SimpleTypeExpr("String", lit.span());
                 case UNIT -> null;
@@ -985,17 +1045,21 @@ public final class VcGenerator {
                 case EQ, NE, LT, LE, GT, GE, AND, OR -> new SimpleTypeExpr("Bool", b.span());
             };
             case CallExpr c -> {
-                if (c.callee() instanceof FieldAccessExpr fa && fa.fieldName().equals("toLong")) {
-                    yield new SimpleTypeExpr("Long", c.span());
-                }
                 Expr rawCallee = c.callee();
                 while (rawCallee instanceof ParenExpr p) rawCallee = p.inner();
+                boolean localIdent = rawCallee instanceof IdentExpr id && isLocalBinding(id.name(), null, ssaEnv, varTypes);
                 FnDecl resolvedCallFn = typedProgram != null ? typedProgram.resolveCallTarget(c) : null;
-                if (resolvedCallFn != null && !(rawCallee instanceof IdentExpr id && isLocalBinding(id.name(), null, ssaEnv, varTypes))) {
+                if (resolvedCallFn == null && typedProgram != null && !localIdent) {
+                    String qPath = extractQualifiedPath(rawCallee);
+                    if (qPath != null) {
+                        resolvedCallFn = typedProgram.qualifiedFnDecls().get(qPath);
+                    }
+                }
+                if (resolvedCallFn != null && !localIdent) {
                     yield resolveAliasType(resolvedCallFn.returnType());
                 }
                 if (rawCallee instanceof IdentExpr id) {
-                    if (isLocalBinding(id.name(), null, ssaEnv, varTypes)) {
+                    if (localIdent) {
                         TypeExpr localCallee = resolveAliasType(inferExprType(rawCallee, varTypes, ssaEnv));
                         if (localCallee instanceof FunctionTypeExpr fnType) {
                             yield resolveAliasType(fnType.returnType());
@@ -1012,6 +1076,12 @@ public final class VcGenerator {
                         yield c.typeArgs().isEmpty()
                             ? new SimpleTypeExpr(id.name(), c.span())
                             : new GenericTypeExpr(id.name(), c.typeArgs(), c.span());
+                    }
+                }
+                if (rawCallee instanceof FieldAccessExpr fa) {
+                    TypeExpr methodRet = inferMethodCallReturnType(fa, c, varTypes, ssaEnv);
+                    if (methodRet != null) {
+                        yield resolveAliasType(methodRet);
                     }
                 }
                 TypeExpr calleeType = resolveAliasType(inferExprType(rawCallee, varTypes, ssaEnv));
@@ -1081,6 +1151,88 @@ public final class VcGenerator {
             case HoleExpr _, MatchExpr _, PropagateExpr _, ForExpr _,
                  WhileExpr _, LambdaExpr _, ScopeExpr _, ForkExpr _ -> null;
         };
+    }
+
+    static String extractQualifiedPath(Expr expr) {
+        if (expr instanceof IdentExpr id) {
+            return id.name();
+        }
+        if (expr instanceof FieldAccessExpr fa) {
+            String prefix = extractQualifiedPath(fa.object());
+            return prefix != null ? prefix + "." + fa.fieldName() : null;
+        }
+        if (expr instanceof ParenExpr p) {
+            return extractQualifiedPath(p.inner());
+        }
+        return null;
+    }
+
+    public TypeExpr inferMethodCallReturnType(
+        FieldAccessExpr fa,
+        CallExpr call,
+        Map<String, TypeExpr> varTypes,
+        Map<String, String> ssaEnv
+    ) {
+        if (fa == null || call == null) return null;
+        String method = fa.fieldName();
+        if (fa.object() instanceof IdentExpr objId && !isLocalBinding(objId.name(), null, ssaEnv, varTypes)) {
+            if ("String".equals(objId.name())) {
+                return switch (method) {
+                    case "join" -> new SimpleTypeExpr("String", call.span());
+                    case "parseInt" -> new GenericTypeExpr("Option", List.of(new SimpleTypeExpr("Int", call.span())), call.span());
+                    case "parseLong" -> new GenericTypeExpr("Option", List.of(new SimpleTypeExpr("Long", call.span())), call.span());
+                    case "parseDouble" -> new GenericTypeExpr("Option", List.of(new SimpleTypeExpr("Double", call.span())), call.span());
+                    default -> null;
+                };
+            }
+            if (typeDecls.get(objId.name()) instanceof EnumDecl) {
+                return new SimpleTypeExpr(objId.name(), call.span());
+            }
+        }
+        switch (method) {
+            case "toInt" -> { return new SimpleTypeExpr("Int", call.span()); }
+            case "toLong" -> { return new SimpleTypeExpr("Long", call.span()); }
+            case "toFloat" -> { return new SimpleTypeExpr("Float", call.span()); }
+            case "toDouble" -> { return new SimpleTypeExpr("Double", call.span()); }
+            case "toString", "toJson" -> { return new SimpleTypeExpr("String", call.span()); }
+            case "isNaN", "isInfinite" -> { return new SimpleTypeExpr("Bool", call.span()); }
+            default -> {}
+        }
+        TypeExpr recvType = resolveAliasType(inferExprType(fa.object(), varTypes, ssaEnv));
+        if (recvType instanceof SimpleTypeExpr s && "String".equals(s.name())) {
+            return switch (method) {
+                case "length" -> new SimpleTypeExpr("Int", call.span());
+                case "isEmpty", "contains", "startsWith", "endsWith" -> new SimpleTypeExpr("Bool", call.span());
+                case "trim", "toUpperCase", "toLowerCase", "replace", "toString" -> new SimpleTypeExpr("String", call.span());
+                case "split" -> new GenericTypeExpr("List", List.of(new SimpleTypeExpr("String", call.span())), call.span());
+                case "substring" -> new GenericTypeExpr("Option", List.of(new SimpleTypeExpr("String", call.span())), call.span());
+                case "indexOf" -> new GenericTypeExpr("Option", List.of(new SimpleTypeExpr("Int", call.span())), call.span());
+                default -> null;
+            };
+        }
+        if (recvType instanceof GenericTypeExpr g && "Map".equals(g.name())) {
+            TypeExpr keyType = g.typeArgs().size() >= 1 ? g.typeArgs().get(0) : new SimpleTypeExpr("_", call.span());
+            TypeExpr valType = g.typeArgs().size() >= 2 ? g.typeArgs().get(1) : new SimpleTypeExpr("_", call.span());
+            return switch (method) {
+                case "size" -> new SimpleTypeExpr("Int", call.span());
+                case "isEmpty", "containsKey" -> new SimpleTypeExpr("Bool", call.span());
+                case "get" -> new GenericTypeExpr("Option", List.of(valType), call.span());
+                case "keys" -> new GenericTypeExpr("List", List.of(keyType), call.span());
+                case "values" -> new GenericTypeExpr("List", List.of(valType), call.span());
+                case "put", "remove" -> new GenericTypeExpr("Map", List.of(keyType, valType), call.span());
+                default -> null;
+            };
+        }
+        if (recvType instanceof GenericTypeExpr g && "List".equals(g.name())) {
+            TypeExpr elemType = !g.typeArgs().isEmpty() ? g.typeArgs().get(0) : new SimpleTypeExpr("_", call.span());
+            return switch (method) {
+                case "length" -> new SimpleTypeExpr("Int", call.span());
+                case "isEmpty", "contains" -> new SimpleTypeExpr("Bool", call.span());
+                case "get", "head" -> new GenericTypeExpr("Option", List.of(elemType), call.span());
+                default -> null;
+            };
+        }
+        return null;
     }
 
     public static Set<String> collectLongVars(List<Param> params) {

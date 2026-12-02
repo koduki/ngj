@@ -41,44 +41,53 @@ val BUILD_JDK_VERSION = System.getenv("NGJ_BUILD_JDK_VERSION")?.toIntOrNull() ?:
 
 subprojects {
     apply(plugin = "java")
-    
+
+    val isGradlePlugin = project.name == "gradle-plugin"
+    val subprojectJdkVersion = if (isGradlePlugin) 21 else BUILD_JDK_VERSION
+
     java {
         toolchain {
-            languageVersion.set(JavaLanguageVersion.of(BUILD_JDK_VERSION))
+            languageVersion.set(JavaLanguageVersion.of(subprojectJdkVersion))
         }
         // Use the same version for source/target compatibility
-        val javaVersion = JavaVersion.values().find { it.majorVersion.toInt() == BUILD_JDK_VERSION } 
+        val javaVersion = JavaVersion.values().find { it.majorVersion.toInt() == subprojectJdkVersion }
             ?: JavaVersion.VERSION_21
         sourceCompatibility = javaVersion
         targetCompatibility = javaVersion
     }
-    
+
     repositories {
         mavenCentral()
     }
-    
+
     tasks.withType<JavaCompile> {
         options.encoding = "UTF-8"
-        // Enable preview features for JDK 21+ (sealed classes, pattern matching, etc.)
-        options.compilerArgs.addAll(listOf(
-            "--enable-preview"
-        ))
+        if (!isGradlePlugin) {
+            // Enable preview features for JDK 21+ (sealed classes, pattern matching, etc.)
+            options.compilerArgs.addAll(listOf(
+                "--enable-preview"
+            ))
+        }
     }
-    
+
     tasks.withType<JavaExec> {
-        // Enable preview features at runtime
-        jvmArgs("--enable-preview")
+        if (!isGradlePlugin) {
+            // Enable preview features at runtime
+            jvmArgs("--enable-preview")
+        }
     }
-    
+
     tasks.withType<Test> {
         useJUnitPlatform()
-        // Enable preview features for tests
-        jvmArgs("--enable-preview")
-        // Skip JDK version check for tests (CI uses JDK 28)
-        environment("NGJ_SKIP_JDK_CHECK", "true")
-        // Set class file version for generated code to match test runtime
-        // JDK 25 = class file version 69
-        environment("NGJ_RUNTIME_CLASS_VERSION", (BUILD_JDK_VERSION + 44).toString())
+        if (!isGradlePlugin) {
+            // Enable preview features for tests
+            jvmArgs("--enable-preview")
+            // Skip JDK version check for tests (CI uses JDK 28)
+            environment("NGJ_SKIP_JDK_CHECK", "true")
+            // Set class file version for generated code to match test runtime
+            // JDK 25 = class file version 69
+            environment("NGJ_RUNTIME_CLASS_VERSION", (BUILD_JDK_VERSION + 44).toString())
+        }
         // Detailed test output for AI loop diagnostics
         testLogging {
             events("passed", "skipped", "failed")

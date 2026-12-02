@@ -38,7 +38,7 @@ public enum TokenType {
     ASSIGN,             // =
     
     // Literals
-    INT_LITERAL, LONG_LITERAL, STRING_LITERAL,
+    INT_LITERAL, LONG_LITERAL, FLOAT_LITERAL, DOUBLE_LITERAL, STRING_LITERAL,
     
     // Identifier
     IDENT,

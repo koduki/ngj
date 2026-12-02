@@ -241,6 +241,8 @@ public final class JavaInteropResolver {
             case SimpleTypeExpr s -> switch (s.name()) {
                 case "Int" -> javaType == int.class ? 2 : (javaType == Integer.class ? 1 : -1);
                 case "Long" -> javaType == long.class ? 2 : (javaType == Long.class ? 1 : -1);
+                case "Float" -> javaType == float.class ? 2 : (javaType == Float.class ? 1 : -1);
+                case "Double" -> javaType == double.class ? 2 : (javaType == Double.class ? 1 : -1);
                 case "Bool" -> javaType == boolean.class ? 2 : (javaType == Boolean.class ? 1 : -1);
                 case "String" -> javaType == String.class ? 2 : -1;
                 default -> -1;
@@ -273,6 +275,8 @@ public final class JavaInteropResolver {
                 yield switch (s.name()) {
                     case "Int" -> javaType == int.class ? 2 : (javaType == Integer.class ? 1 : -1);
                     case "Long" -> javaType == long.class ? 2 : (javaType == Long.class ? 1 : -1);
+                    case "Float" -> javaType == float.class ? 2 : (javaType == Float.class ? 1 : -1);
+                    case "Double" -> javaType == double.class ? 2 : (javaType == Double.class ? 1 : -1);
                     case "Bool" -> javaType == boolean.class ? 2 : (javaType == Boolean.class ? 1 : -1);
                     case "String" -> javaType == String.class ? 2 : -1;
                     default -> -1;
@@ -304,6 +308,8 @@ public final class JavaInteropResolver {
             return switch (s.name()) {
                 case "Int" -> javaType == Integer.class ? 2 : -1;
                 case "Long" -> javaType == Long.class ? 2 : -1;
+                case "Float" -> javaType == Float.class ? 2 : -1;
+                case "Double" -> javaType == Double.class ? 2 : -1;
                 case "Bool" -> javaType == Boolean.class ? 2 : -1;
                 case "String" -> javaType == String.class ? 2 : -1;
                 default -> -1;

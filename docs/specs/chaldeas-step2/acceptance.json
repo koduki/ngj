@@ -1,0 +1,54 @@
+{
+  "slug": "chaldeas-step2",
+  "oracleFile": "compiler/src/test/java/ngj/oracle/ChaldeasStep2OracleTest.java",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "requirement": "FLOAT-01",
+      "description": "Lex, parse, typecheck, and execute Float (3.14f) and Double (3.14, 1e-5) literals without breaking 1..10 ranges; enforce strict same-type arithmetic/comparisons, IEEE 754 NaN semantics, value equals/hashCode, @java_adapter Float/Double marshaling, and opaque SMT handling.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-2",
+      "requirement": "STDLIB-STRING-01",
+      "description": "Typecheck and execute String methods (length, isEmpty, contains, startsWith, endsWith, trim, toUpperCase, toLowerCase, replace, literal split, substring -> Option, indexOf -> Option), String.join/parseInt/parseLong/parseDouble, + concatenation, .toString(), and typed for-loop element iteration.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-3",
+      "requirement": "STDLIB-MAP-01",
+      "description": "Typecheck and execute immutable Map<K, V> (Map.empty, Map.of, get -> Option<V>, put, remove, containsKey, keys, values, size, isEmpty), structural equality, and null key/value rejection.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-4",
+      "requirement": "DERIVE-JSON-01",
+      "description": "Typecheck and execute @derive(JsonCodec) toJson()/fromJson(String) -> Result<T, String> for record and enum ({'$tag':...}) supporting List<T>, Map<String, V>, Option<T>, Float, Double, Secret(****) masking, Java record-style field() accessors, and NGJ-DERIVE-001/NGJ-SCHEMA-001 diagnostics.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-5",
+      "requirement": "GRADLE-01",
+      "description": "Publish dev.ngj:ngj-compiler and dev.ngj:ngj-runtime to mavenLocal and execute dev.ngj Gradle plugin (ngjCheck, compileNgj with default target=valhalla and configurable target=java25) in a mixed Java+NGJ project via Gradle TestKit.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-6",
+      "requirement": "VALHALLA-CI-01",
+      "description": "JDK 28 EA Valhalla --enable-preview execution and Docker runtime image checks pass in GitHub Actions CI.",
+      "automated": false,
+      "passed": false,
+      "status": "NOT RUN"
+    }
+  ]
+}

@@ -22,6 +22,18 @@ public final class IfcPcChecker {
         "DbRead", "DbWrite", "FsRead", "FsWrite", "Net", "PaymentWrite", "Declassify"
     );
 
+    private static final Set<String> UNSUPPORTED_SCHEMA_CARRIERS = Set.of(
+        "Result", "Pair", "Untrusted", "Validated", "Byte", "Unit"
+    );
+
+    private static final Set<String> SERIALIZABLE_PRIMITIVES = Set.of(
+        "Int", "Long", "Float", "Double", "Bool", "String"
+    );
+
+    private static final Set<String> SERIALIZABLE_GENERICS = Set.of(
+        "Secret", "Option", "List", "Map"
+    );
+
     private static final String TAG_FIELD = "$tag";
 
     private final List<Diagnostic> diagnostics = new ArrayList<>();
@@ -72,21 +84,37 @@ public final class IfcPcChecker {
             for (var decl : unit.declarations()) {
                 switch (decl) {
                     case RecordDecl r -> {
-                        if (hasBoundarySchema(r.annotations())) {
-                            checkBoundarySchema(r.name(), r.params().stream().map(Param::type).toList(), r.span());
+                        boolean hasDeriveJson = checkDeriveAnnotations(r.annotations(), r.span(), true);
+                        if (hasBoundarySchema(r.annotations()) || hasDeriveJson) {
+                            List<TypeExpr> types = r.params().stream().map(Param::type).toList();
+                            if (hasDeriveJson) {
+                                checkJsonCodecMapKeys(types, r.span());
+                            }
+                            checkBoundarySchema(r, r.name(), types, r.span(), hasBoundarySchema(r.annotations()) && !hasDeriveJson);
                         }
                     }
                     case EnumDecl e -> {
-                        if (hasBoundarySchema(e.annotations())) {
+                        boolean hasDeriveJson = checkDeriveAnnotations(e.annotations(), e.span(), true);
+                        if (hasBoundarySchema(e.annotations()) || hasDeriveJson) {
                             List<TypeExpr> types = new ArrayList<>();
                             for (var v : e.variants()) {
                                 for (var f : v.fields()) types.add(f.type());
                             }
-                            checkBoundarySchema(e.name(), types, e.span());
+                            if (hasDeriveJson) {
+                                checkJsonCodecMapKeys(types, e.span());
+                            }
+                            checkBoundarySchema(e, e.name(), types, e.span(), hasBoundarySchema(e.annotations()) && !hasDeriveJson);
                         }
                     }
-                    case FnDecl fn -> checkFn(fn);
-                    case DataDecl _, TypeAliasDecl _, ProtocolDecl _, SpecFnDecl _, LemmaDecl _ -> {}
+                    case FnDecl fn -> {
+                        checkDeriveAnnotations(fn.annotations(), fn.span(), false);
+                        checkFn(fn);
+                    }
+                    case TypeAliasDecl ta -> checkDeriveAnnotations(ta.annotations(), ta.span(), false);
+                    case ProtocolDecl p -> checkDeriveAnnotations(p.annotations(), p.span(), false);
+                    case SpecFnDecl s -> checkDeriveAnnotations(s.annotations(), s.span(), false);
+                    case LemmaDecl l -> checkDeriveAnnotations(l.annotations(), l.span(), false);
+                    case DataDecl _ -> {}
                 }
             }
         }
@@ -96,36 +124,201 @@ public final class IfcPcChecker {
         return annotations.stream().anyMatch(a -> a.name().equals("boundary_schema"));
     }
 
-    private void checkBoundarySchema(String name, List<TypeExpr> fieldTypes, SourceSpan span) {
-        for (var ft : fieldTypes) {
-            checkSerializableType(ft, span);
+    private boolean checkDeriveAnnotations(List<Annotation> annotations, SourceSpan declSpan, boolean allowedTarget) {
+        boolean hasJsonCodec = false;
+        for (var ann : annotations) {
+            if (!"derive".equals(ann.name())) continue;
+            SourceSpan errSpan = ann.span() != null ? ann.span() : declSpan;
+            if (!allowedTarget) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-DERIVE-001",
+                    "@derive is only supported on record and enum declarations",
+                    errSpan
+                ));
+                continue;
+            }
+            if (ann.args().size() != 1 || !"JsonCodec".equals(ann.args().get(0))) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-DERIVE-001",
+                    "Unsupported @derive argument: only @derive(JsonCodec) is supported",
+                    errSpan
+                ));
+                continue;
+            }
+            hasJsonCodec = true;
         }
-        // Cycle detection in @boundary_schema types
-        if (hasSchemaCycle(name, new LinkedHashSet<>())) {
+        return hasJsonCodec;
+    }
+
+    private void checkJsonCodecMapKeys(List<TypeExpr> fieldTypes, SourceSpan span) {
+        for (var ft : fieldTypes) {
+            checkJsonCodecMapKeyType(ft, span);
+        }
+    }
+
+    private void checkJsonCodecMapKeyType(TypeExpr type, SourceSpan span) {
+        TypeExpr resolved = typedProgram.resolveAlias(type);
+        if (resolved == null) return;
+        switch (resolved) {
+            case GenericTypeExpr g -> {
+                if ("Map".equals(g.name()) && !g.typeArgs().isEmpty()) {
+                    TypeExpr keyCarrier = typedProgram.normalizer().unwrapToCarrier(
+                        typedProgram.resolveAlias(g.typeArgs().get(0))
+                    );
+                    if (!(keyCarrier instanceof SimpleTypeExpr s && "String".equals(s.name()))) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-DERIVE-001",
+                            "@derive(JsonCodec) requires Map<String, V> keys, got: " + g.typeArgs().get(0),
+                            g.span() != null ? g.span() : span
+                        ));
+                    }
+                }
+                for (var arg : g.typeArgs()) {
+                    checkJsonCodecMapKeyType(arg, span);
+                }
+            }
+            case RefinedTypeExpr r -> checkJsonCodecMapKeyType(r.baseType(), span);
+            case RangeTypeExpr r -> checkJsonCodecMapKeyType(r.baseType(), span);
+            case CapabilityTypeExpr c -> checkJsonCodecMapKeyType(c.inner(), span);
+            case TupleTypeExpr t -> {
+                for (var elem : t.elements()) checkJsonCodecMapKeyType(elem, span);
+            }
+            case SimpleTypeExpr _, UnitTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _ -> {}
+        }
+    }
+
+    private void checkBoundarySchema(
+        TopLevelDecl rootDecl,
+        String name,
+        List<TypeExpr> fieldTypes,
+        SourceSpan span,
+        boolean checkMapKeyAsSchema
+    ) {
+        for (var ft : fieldTypes) {
+            checkSerializableType(ft, span, checkMapKeyAsSchema);
+        }
+        // Cycle detection in @boundary_schema / @derive(JsonCodec) types
+        if (hasSchemaCycle(rootDecl, Collections.newSetFromMap(new IdentityHashMap<>()))) {
             diagnostics.add(Diagnostic.error(
                 "NGJ-SCHEMA-001",
-                "@boundary_schema type '" + name + "' contains an unsupported recursive cycle",
+                "Schema type '" + name + "' contains an unsupported recursive cycle",
                 span
             ));
         }
     }
 
-    private void checkSerializableType(TypeExpr type, SourceSpan span) {
+    private boolean hasDeriveJsonCodec(List<Annotation> annotations) {
+        return annotations.stream().anyMatch(a ->
+            "derive".equals(a.name()) && a.args().size() == 1 && "JsonCodec".equals(a.args().get(0)));
+    }
+
+    private TopLevelDecl resolveSchemaTypeDecl(TypeExpr typeExpr, String name) {
+        TopLevelDecl target = typedProgram.resolveTypeTarget(typeExpr);
+        if (target != null) return target;
+        target = typedProgram.recordDecls().get(name);
+        if (target != null) return target;
+        target = typedProgram.qualifiedRecordDecls().get(name);
+        if (target != null) return target;
+        target = typedProgram.dataDecls().get(name);
+        if (target != null) return target;
+        target = typedProgram.qualifiedDataDecls().get(name);
+        if (target != null) return target;
+        target = typedProgram.enumDecls().get(name);
+        if (target != null) return target;
+        target = typedProgram.qualifiedEnumDecls().get(name);
+        if (target != null) return target;
+        target = typedProgram.protocolDecls().get(name);
+        if (target != null) return target;
+        target = typedProgram.qualifiedProtocolDecls().get(name);
+        if (target != null) return target;
+        target = typeDecls.get(name);
+        if (target != null) return target;
+        return protocolDecls.get(name);
+    }
+
+    private void checkSerializableType(TypeExpr type, SourceSpan span, boolean checkMapKeyAsSchema) {
         TypeExpr resolved = typedProgram.resolveAlias(type);
         if (resolved == null) return;
+        SourceSpan errSpan = resolved.span() != null ? resolved.span() : span;
         switch (resolved) {
             case CapabilityTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _ -> diagnostics.add(Diagnostic.error(
                 "NGJ-SCHEMA-001",
                 "@boundary_schema cannot contain capability or function field type: " + resolved,
-                resolved.span() != null ? resolved.span() : span
+                errSpan
+            ));
+            case TupleTypeExpr t -> diagnostics.add(Diagnostic.error(
+                "NGJ-SCHEMA-001",
+                "@boundary_schema cannot contain unsupported tuple field type: " + t,
+                errSpan
+            ));
+            case UnitTypeExpr _ -> diagnostics.add(Diagnostic.error(
+                "NGJ-SCHEMA-001",
+                "@boundary_schema cannot contain unsupported Unit field type",
+                errSpan
             ));
             case SimpleTypeExpr s -> {
                 if (NON_SERIALIZABLE_TYPES.contains(s.name())) {
                     diagnostics.add(Diagnostic.error(
                         "NGJ-SCHEMA-001",
                         "@boundary_schema cannot contain non-serializable resource type '" + s.name() + "'",
-                        s.span() != null ? s.span() : span
+                        errSpan
                     ));
+                } else if (UNSUPPORTED_SCHEMA_CARRIERS.contains(s.name())) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-SCHEMA-001",
+                        "@boundary_schema cannot contain unsupported carrier type '" + s.name() + "'",
+                        errSpan
+                    ));
+                } else if (SERIALIZABLE_PRIMITIVES.contains(s.name())) {
+                    // Primitive scalar type allowed
+                } else {
+                    TopLevelDecl target = resolveSchemaTypeDecl(s, s.name());
+                    switch (target) {
+                        case DataDecl _ -> diagnostics.add(Diagnostic.error(
+                            "NGJ-SCHEMA-001",
+                            "@boundary_schema cannot contain non-serializable data type '" + s.name() + "'",
+                            errSpan
+                        ));
+                        case ProtocolDecl _ -> diagnostics.add(Diagnostic.error(
+                            "NGJ-SCHEMA-001",
+                            "@boundary_schema cannot contain protocol type '" + s.name() + "'",
+                            errSpan
+                        ));
+                        case RecordDecl r -> {
+                            if (!hasBoundarySchema(r.annotations()) && !hasDeriveJsonCodec(r.annotations())) {
+                                diagnostics.add(Diagnostic.error(
+                                    "NGJ-SCHEMA-001",
+                                    "Nested record '" + s.name() + "' must be annotated with @derive(JsonCodec) or @boundary_schema",
+                                    errSpan
+                                ));
+                            }
+                        }
+                        case EnumDecl e -> {
+                            if (!e.typeParams().isEmpty()) {
+                                diagnostics.add(Diagnostic.error(
+                                    "NGJ-SCHEMA-001",
+                                    "@boundary_schema cannot contain generic enum type '" + s.name() + "'",
+                                    errSpan
+                                ));
+                            } else if (!hasBoundarySchema(e.annotations()) && !hasDeriveJsonCodec(e.annotations())) {
+                                diagnostics.add(Diagnostic.error(
+                                    "NGJ-SCHEMA-001",
+                                    "Nested enum '" + s.name() + "' must be annotated with @derive(JsonCodec) or @boundary_schema",
+                                    errSpan
+                                ));
+                            }
+                        }
+                        case null -> diagnostics.add(Diagnostic.error(
+                            "NGJ-SCHEMA-001",
+                            "@boundary_schema cannot contain non-serializable type '" + s.name() + "'",
+                            errSpan
+                        ));
+                        case FnDecl _, SpecFnDecl _, LemmaDecl _, TypeAliasDecl _ -> diagnostics.add(Diagnostic.error(
+                            "NGJ-SCHEMA-001",
+                            "@boundary_schema cannot contain non-serializable type '" + s.name() + "'",
+                            errSpan
+                        ));
+                    }
                 }
             }
             case GenericTypeExpr g -> {
@@ -133,30 +326,89 @@ public final class IfcPcChecker {
                     diagnostics.add(Diagnostic.error(
                         "NGJ-SCHEMA-001",
                         "@boundary_schema cannot contain non-serializable resource type '" + g.name() + "'",
-                        g.span() != null ? g.span() : span
+                        errSpan
                     ));
-                }
-                for (var arg : g.typeArgs()) {
-                    checkSerializableType(arg, span);
+                } else if (UNSUPPORTED_SCHEMA_CARRIERS.contains(g.name())) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-SCHEMA-001",
+                        "@boundary_schema cannot contain unsupported carrier type '" + g.name() + "'",
+                        errSpan
+                    ));
+                } else if (SERIALIZABLE_GENERICS.contains(g.name())) {
+                    if ("Map".equals(g.name())) {
+                        if (g.typeArgs().size() != 2) {
+                            diagnostics.add(Diagnostic.error(
+                                "NGJ-SCHEMA-001",
+                                "@boundary_schema requires Map<String, V> with 2 type arguments, got " + g.typeArgs().size(),
+                                errSpan
+                            ));
+                        } else if (checkMapKeyAsSchema) {
+                            TypeExpr keyCarrier = typedProgram.normalizer().unwrapToCarrier(
+                                typedProgram.resolveAlias(g.typeArgs().get(0))
+                            );
+                            if (!(keyCarrier instanceof SimpleTypeExpr s && "String".equals(s.name()))) {
+                                diagnostics.add(Diagnostic.error(
+                                    "NGJ-SCHEMA-001",
+                                    "@boundary_schema requires Map<String, V> keys, got: " + g.typeArgs().get(0),
+                                    errSpan
+                                ));
+                            }
+                        }
+                    } else if (g.typeArgs().size() != 1) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-SCHEMA-001",
+                            "@boundary_schema requires " + g.name() + "<T> with 1 type argument, got " + g.typeArgs().size(),
+                            errSpan
+                        ));
+                    }
+                    for (var arg : g.typeArgs()) {
+                        checkSerializableType(arg, span, checkMapKeyAsSchema);
+                    }
+                } else {
+                    TopLevelDecl target = resolveSchemaTypeDecl(g, g.name());
+                    switch (target) {
+                        case DataDecl _ -> diagnostics.add(Diagnostic.error(
+                            "NGJ-SCHEMA-001",
+                            "@boundary_schema cannot contain non-serializable data type '" + g.name() + "'",
+                            errSpan
+                        ));
+                        case EnumDecl _ -> diagnostics.add(Diagnostic.error(
+                            "NGJ-SCHEMA-001",
+                            "@boundary_schema cannot contain generic enum type '" + g.name() + "'",
+                            errSpan
+                        ));
+                        case RecordDecl _ -> diagnostics.add(Diagnostic.error(
+                            "NGJ-SCHEMA-001",
+                            "@boundary_schema cannot contain generic record type '" + g.name() + "'",
+                            errSpan
+                        ));
+                        case ProtocolDecl _ -> diagnostics.add(Diagnostic.error(
+                            "NGJ-SCHEMA-001",
+                            "@boundary_schema cannot contain protocol type '" + g.name() + "'",
+                            errSpan
+                        ));
+                        case null -> diagnostics.add(Diagnostic.error(
+                            "NGJ-SCHEMA-001",
+                            "@boundary_schema cannot contain non-serializable generic type '" + g.name() + "'",
+                            errSpan
+                        ));
+                        case FnDecl _, SpecFnDecl _, LemmaDecl _, TypeAliasDecl _ -> diagnostics.add(Diagnostic.error(
+                            "NGJ-SCHEMA-001",
+                            "@boundary_schema cannot contain non-serializable generic type '" + g.name() + "'",
+                            errSpan
+                        ));
+                    }
                 }
             }
-            case RefinedTypeExpr r -> checkSerializableType(r.baseType(), span);
-            case RangeTypeExpr r -> checkSerializableType(r.baseType(), span);
-            case TupleTypeExpr t -> {
-                for (var elem : t.elements()) checkSerializableType(elem, span);
-            }
-            case UnitTypeExpr _ -> {}
+            case RefinedTypeExpr r -> checkSerializableType(r.baseType(), span, checkMapKeyAsSchema);
+            case RangeTypeExpr r -> checkSerializableType(r.baseType(), span, checkMapKeyAsSchema);
         }
     }
 
-    private boolean hasSchemaCycle(String typeName, Set<String> visiting) {
-        if (!visiting.add(typeName)) {
+    private boolean hasSchemaCycle(TopLevelDecl decl, Set<TopLevelDecl> visiting) {
+        if (decl == null) return false;
+        if (!visiting.add(decl)) {
             return true;
-        }
-        TopLevelDecl decl = typeDecls.get(typeName);
-        if (decl == null) {
-            visiting.remove(typeName);
-            return false;
         }
         List<TypeExpr> refs = switch (decl) {
             case DataDecl d -> d.fields().stream().map(FieldDecl::type).toList();
@@ -165,31 +417,36 @@ public final class IfcPcChecker {
             case FnDecl _, TypeAliasDecl _, ProtocolDecl _, SpecFnDecl _, LemmaDecl _ -> List.of();
         };
         for (var ref : refs) {
-            for (String dep : referencedTypes(ref)) {
-                if (typeDecls.containsKey(dep) && hasSchemaCycle(dep, visiting)) {
+            for (TopLevelDecl dep : referencedDecls(ref)) {
+                if (hasSchemaCycle(dep, visiting)) {
                     return true;
                 }
             }
         }
-        visiting.remove(typeName);
+        visiting.remove(decl);
         return false;
     }
 
-    private List<String> referencedTypes(TypeExpr t) {
+    private List<TopLevelDecl> referencedDecls(TypeExpr t) {
         TypeExpr resolved = typedProgram.resolveAlias(t);
         if (resolved == null) return List.of();
         return switch (resolved) {
-            case SimpleTypeExpr s -> List.of(s.name());
+            case SimpleTypeExpr s -> {
+                TopLevelDecl target = resolveSchemaTypeDecl(s, s.name());
+                yield target != null ? List.of(target) : List.of();
+            }
             case GenericTypeExpr g -> {
-                List<String> out = new ArrayList<>();
-                out.add(g.name());
-                for (var a : g.typeArgs()) out.addAll(referencedTypes(a));
+                List<TopLevelDecl> out = new ArrayList<>();
+                TopLevelDecl target = resolveSchemaTypeDecl(g, g.name());
+                if (target != null) out.add(target);
+                for (var a : g.typeArgs()) out.addAll(referencedDecls(a));
                 yield out;
             }
-            case RefinedTypeExpr r -> referencedTypes(r.baseType());
-            case RangeTypeExpr r -> referencedTypes(r.baseType());
-            case TupleTypeExpr tup -> tup.elements().stream().flatMap(e -> referencedTypes(e).stream()).toList();
-            case UnitTypeExpr _, CapabilityTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _ -> List.of();
+            case RefinedTypeExpr r -> referencedDecls(r.baseType());
+            case RangeTypeExpr r -> referencedDecls(r.baseType());
+            case CapabilityTypeExpr c -> referencedDecls(c.inner());
+            case TupleTypeExpr tup -> tup.elements().stream().flatMap(e -> referencedDecls(e).stream()).toList();
+            case UnitTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _ -> List.of();
         };
     }
 

@@ -1188,6 +1188,14 @@ public final class Parser {
             return new LiteralExpr(LiteralExpr.LiteralKind.LONG, previous.value(),
                 span(start, previous.span().endByte()));
         }
+        if (match(TokenType.FLOAT_LITERAL)) {
+            return new LiteralExpr(LiteralExpr.LiteralKind.FLOAT, previous.value(),
+                span(start, previous.span().endByte()));
+        }
+        if (match(TokenType.DOUBLE_LITERAL)) {
+            return new LiteralExpr(LiteralExpr.LiteralKind.DOUBLE, previous.value(),
+                span(start, previous.span().endByte()));
+        }
         if (match(TokenType.STRING_LITERAL)) {
             return new LiteralExpr(LiteralExpr.LiteralKind.STRING, previous.value(),
                 span(start, previous.span().endByte()));
@@ -1359,15 +1367,25 @@ public final class Parser {
                 long value = -((Long) previous.value());
                 var literal = new LiteralExpr(LiteralExpr.LiteralKind.LONG, value, previous.span());
                 return new LiteralPattern(literal, span(start, previous.span().endByte()));
+            } else if (match(TokenType.FLOAT_LITERAL)) {
+                float value = -((Float) previous.value());
+                var literal = new LiteralExpr(LiteralExpr.LiteralKind.FLOAT, value, previous.span());
+                return new LiteralPattern(literal, span(start, previous.span().endByte()));
+            } else if (match(TokenType.DOUBLE_LITERAL)) {
+                double value = -((Double) previous.value());
+                var literal = new LiteralExpr(LiteralExpr.LiteralKind.DOUBLE, value, previous.span());
+                return new LiteralPattern(literal, span(start, previous.span().endByte()));
             }
             throw error("NGJ-PARSE-009", "Expected number after '-' in pattern", current.span());
         }
         
-        if (match(TokenType.INT_LITERAL, TokenType.LONG_LITERAL, TokenType.STRING_LITERAL,
-                TokenType.TRUE, TokenType.FALSE)) {
+        if (match(TokenType.INT_LITERAL, TokenType.LONG_LITERAL, TokenType.FLOAT_LITERAL, TokenType.DOUBLE_LITERAL,
+                TokenType.STRING_LITERAL, TokenType.TRUE, TokenType.FALSE)) {
             var kind = switch (previous.type()) {
                 case INT_LITERAL -> LiteralExpr.LiteralKind.INT;
                 case LONG_LITERAL -> LiteralExpr.LiteralKind.LONG;
+                case FLOAT_LITERAL -> LiteralExpr.LiteralKind.FLOAT;
+                case DOUBLE_LITERAL -> LiteralExpr.LiteralKind.DOUBLE;
                 case STRING_LITERAL -> LiteralExpr.LiteralKind.STRING;
                 case TRUE, FALSE -> LiteralExpr.LiteralKind.BOOL;
                 default -> throw new IllegalStateException();
@@ -1570,7 +1588,7 @@ public final class Parser {
     private ParseException error(String id, String message, SourceSpan span) {
         var diag = Diagnostic.error(id, message, span);
         diagnostics.add(diag);
-        return new ParseException(diagnostics);
+        return new ParseException(getDiagnostics());
     }
     
     private SourceSpan span(int start, int end) {

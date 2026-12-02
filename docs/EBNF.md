@@ -9,9 +9,10 @@
 Every construct has one source spelling. Package/import declarations and statements end with semicolons. Blocks use braces. Newlines are whitespace. Keywords cannot be used as identifiers, including path segments.
 
 - Declarations and statements use `package`, `public`, `fn`, `extern`, `record`, `enum`, `val`, `var`, `return`.
-- Type names are `Int`, `Long`, `Bool`, `String`, `Unit`, `Result<T,E>`, `Option<T>`.
+- Type names are `Int`, `Long`, `Float`, `Double`, `Bool`, `String`, `Unit`, `Result<T,E>`, `Option<T>`, `List<T>`, `Map<K,V>`.
 - Functions (and `extern fn` adapter declarations) require parameter types, result types and `effects(...)`, including private functions. `effects` uses `path` (supporting both `FsRead` and dotted `Fs.Read`).
 - External Java adapter declarations use `@java_adapter("fqcn.method")` on `[ "public" ] extern fn ... -> type effects(...);` with no body (optional `@trusted_pure` when `effects()` is empty).
+- Serialization annotations `@derive(JsonCodec)` and `@boundary_schema` are supported on `record` and `enum` declarations (invalid targets/arguments or non-`String` `Map` keys emit `NGJ-DERIVE-001`; non-serializable fields or cycles emit `NGJ-SCHEMA-001`).
 - Arguments and constructor fields are positional, in declaration order. Named/default/variadic arguments are deferred.
 - Imports name one symbol per declaration. Grouped imports, aliases and wildcards are deferred.
 - Functions with non-`Unit` return types require explicit `return <expr>;` statements along all execution paths (`NGJ-RETURN-001`). Expression blocks (`if`, `match`, `for-yield`) evaluate to their tail expression (or exit the enclosing function early via `return`).
@@ -26,20 +27,22 @@ Identifiers use ASCII letters or underscore followed by letters, digits or under
 
 Decimal integer tokens have no sign. An optional uppercase L suffix selects Long. Unary minus is parsed separately. The checker recognizes directly negated boundary literals so Int.MIN_VALUE and Long.MIN_VALUE remain expressible.
 
+Floating-point literals (`FLOAT_LITERAL` and `DOUBLE_LITERAL`) also have no sign. `FLOAT_LITERAL` ends with `f` or `F` (e.g., `3.14f`, `1e-2f`, `2f`). `DOUBLE_LITERAL` contains a fractional part (`.digits`), an exponent (`e`/`E` with optional `+`/`-` and digits), or a `d`/`D` suffix (e.g., `3.14`, `1e-5`, `3.14d`). To disambiguate range bounds such as `1..10` and `1..<10`, the lexer consumes `.` as part of a floating-point literal only when `.` is immediately followed by an ASCII digit. Malformed or overflowing floating-point literals emit `NGJ-LEX-002`.
+
 Strings use double quotes and the escapes `\\n`, `\\r`, `\\t`, `\\\\`, `\\"`, and `\\uXXXX`. Decode UTF-16 escape pairs to Unicode scalar values and reject unpaired surrogates. Runtime representation is private to the backend. Raw newlines and string interpolation are deferred.
 
 Tokenize punctuation by longest match, including `=>`, `->`, `<-`, `::`, `<=`, `>=`, `==`, `!=`, `&&`, `||`. Shift operators are deferred, so `>>` is two closing angle tokens. A question mark and its following identifier are separate tokens. Whitespace does not select hole versus propagation.
 
 ## 3. Core grammar
 
-Notation: brackets denote optional grammar items, braces denote repetition, quoted strings are terminals. IDENT, INT, LONG and STRING are lexical tokens. EOF is end of input. Comma-separated lists have no trailing comma.
+Notation: brackets denote optional grammar items, braces denote repetition, quoted strings are terminals. IDENT, INT, LONG, FLOAT_LITERAL, DOUBLE_LITERAL and STRING are lexical tokens. EOF is end of input. Comma-separated lists have no trailing comma.
 
 ```ebnf
 file = "package" path ";" { importDecl } { declaration } EOF ;
 path = IDENT { "." IDENT } ;
 importDecl = "import" path ";" ;
 declaration = { annotation } [ "public" ] ( function | externFunction | record | enum ) ;
-annotation = "@" IDENT [ "(" STRING ")" ] ;
+annotation = "@" IDENT [ "(" ( STRING | IDENT { "," IDENT } ) ")" ] ;
 function = "fn" IDENT "(" [ parameters ] ")" "->" type effects block ;
 externFunction = "extern" "fn" IDENT "(" [ parameters ] ")" "->" type effects ";" ;
 parameters = parameter { "," parameter } ;
@@ -67,7 +70,7 @@ postfix = primary { suffix } ;
 suffix = "." IDENT | call | "?" ;
 call = [ "::" "<" type { "," type } ">" ] "(" [ arguments ] ")" ;
 arguments = expression { "," expression } ;
-primary = INT | LONG | STRING | "true" | "false"
+primary = INT | LONG | FLOAT_LITERAL | DOUBLE_LITERAL | STRING | "true" | "false"
         | IDENT | "?" IDENT | "(" [ expression ] ")"
         | block | conditional | matching ;
 conditional = "if" "(" expression ")" block [ "else" block ] ;

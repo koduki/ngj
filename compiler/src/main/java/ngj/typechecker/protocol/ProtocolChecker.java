@@ -229,7 +229,7 @@ public final class ProtocolChecker {
             case TupleDestructureStmt td -> {
                 int count = td.names().size();
                 Expr init = unwrapParens(td.initializer());
-                TypeExpr initType = typedProgram.resolveAlias(inferVarType(td.initializer(), env));
+                TypeExpr initType = typedProgram.normalizer().unwrapToCarrier(inferVarType(td.initializer(), env));
                 List<TypeExpr> inferredElemTypes = initType instanceof TupleTypeExpr tt ? tt.elements() : List.of();
                 List<ValueTree<TokenResult>> extracted = new ArrayList<>(Collections.nCopies(count, null));
                 if (init instanceof TupleExpr te) {
@@ -442,7 +442,7 @@ public final class ProtocolChecker {
                 }
                 Expr rawCallee = unwrapParens(c.callee());
                 if (rawCallee instanceof IdentExpr id) {
-                    TypeExpr localType = typedProgram.resolveAlias(env.varTypes.get(id.name()));
+                    TypeExpr localType = typedProgram.normalizer().unwrapToCarrier(env.varTypes.get(id.name()));
                     if (localType instanceof FunctionTypeExpr fnType) {
                         yield typedProgram.resolveAlias(fnType.returnType());
                     }
@@ -458,7 +458,9 @@ public final class ProtocolChecker {
                         yield inferEnumVariantCallType(enumMatch, c.args(), env, c.span());
                     }
                 } else if (rawCallee instanceof FieldAccessExpr fa) {
-                    TypeExpr fieldType = typedProgram.resolveFieldType(inferVarType(fa.object(), env), fa.fieldName());
+                    TypeExpr fieldType = typedProgram.normalizer().unwrapToCarrier(
+                        typedProgram.resolveFieldType(inferVarType(fa.object(), env), fa.fieldName())
+                    );
                     if (fieldType instanceof FunctionTypeExpr fnType) {
                         yield typedProgram.resolveAlias(fnType.returnType());
                     }
@@ -473,7 +475,7 @@ public final class ProtocolChecker {
                         }
                     }
                 } else {
-                    TypeExpr calleeType = typedProgram.resolveAlias(inferVarType(rawCallee, env));
+                    TypeExpr calleeType = typedProgram.normalizer().unwrapToCarrier(inferVarType(rawCallee, env));
                     if (calleeType instanceof FunctionTypeExpr fnType) {
                         yield typedProgram.resolveAlias(fnType.returnType());
                     }
@@ -824,7 +826,7 @@ public final class ProtocolChecker {
             }
             case CallExpr call -> checkCall(call, env);
             case PropagateExpr prop -> {
-                TypeExpr innerType = typedProgram.resolveAlias(inferVarType(prop.inner(), env));
+                TypeExpr innerType = typedProgram.normalizer().unwrapToCarrier(inferVarType(prop.inner(), env));
                 ValueTree<TokenResult> r = checkExpr(prop.inner(), env);
                 // '?' can early-return; all active @must_resolve tokens must already be resolved
                 checkMustResolveOnExit(env, Set.of(), prop.span(), "'?' early return");
@@ -1557,10 +1559,7 @@ public final class ProtocolChecker {
     private String resolveProtocolName(String name) {
         if (automata.containsKey(name)) return name;
         if (typedProgram.typeAliases().containsKey(name)) {
-            TypeExpr resolved = typedProgram.resolveAlias(new SimpleTypeExpr(name, null));
-            if (resolved instanceof CapabilityTypeExpr c) {
-                resolved = typedProgram.resolveAlias(c.inner());
-            }
+            TypeExpr resolved = typedProgram.normalizer().unwrapToCarrier(new SimpleTypeExpr(name, null));
             if (resolved instanceof SimpleTypeExpr s && automata.containsKey(s.name())) {
                 return s.name();
             }
@@ -1687,7 +1686,9 @@ public final class ProtocolChecker {
                 }
                 return null;
             }
-            TypeExpr fieldFnType = typedProgram.resolveFieldType(inferVarType(fa.object(), env), method);
+            TypeExpr fieldFnType = typedProgram.normalizer().unwrapToCarrier(
+                typedProgram.resolveFieldType(inferVarType(fa.object(), env), method)
+            );
             if (fieldFnType instanceof FunctionTypeExpr fnType) {
                 return checkFunctionTypeCall(fnType, argVals, env, call.span());
             }
@@ -1716,7 +1717,7 @@ public final class ProtocolChecker {
             }
 
             // Local or parameter function-typed callback
-            TypeExpr localType = typedProgram.resolveAlias(env.varTypes.get(name));
+            TypeExpr localType = typedProgram.normalizer().unwrapToCarrier(env.varTypes.get(name));
             if (localType instanceof FunctionTypeExpr fnType) {
                 return checkFunctionTypeCall(fnType, argVals, env, call.span());
             }
@@ -1758,7 +1759,7 @@ public final class ProtocolChecker {
             return null;
         }
 
-        TypeExpr calleeType = typedProgram.resolveAlias(inferVarType(call.callee(), env));
+        TypeExpr calleeType = typedProgram.normalizer().unwrapToCarrier(inferVarType(call.callee(), env));
         checkExpr(call.callee(), env);
         List<ValueTree<TokenResult>> argVals = new ArrayList<>(call.args().size());
         for (var arg : call.args()) argVals.add(checkExpr(arg, env));
@@ -1898,10 +1899,7 @@ public final class ProtocolChecker {
         SourceSpan span
     ) {
         if (paramType == null || argVal == null) return;
-        TypeExpr resolved = typedProgram.resolveAlias(paramType);
-        if (resolved instanceof CapabilityTypeExpr c) {
-            resolved = typedProgram.resolveAlias(c.inner());
-        }
+        TypeExpr resolved = typedProgram.normalizer().unwrapToCarrier(paramType);
         if (resolved instanceof SimpleTypeExpr st && fnTypeParams.contains(st.name())) {
             if (hasAnyStaleToken(argVal, env)) {
                 diagnostics.add(Diagnostic.error(
@@ -2201,10 +2199,7 @@ public final class ProtocolChecker {
     }
 
     private String initialStateOf(TypeExpr type, ProtocolAutomaton aut) {
-        TypeExpr resolved = typedProgram.resolveAlias(type);
-        if (resolved instanceof CapabilityTypeExpr c) {
-            resolved = typedProgram.resolveAlias(c.inner());
-        }
+        TypeExpr resolved = typedProgram.normalizer().unwrapToCarrier(type);
         if (resolved instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()
             && g.typeArgs().get(0) instanceof SimpleTypeExpr st && aut.states().contains(st.name())) {
             return st.name();

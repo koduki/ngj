@@ -10,6 +10,8 @@ public record LiteralExpr(
     public enum LiteralKind {
         INT,
         LONG,
+        FLOAT,
+        DOUBLE,
         BOOL,
         STRING,
         UNIT
