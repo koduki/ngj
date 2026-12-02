@@ -3044,6 +3044,14 @@ public final class RefinementChecker {
                             default -> null;
                         };
                     }
+                    if (fa.object() instanceof IdentExpr objId
+                        && "List".equals(objId.name())
+                        && (env == null || !env.types.containsKey(objId.name()))) {
+                        yield switch (method) {
+                            case "map", "filter", "append", "concat", "reverse" -> "List";
+                            default -> null;
+                        };
+                    }
                     yield switch (method) {
                         case "toInt" -> "Int";
                         case "toLong" -> "Long";
@@ -3060,6 +3068,15 @@ public final class RefinementChecker {
                                     case "trim", "toUpperCase", "toLowerCase", "replace", "toString" -> "String";
                                     case "split" -> "List";
                                     case "substring", "indexOf" -> "Option";
+                                    default -> null;
+                                };
+                            }
+                            if ("List".equals(recvBase)) {
+                                yield switch (method) {
+                                    case "length" -> "Int";
+                                    case "isEmpty", "contains" -> "Bool";
+                                    case "get", "head" -> "Option";
+                                    case "append", "concat", "reverse", "filter" -> "List";
                                     default -> null;
                                 };
                             }

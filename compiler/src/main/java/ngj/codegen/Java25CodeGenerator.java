@@ -1251,7 +1251,10 @@ public final class Java25CodeGenerator {
                         if (targetPath.equals("Secret") && (access.fieldName().equals("map") || access.fieldName().equals("of"))) {
                             yield "Secret";
                         }
-                        if (targetPath.equals("List") && access.fieldName().equals("map")) {
+                        if (targetPath.equals("List") && !ctx.locals.containsKey("List")
+                            && (access.fieldName().equals("map") || access.fieldName().equals("filter")
+                                || access.fieldName().equals("append") || access.fieldName().equals("concat")
+                                || access.fieldName().equals("reverse"))) {
                             yield "List";
                         }
                         if (targetPath.equals("String")) {
@@ -1295,6 +1298,9 @@ public final class Java25CodeGenerator {
                             case "length" -> { yield "Int"; }
                             case "isEmpty", "contains" -> { yield "Bool"; }
                             case "get", "head" -> { yield "Option"; }
+                            case "append", "concat", "reverse", "filter" -> {
+                                if (recvType.equals("List")) yield "List";
+                            }
                             default -> {}
                         }
                     } else if (recvType.equals("Int") || recvType.equals("Long")
@@ -3387,25 +3393,66 @@ public final class Java25CodeGenerator {
                     );
                     return;
                 }
-                if (targetName.equals("List") && memberName.equals("map") && call.args().size() == 2) {
-                    generateExpr(ctx, call.args().get(0));
-                    ctx.code.invokeinterface(
-                        ClassDesc.of("java.util.Collection"),
-                        "stream",
-                        MethodTypeDesc.of(ClassDesc.of("java.util.stream.Stream"))
-                    );
-                    generateExpr(ctx, call.args().get(1));
-                    ctx.code.invokeinterface(
-                        ClassDesc.of("java.util.stream.Stream"),
-                        "map",
-                        MethodTypeDesc.of(ClassDesc.of("java.util.stream.Stream"), ClassDesc.of("java.util.function.Function"))
-                    );
-                    ctx.code.invokeinterface(
-                        ClassDesc.of("java.util.stream.Stream"),
-                        "toList",
-                        MethodTypeDesc.of(ClassDesc.of("java.util.List"))
-                    );
-                    return;
+                if (targetName.equals("List") && !ctx.locals.containsKey("List")) {
+                    ClassDesc listRt = ClassDesc.of("ngj.runtime.ListRuntime");
+                    ClassDesc listDesc = ClassDesc.of("java.util.List");
+                    ClassDesc fnDesc = ClassDesc.of("java.util.function.Function");
+                    if (memberName.equals("map") && call.args().size() == 2) {
+                        generateExpr(ctx, call.args().get(0));
+                        ctx.code.checkcast(listDesc);
+                        ctx.code.invokeinterface(
+                            ClassDesc.of("java.util.Collection"),
+                            "stream",
+                            MethodTypeDesc.of(ClassDesc.of("java.util.stream.Stream"))
+                        );
+                        generateExpr(ctx, call.args().get(1));
+                        ctx.code.checkcast(fnDesc);
+                        ctx.code.invokeinterface(
+                            ClassDesc.of("java.util.stream.Stream"),
+                            "map",
+                            MethodTypeDesc.of(ClassDesc.of("java.util.stream.Stream"), fnDesc)
+                        );
+                        ctx.code.invokeinterface(
+                            ClassDesc.of("java.util.stream.Stream"),
+                            "toList",
+                            MethodTypeDesc.of(listDesc)
+                        );
+                        return;
+                    }
+                    if (memberName.equals("filter") && call.args().size() == 2) {
+                        generateExpr(ctx, call.args().get(0));
+                        ctx.code.checkcast(listDesc);
+                        generateExpr(ctx, call.args().get(1));
+                        ctx.code.checkcast(fnDesc);
+                        ctx.code.invokestatic(listRt, "filter",
+                            MethodTypeDesc.of(listDesc, listDesc, fnDesc));
+                        return;
+                    }
+                    if (memberName.equals("append") && call.args().size() == 2) {
+                        generateExpr(ctx, call.args().get(0));
+                        ctx.code.checkcast(listDesc);
+                        generateExpr(ctx, call.args().get(1));
+                        boxIfPrimitive(ctx, call.args().get(1));
+                        ctx.code.invokestatic(listRt, "append",
+                            MethodTypeDesc.of(listDesc, listDesc, ConstantDescs.CD_Object));
+                        return;
+                    }
+                    if (memberName.equals("concat") && call.args().size() == 2) {
+                        generateExpr(ctx, call.args().get(0));
+                        ctx.code.checkcast(listDesc);
+                        generateExpr(ctx, call.args().get(1));
+                        ctx.code.checkcast(listDesc);
+                        ctx.code.invokestatic(listRt, "concat",
+                            MethodTypeDesc.of(listDesc, listDesc, listDesc));
+                        return;
+                    }
+                    if (memberName.equals("reverse") && call.args().size() == 1) {
+                        generateExpr(ctx, call.args().get(0));
+                        ctx.code.checkcast(listDesc);
+                        ctx.code.invokestatic(listRt, "reverse",
+                            MethodTypeDesc.of(listDesc, listDesc));
+                        return;
+                    }
                 }
                 if (targetName.equals("String")) {
                     ClassDesc strRt = ClassDesc.of("ngj.runtime.StringRuntime");
@@ -3666,15 +3713,18 @@ public final class Java25CodeGenerator {
                 }
             }
             if (objType.equals("List") || objType.equals("Tuple")) {
+                ClassDesc listRt = ClassDesc.of("ngj.runtime.ListRuntime");
+                ClassDesc listDesc = ClassDesc.of("java.util.List");
+                ClassDesc fnDesc = ClassDesc.of("java.util.function.Function");
                 switch (memberName) {
                     case "length" -> {
                         generateExpr(ctx, access.object());
-                        ctx.code.invokeinterface(ClassDesc.of("java.util.List"), "size", MethodTypeDesc.of(ConstantDescs.CD_int));
+                        ctx.code.invokeinterface(listDesc, "size", MethodTypeDesc.of(ConstantDescs.CD_int));
                         return;
                     }
                     case "isEmpty" -> {
                         generateExpr(ctx, access.object());
-                        ctx.code.invokeinterface(ClassDesc.of("java.util.List"), "isEmpty", MethodTypeDesc.of(ConstantDescs.CD_boolean));
+                        ctx.code.invokeinterface(listDesc, "isEmpty", MethodTypeDesc.of(ConstantDescs.CD_boolean));
                         return;
                     }
                     case "head" -> {
@@ -3689,9 +3739,51 @@ public final class Java25CodeGenerator {
                         generateExpr(ctx, access.object());
                         generateExpr(ctx, call.args().get(0));
                         boxIfPrimitive(ctx, call.args().get(0));
-                        ctx.code.invokeinterface(ClassDesc.of("java.util.List"), "contains",
+                        ctx.code.invokeinterface(listDesc, "contains",
                             MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object));
                         return;
+                    }
+                    case "append" -> {
+                        if (objType.equals("List")) {
+                            generateExpr(ctx, access.object());
+                            ctx.code.checkcast(listDesc);
+                            generateExpr(ctx, call.args().get(0));
+                            boxIfPrimitive(ctx, call.args().get(0));
+                            ctx.code.invokestatic(listRt, "append",
+                                MethodTypeDesc.of(listDesc, listDesc, ConstantDescs.CD_Object));
+                            return;
+                        }
+                    }
+                    case "concat" -> {
+                        if (objType.equals("List")) {
+                            generateExpr(ctx, access.object());
+                            ctx.code.checkcast(listDesc);
+                            generateExpr(ctx, call.args().get(0));
+                            ctx.code.checkcast(listDesc);
+                            ctx.code.invokestatic(listRt, "concat",
+                                MethodTypeDesc.of(listDesc, listDesc, listDesc));
+                            return;
+                        }
+                    }
+                    case "reverse" -> {
+                        if (objType.equals("List")) {
+                            generateExpr(ctx, access.object());
+                            ctx.code.checkcast(listDesc);
+                            ctx.code.invokestatic(listRt, "reverse",
+                                MethodTypeDesc.of(listDesc, listDesc));
+                            return;
+                        }
+                    }
+                    case "filter" -> {
+                        if (objType.equals("List")) {
+                            generateExpr(ctx, access.object());
+                            ctx.code.checkcast(listDesc);
+                            generateExpr(ctx, call.args().get(0));
+                            ctx.code.checkcast(fnDesc);
+                            ctx.code.invokestatic(listRt, "filter",
+                                MethodTypeDesc.of(listDesc, listDesc, fnDesc));
+                            return;
+                        }
                     }
                     default -> {}
                 }

@@ -2015,16 +2015,44 @@ public final class TypeChecker {
     
     private TypeExpr checkLambdaExpr(LambdaExpr lambda) {
         pushScope();
-        
+        var savedReturn = currentReturnType;
+        var savedTaskReturns = currentTaskReturnTypes;
+        var lambdaReturns = new ArrayList<TypeExpr>();
+        currentReturnType = null;
+        currentTaskReturnTypes = lambdaReturns;
+
         for (var param : lambda.params()) {
             checkTypeExists(param.type());
             addLocal(param.name(), param.type(), false);
         }
-        
-        var bodyType = checkBlock(lambda.body());
-        
+
+        TypeExpr bodyType;
+        try {
+            bodyType = checkBlock(lambda.body());
+        } finally {
+            currentReturnType = savedReturn;
+            currentTaskReturnTypes = savedTaskReturns;
+        }
+
         popScope();
-        
+
+        if (!lambdaReturns.isEmpty()) {
+            boolean hasBodyValue = bodyType != null
+                && (lambda.body().tailExpr() != null || !getTypeName(bodyType).equals("Unit"));
+            TypeExpr expected = hasBodyValue ? bodyType : lambdaReturns.get(0);
+            for (TypeExpr rt : lambdaReturns) {
+                if (expected != null && rt != null && !isAssignable(expected, rt) && !isAssignable(rt, expected)) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-001",
+                        "Return type mismatch in lambda",
+                        lambda.span(),
+                        new ExpectedActual(expected.toString()),
+                        new ExpectedActual(rt.toString())
+                    ));
+                }
+            }
+            return expected;
+        }
         return bodyType;
     }
     
@@ -2739,14 +2767,8 @@ public final class TypeChecker {
                 return g.typeArgs().get(0);
             }
         }
-        if (staticTarget.equals("List") && method.equals("map") && argTypes.size() >= 2) {
-            TypeExpr fnType = argTypes.get(1);
-            return new GenericTypeExpr("List",
-                List.of(fnType != null ? fnType : new SimpleTypeExpr("_", call.span())),
-                call.span());
-        }
-        if (staticTarget.equals("List") && method.equals("filter") && !argTypes.isEmpty()) {
-            return argTypes.get(0);
+        if (staticTarget.equals("List")) {
+            return checkListStaticMethod(method, call, argTypes, normalizer);
         }
         if (staticTarget.equals("String")) {
             return checkStringStaticMethod(method, call, argTypes);
@@ -3190,6 +3212,329 @@ public final class TypeChecker {
         };
     }
 
+    private TypeExpr checkListStaticMethod(
+        String method,
+        CallExpr call,
+        List<TypeExpr> argTypes,
+        TypeNormalizer normalizer
+    ) {
+        return switch (method) {
+            case "map" -> {
+                if (call.args().size() != 2) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        "List.map requires 2 argument(s), got " + call.args().size(),
+                        call.span()
+                    ));
+                    yield new GenericTypeExpr("List", List.of(new SimpleTypeExpr("_", call.span())), call.span());
+                }
+                TypeExpr elemType = extractListElementType("List.map", call.args().get(0), argTypes.get(0), 1, call.span(), normalizer);
+                TypeExpr mappedElem = checkListMapFunction(
+                    call.args().get(1), argTypes.get(1), elemType, call.span(), normalizer);
+                yield new GenericTypeExpr("List",
+                    List.of(mappedElem != null ? mappedElem : new SimpleTypeExpr("_", call.span())),
+                    call.span());
+            }
+            case "filter" -> {
+                if (call.args().size() != 2) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        "List.filter requires 2 argument(s), got " + call.args().size(),
+                        call.span()
+                    ));
+                    yield new GenericTypeExpr("List", List.of(new SimpleTypeExpr("_", call.span())), call.span());
+                }
+                TypeExpr elemType = extractListElementType("List.filter", call.args().get(0), argTypes.get(0), 1, call.span(), normalizer);
+                TypeExpr refinedElem = checkListFilterPredicate(
+                    "List.filter", call.args().get(1), argTypes.get(1), elemType, call.span(), normalizer);
+                yield new GenericTypeExpr("List", List.of(refinedElem), call.span());
+            }
+            case "append" -> {
+                if (call.args().size() != 2) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        "List.append requires 2 argument(s), got " + call.args().size(),
+                        call.span()
+                    ));
+                    yield new GenericTypeExpr("List", List.of(new SimpleTypeExpr("_", call.span())), call.span());
+                }
+                TypeExpr elemType = extractListElementType("List.append", call.args().get(0), argTypes.get(0), 1, call.span(), normalizer);
+                TypeExpr itemType = argTypes.get(1);
+                if (itemType != null && !isAssignable(elemType, itemType)) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        "Type mismatch in argument 2 of List.append",
+                        call.args().get(1).span(),
+                        new ExpectedActual(elemType.toString()),
+                        new ExpectedActual(itemType.toString())
+                    ));
+                }
+                TypeExpr refinedElem = isWildcardType(elemType) && itemType != null ? itemType : elemType;
+                yield new GenericTypeExpr("List", List.of(refinedElem), call.span());
+            }
+            case "concat" -> {
+                if (call.args().size() != 2) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        "List.concat requires 2 argument(s), got " + call.args().size(),
+                        call.span()
+                    ));
+                    yield new GenericTypeExpr("List", List.of(new SimpleTypeExpr("_", call.span())), call.span());
+                }
+                TypeExpr elemA = extractListElementType("List.concat", call.args().get(0), argTypes.get(0), 1, call.span(), normalizer);
+                TypeExpr elemB = extractListElementType("List.concat", call.args().get(1), argTypes.get(1), 2, call.span(), normalizer);
+                if (!isAssignable(elemA, elemB)) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        "Type mismatch in argument 2 of List.concat",
+                        call.args().get(1).span(),
+                        new ExpectedActual("List<" + elemA + ">"),
+                        new ExpectedActual(argTypes.get(1) != null ? argTypes.get(1).toString() : "List<" + elemB + ">")
+                    ));
+                }
+                TypeExpr refinedElem = isWildcardType(elemA) && !isWildcardType(elemB) ? elemB : elemA;
+                yield new GenericTypeExpr("List", List.of(refinedElem), call.span());
+            }
+            case "reverse" -> {
+                if (call.args().size() != 1) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        "List.reverse requires 1 argument(s), got " + call.args().size(),
+                        call.span()
+                    ));
+                    yield new GenericTypeExpr("List", List.of(new SimpleTypeExpr("_", call.span())), call.span());
+                }
+                TypeExpr elemType = extractListElementType("List.reverse", call.args().get(0), argTypes.get(0), 1, call.span(), normalizer);
+                yield new GenericTypeExpr("List", List.of(elemType), call.span());
+            }
+            default -> {
+                diagnostics.add(Diagnostic.error("NGJ-TYPE-025", "Unknown static method '" + method + "' on List", call.span()));
+                yield null;
+            }
+        };
+    }
+
+    private TypeExpr checkListMapFunction(
+        Expr fnArg,
+        TypeExpr fnType,
+        TypeExpr elemType,
+        SourceSpan fallbackSpan,
+        TypeNormalizer normalizer
+    ) {
+        Expr unwrappedFn = fnArg;
+        while (unwrappedFn instanceof ParenExpr p) unwrappedFn = p.inner();
+        if (unwrappedFn instanceof HoleExpr) {
+            return new SimpleTypeExpr("_", fallbackSpan);
+        }
+        if (unwrappedFn instanceof LambdaExpr lambda) {
+            if (lambda.params().size() != 1) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-TYPE-014",
+                    "List.map mapper must take 1 parameter, got " + lambda.params().size(),
+                    fnArg.span()
+                ));
+                return fnType != null ? fnType : new SimpleTypeExpr("_", fallbackSpan);
+            }
+            TypeExpr paramType = lambda.params().get(0).type();
+            if (paramType != null && !isWildcardType(elemType) && !isAssignable(paramType, elemType)) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-TYPE-014",
+                    "List.map mapper parameter type mismatch",
+                    fnArg.span(),
+                    new ExpectedActual("(" + elemType + ") -> _"),
+                    new ExpectedActual("(" + paramType + ") -> " + (fnType != null ? fnType : "_"))
+                ));
+            }
+            return fnType != null ? fnType : new SimpleTypeExpr("_", fallbackSpan);
+        }
+        if (fnType != null && "_".equals(getTypeName(fnType))) {
+            return new SimpleTypeExpr("_", fallbackSpan);
+        }
+        if (fnType != null) {
+            TypeExpr carrier = normalizer.unwrapToCarrier(fnType);
+            if (carrier instanceof FunctionTypeExpr ft) {
+                if (ft.paramTypes().size() != 1) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        "List.map mapper must take 1 parameter, got " + ft.paramTypes().size(),
+                        fnArg.span()
+                    ));
+                    return ft.returnType() != null ? ft.returnType() : new SimpleTypeExpr("_", fallbackSpan);
+                }
+                TypeExpr paramType = ft.paramTypes().get(0);
+                if (paramType != null && !isWildcardType(elemType) && !isAssignable(paramType, elemType)) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        "List.map mapper parameter type mismatch",
+                        fnArg.span(),
+                        new ExpectedActual("(" + elemType + ") -> _"),
+                        new ExpectedActual(fnType.toString())
+                    ));
+                }
+                return ft.returnType() != null ? ft.returnType() : new SimpleTypeExpr("_", fallbackSpan);
+            }
+        }
+        String actualDesc = fnType != null
+            ? fnType.toString()
+            : (unwrappedFn instanceof IdentExpr id ? id.name() : "unknown");
+        diagnostics.add(Diagnostic.error(
+            "NGJ-TYPE-014",
+            "List.map mapper must be a function (" + elemType + ") -> U",
+            fnArg.span(),
+            new ExpectedActual("(" + elemType + ") -> _"),
+            new ExpectedActual(actualDesc)
+        ));
+        return new SimpleTypeExpr("_", fallbackSpan);
+    }
+
+    private TypeExpr extractListElementType(
+        String label,
+        Expr argExpr,
+        TypeExpr argType,
+        int argIndex,
+        SourceSpan fallbackSpan,
+        TypeNormalizer normalizer
+    ) {
+        if (argType == null) {
+            return new SimpleTypeExpr("_", fallbackSpan);
+        }
+        TypeExpr carrier = normalizer.unwrapToCarrier(argType);
+        if (carrier instanceof GenericTypeExpr g && "List".equals(g.name())) {
+            return !g.typeArgs().isEmpty() ? g.typeArgs().get(0) : new SimpleTypeExpr("_", fallbackSpan);
+        }
+        String carrierName = getTypeName(carrier);
+        if ("_".equals(carrierName) || "List".equals(carrierName)) {
+            return new SimpleTypeExpr("_", fallbackSpan);
+        }
+        diagnostics.add(Diagnostic.error(
+            "NGJ-TYPE-014",
+            "Type mismatch in argument " + argIndex + " of " + label,
+            argExpr.span(),
+            new ExpectedActual("List<_>"),
+            new ExpectedActual(argType.toString())
+        ));
+        return new SimpleTypeExpr("_", fallbackSpan);
+    }
+
+    private TypeExpr checkListFilterPredicate(
+        String label,
+        Expr predArg,
+        TypeExpr predType,
+        TypeExpr elemType,
+        SourceSpan fallbackSpan,
+        TypeNormalizer normalizer
+    ) {
+        Expr unwrappedPred = predArg;
+        while (unwrappedPred instanceof ParenExpr p) unwrappedPred = p.inner();
+        if (unwrappedPred instanceof HoleExpr) {
+            return elemType;
+        }
+        TypeExpr boolType = new SimpleTypeExpr("Bool", fallbackSpan);
+        if (unwrappedPred instanceof LambdaExpr lambda) {
+            if (lambda.params().size() != 1) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-TYPE-014",
+                    label + " predicate must take 1 parameter, got " + lambda.params().size(),
+                    predArg.span()
+                ));
+                return elemType;
+            }
+            TypeExpr paramType = lambda.params().get(0).type();
+            TypeExpr refinedElem = elemType;
+            if (paramType != null) {
+                if (isWildcardType(elemType)) {
+                    refinedElem = paramType;
+                } else if (!isAssignable(paramType, elemType)) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        label + " predicate parameter type mismatch",
+                        predArg.span(),
+                        new ExpectedActual("(" + elemType + ") -> Bool"),
+                        new ExpectedActual("(" + paramType + ") -> " + (predType != null ? predType : "_"))
+                    ));
+                }
+            }
+            if (predType == null) {
+                boolean hasHoleInLambda = lambda.body() != null
+                    && lambda.body().tailExpr() instanceof HoleExpr;
+                if (!hasHoleInLambda) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        label + " predicate must return Bool",
+                        predArg.span(),
+                        new ExpectedActual("Bool"),
+                        new ExpectedActual("unknown")
+                    ));
+                }
+            } else if (!isAssignable(boolType, predType)) {
+                diagnostics.add(Diagnostic.error(
+                    "NGJ-TYPE-014",
+                    label + " predicate must return Bool",
+                    predArg.span(),
+                    new ExpectedActual("Bool"),
+                    new ExpectedActual(predType.toString())
+                ));
+            }
+            return refinedElem;
+        }
+        if (predType != null && "_".equals(getTypeName(predType))) {
+            return elemType;
+        }
+        if (predType != null) {
+            TypeExpr carrier = normalizer.unwrapToCarrier(predType);
+            if (carrier instanceof FunctionTypeExpr fnType) {
+                if (fnType.paramTypes().size() != 1) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        label + " predicate must take 1 parameter, got " + fnType.paramTypes().size(),
+                        predArg.span()
+                    ));
+                    return elemType;
+                }
+                TypeExpr paramType = fnType.paramTypes().get(0);
+                TypeExpr refinedElem = elemType;
+                if (paramType != null) {
+                    if (isWildcardType(elemType)) {
+                        refinedElem = paramType;
+                    } else if (!isAssignable(paramType, elemType)) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-TYPE-014",
+                            label + " predicate parameter type mismatch",
+                            predArg.span(),
+                            new ExpectedActual("(" + elemType + ") -> Bool"),
+                            new ExpectedActual(predType.toString())
+                        ));
+                    }
+                }
+                if (fnType.returnType() != null && !isAssignable(boolType, fnType.returnType())) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        label + " predicate must return Bool",
+                        predArg.span(),
+                        new ExpectedActual("Bool"),
+                        new ExpectedActual(fnType.returnType().toString())
+                    ));
+                }
+                return refinedElem;
+            }
+        }
+        String actualDesc = predType != null
+            ? predType.toString()
+            : (unwrappedPred instanceof IdentExpr id ? id.name() : "unknown");
+        diagnostics.add(Diagnostic.error(
+            "NGJ-TYPE-014",
+            label + " predicate must be a function (" + elemType + ") -> Bool",
+            predArg.span(),
+            new ExpectedActual("(" + elemType + ") -> Bool"),
+            new ExpectedActual(actualDesc)
+        ));
+        return elemType;
+    }
+
+    private boolean isWildcardType(TypeExpr type) {
+        return type == null || "_".equals(getTypeName(type));
+    }
+
     private TypeExpr checkListInstanceMethod(
         String method,
         FieldAccessExpr fa,
@@ -3199,6 +3544,7 @@ public final class TypeChecker {
     ) {
         TypeExpr elemType = resolvedObjType instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()
             ? g.typeArgs().get(0) : new SimpleTypeExpr("_", call.span());
+        var normalizer = currentNormalizer();
         return switch (method) {
             case "length" -> {
                 checkFixedArgMethod("NGJ-TYPE-014", "List.length", call, argTypes, List.of());
@@ -3219,6 +3565,42 @@ public final class TypeChecker {
             case "contains" -> {
                 checkFixedArgMethod("NGJ-TYPE-014", "List.contains", call, argTypes, List.of(elemType));
                 yield new SimpleTypeExpr("Bool", call.span());
+            }
+            case "append" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "List.append", call, argTypes, List.of(elemType));
+                TypeExpr refinedElem = isWildcardType(elemType)
+                    && !argTypes.isEmpty() && argTypes.get(0) != null
+                    ? argTypes.get(0) : elemType;
+                yield new GenericTypeExpr("List", List.of(refinedElem), call.span());
+            }
+            case "concat" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "List.concat", call, argTypes,
+                    List.of(new GenericTypeExpr("List", List.of(elemType), call.span())));
+                TypeExpr refinedElem = elemType;
+                if (isWildcardType(elemType) && !argTypes.isEmpty() && argTypes.get(0) != null) {
+                    TypeExpr otherCarrier = normalizer.unwrapToCarrier(argTypes.get(0));
+                    if (otherCarrier instanceof GenericTypeExpr og && "List".equals(og.name()) && !og.typeArgs().isEmpty()) {
+                        refinedElem = og.typeArgs().get(0);
+                    }
+                }
+                yield new GenericTypeExpr("List", List.of(refinedElem), call.span());
+            }
+            case "reverse" -> {
+                checkFixedArgMethod("NGJ-TYPE-014", "List.reverse", call, argTypes, List.of());
+                yield new GenericTypeExpr("List", List.of(elemType), call.span());
+            }
+            case "filter" -> {
+                if (call.args().size() != 1) {
+                    diagnostics.add(Diagnostic.error(
+                        "NGJ-TYPE-014",
+                        "List.filter requires 1 argument(s), got " + call.args().size(),
+                        call.span()
+                    ));
+                    yield new GenericTypeExpr("List", List.of(elemType), call.span());
+                }
+                TypeExpr refinedElem = checkListFilterPredicate(
+                    "List.filter", call.args().get(0), argTypes.get(0), elemType, call.span(), normalizer);
+                yield new GenericTypeExpr("List", List.of(refinedElem), call.span());
             }
             default -> {
                 diagnostics.add(Diagnostic.error("NGJ-TYPE-025", "Unknown method '" + method + "' on type List", fa.span()));

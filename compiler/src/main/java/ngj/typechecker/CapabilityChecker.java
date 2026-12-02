@@ -520,9 +520,10 @@ public final class CapabilityChecker {
                             call.span()
                         ));
                     }
-                } else if ((target.equals("Secret") || target.equals("List"))
-                    && (method.equals("map") || method.equals("filter"))) {
-                    checkHigherOrderPurity(call, env, target.equals("Secret"));
+                } else if (!env.types.containsKey(target)
+                    && ((target.equals("Secret") && method.equals("map"))
+                        || (target.equals("List") && (method.equals("map") || method.equals("filter"))))) {
+                    checkHigherOrderPurity(call, env, target.equals("Secret"), true);
                     return;
                 } else if (target.equals("Secret") && method.equals("expose")) {
                     diagnostics.add(Diagnostic.error(
@@ -563,7 +564,7 @@ public final class CapabilityChecker {
             }
             // Instance method calls like xs.map(...), xs.filter(...), b.split(...)
             if (method.equals("map") || method.equals("filter")) {
-                checkHigherOrderPurity(call, env, isSecretExpr(fa.object(), env));
+                checkHigherOrderPurity(call, env, isSecretExpr(fa.object(), env), false);
                 return;
             }
             if (method.equals("spend") || (method.equals("split") && isBudgetSplitCall(call, env))) {
@@ -967,28 +968,110 @@ public final class CapabilityChecker {
         }
     }
 
-    private void checkHigherOrderPurity(CallExpr call, CapEnv env, boolean isSecretMap) {
+    private void checkHigherOrderPurity(CallExpr call, CapEnv env, boolean isSecretMap, boolean isStaticCall) {
         if (call.callee() instanceof FieldAccessExpr fa) {
             checkExpr(fa.object(), env);
         }
-        boolean prevInSecret = env.inSecretMap;
-        if (isSecretMap) {
-            env.inSecretMap = true;
+        int callbackIdx = isStaticCall ? 1 : 0;
+        for (int i = 0; i < Math.min(callbackIdx, call.args().size()); i++) {
+            checkExpr(call.args().get(i), env);
         }
-        for (var arg : call.args()) {
-            if (arg instanceof LambdaExpr lambda) {
-                checkLambda(lambda, env, true);
-            } else {
-                checkExpr(arg, env);
+        if (callbackIdx < call.args().size()) {
+            boolean prevInSecret = env.inSecretMap;
+            if (isSecretMap) {
+                env.inSecretMap = true;
             }
+            checkPureCallbackArg(call.args().get(callbackIdx), env);
+            env.inSecretMap = prevInSecret;
         }
-        env.inSecretMap = prevInSecret;
+        for (int i = callbackIdx + 1; i < call.args().size(); i++) {
+            checkExpr(call.args().get(i), env);
+        }
+    }
+
+    private void checkPureCallbackArg(Expr arg, CapEnv env) {
+        if (arg == null) return;
+        Expr unwrappedArg = arg;
+        while (unwrappedArg instanceof ParenExpr p) unwrappedArg = p.inner();
+        if (unwrappedArg instanceof LambdaExpr lambda) {
+            checkLambda(lambda, env, true);
+            return;
+        }
+        if (unwrappedArg instanceof BlockExpr block) {
+            env.depth++;
+            for (var stmt : block.statements()) {
+                if (stmt instanceof ReturnStmt ret && ret.value() != null) {
+                    checkPureCallbackArg(ret.value(), env);
+                } else {
+                    checkStmt(stmt, env);
+                }
+            }
+            if (block.tailExpr() != null) {
+                checkPureCallbackArg(block.tailExpr(), env);
+            }
+            env.depth--;
+            return;
+        }
+        if (unwrappedArg instanceof IfExpr ifExpr) {
+            checkExpr(ifExpr.condition(), env);
+            CapEnv thenEnv = env.copy();
+            CapEnv elseEnv = env.copy();
+            checkPureCallbackArg(ifExpr.thenBranch(), thenEnv);
+            if (ifExpr.elseBranch() != null) {
+                checkPureCallbackArg(ifExpr.elseBranch(), elseEnv);
+            }
+            boolean thenReturns = blockAlwaysReturns(ifExpr.thenBranch());
+            boolean elseReturns = ifExpr.elseBranch() != null && exprAlwaysReturns(ifExpr.elseBranch());
+            if (thenReturns && !elseReturns) {
+                env.copyStatesFrom(elseEnv);
+            } else if (!thenReturns && elseReturns) {
+                env.copyStatesFrom(thenEnv);
+            } else if (!thenReturns && !elseReturns) {
+                env.mergeStates(thenEnv, elseEnv);
+            }
+            return;
+        }
+        if (unwrappedArg instanceof MatchExpr matchExpr) {
+            checkExpr(matchExpr.scrutinee(), env);
+            AliasGraph scrutGraph = computeAliasGraph(matchExpr.scrutinee(), env, Map.of());
+            TypeExpr scrutType = typedProgram.resolveAlias(inferExprType(matchExpr.scrutinee(), env));
+            List<CapEnv> armEnvs = new ArrayList<>();
+            for (var arm : matchExpr.arms()) {
+                CapEnv armEnv = env.copy();
+                bindMatchPattern(arm.pattern(), scrutGraph, scrutType, armEnv);
+                checkPureCallbackArg(arm.body(), armEnv);
+                if (!exprAlwaysReturns(arm.body())) {
+                    armEnvs.add(armEnv);
+                }
+            }
+            if (!armEnvs.isEmpty()) {
+                CapEnv merged = armEnvs.get(0);
+                for (int i = 1; i < armEnvs.size(); i++) {
+                    merged.mergeStates(merged, armEnvs.get(i));
+                }
+                env.copyStatesFrom(merged);
+            }
+            return;
+        }
+        checkExpr(arg, env);
+        TypeExpr argType = inferExprType(unwrappedArg, env);
+        TypeExpr carrier = argType != null ? typedProgram.normalizer().unwrapToCarrier(argType) : null;
+        if (carrier instanceof FunctionTypeExpr fnType
+            && (!fnType.effects().isEmpty() || !fnType.captureBounds().isEmpty())) {
+            diagnostics.add(Diagnostic.error(
+                "NGJ-CAP-003",
+                "Pure callback cannot have effects or capability captures",
+                arg.span()
+            ));
+        }
     }
 
     private void checkLambda(LambdaExpr lambda, CapEnv env, boolean requireLocalPure) {
         CapEnv lambdaEnv = env.copy();
         lambdaEnv.depth++;
+        Set<String> outerVars = new LinkedHashSet<>(env.declaredVarsSnapshot());
         for (var p : lambda.params()) {
+            outerVars.remove(p.name());
             TypeExpr resolvedParamType = typedProgram.resolveAlias(p.type());
             VarMode mode = modeFromType(resolvedParamType, p.isConsume());
             boolean isLinear = isLinearType(resolvedParamType) || p.isConsume();
@@ -1003,7 +1086,7 @@ public final class CapabilityChecker {
             linkCaptureTargets(p.name(), resolvedParamType, lambdaEnv);
         }
         if (requireLocalPure) {
-            checkLocalPurity(lambda.body(), env.declaredVarsSnapshot(), env, lambda.span());
+            checkLocalPurity(lambda.body(), outerVars, lambdaEnv, lambda.span());
         }
         checkBlock(lambda.body(), lambdaEnv, false);
     }
@@ -1020,6 +1103,7 @@ public final class CapabilityChecker {
                             assign.span()
                         ));
                     }
+                    checkExprLocalPurity(assign.value(), outerVars, env, contextSpan);
                 }
                 case ExprStmt es -> checkExprLocalPurity(es.expr(), outerVars, env, contextSpan);
                 case ReturnStmt ret -> {
@@ -1060,7 +1144,7 @@ public final class CapabilityChecker {
             }
             case CallExpr call -> {
                 FnDecl resolved = typedProgram.resolveCallTarget(call);
-                if (resolved == null && call.callee() instanceof IdentExpr id) {
+                if (resolved == null && call.callee() instanceof IdentExpr id && !env.types.containsKey(id.name())) {
                     resolved = fnDecls.get(id.name());
                 }
                 if (resolved != null && !resolved.effects().isEmpty()) {
@@ -1069,17 +1153,75 @@ public final class CapabilityChecker {
                         "Pure callback cannot invoke effectful function '" + resolved.name() + "'",
                         call.span()
                     ));
-                } else if (call.callee() instanceof FieldAccessExpr fa && fa.object() instanceof IdentExpr objId) {
-                    ProtocolDecl proto = protocols.get(objId.name());
-                    if (proto != null) {
-                        for (var t : proto.transitions()) {
-                            if (t.name().equals(fa.fieldName()) && !t.effects().isEmpty()) {
-                                diagnostics.add(Diagnostic.error(
-                                    "NGJ-CAP-003",
-                                    "Pure callback cannot invoke effectful protocol transition '" + objId.name() + "." + fa.fieldName() + "'",
-                                    call.span()
-                                ));
-                                break;
+                } else {
+                    boolean flaggedCall = false;
+                    if (call.callee() instanceof IdentExpr id
+                        && !env.types.containsKey(id.name())
+                        && id.name().equals("declassify")) {
+                        diagnostics.add(Diagnostic.error(
+                            "NGJ-CAP-003",
+                            "Pure callback cannot invoke declassify",
+                            call.span()
+                        ));
+                        flaggedCall = true;
+                    }
+                    if (!flaggedCall) {
+                        TypeExpr calleeType = inferExprType(call.callee(), env);
+                        if (calleeType == null) {
+                            calleeType = typedProgram.typeOf(call.callee());
+                        }
+                        TypeExpr calleeCarrier = calleeType != null ? typedProgram.normalizer().unwrapToCarrier(calleeType) : null;
+                        if (calleeCarrier instanceof FunctionTypeExpr ft
+                            && (!ft.effects().isEmpty() || !ft.captureBounds().isEmpty())) {
+                            diagnostics.add(Diagnostic.error(
+                                "NGJ-CAP-003",
+                                "Pure callback cannot invoke effectful or capability-capturing function value",
+                                call.span()
+                            ));
+                            flaggedCall = true;
+                        }
+                    }
+                    if (!flaggedCall && call.callee() instanceof FieldAccessExpr fa) {
+                        if (fa.object() instanceof IdentExpr objId
+                            && !env.types.containsKey(objId.name())
+                            && objId.name().equals("Declassify")
+                            && fa.fieldName().equals("declassify")) {
+                            diagnostics.add(Diagnostic.error(
+                                "NGJ-CAP-003",
+                                "Pure callback cannot invoke Declassify.declassify",
+                                call.span()
+                            ));
+                            flaggedCall = true;
+                        }
+                        if (!flaggedCall) {
+                            ProtocolDecl proto = null;
+                            String protoLabel = null;
+                            if (fa.object() instanceof IdentExpr objId && !env.types.containsKey(objId.name())) {
+                                proto = protocols.get(objId.name());
+                                protoLabel = objId.name();
+                            }
+                            if (proto == null) {
+                                TypeExpr objType = inferExprType(fa.object(), env);
+                                if (objType == null) {
+                                    objType = typedProgram.typeOf(fa.object());
+                                }
+                                String objTypeName = typeName(objType);
+                                if (!objTypeName.isEmpty() && protocols.containsKey(objTypeName)) {
+                                    proto = protocols.get(objTypeName);
+                                    protoLabel = objTypeName;
+                                }
+                            }
+                            if (proto != null) {
+                                for (var t : proto.transitions()) {
+                                    if (t.name().equals(fa.fieldName()) && !t.effects().isEmpty()) {
+                                        diagnostics.add(Diagnostic.error(
+                                            "NGJ-CAP-003",
+                                            "Pure callback cannot invoke effectful protocol transition '" + protoLabel + "." + fa.fieldName() + "'",
+                                            call.span()
+                                        ));
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }

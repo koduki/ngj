@@ -104,7 +104,7 @@ their implementation status, and explicit exclusions.
 
 | Feature | MVP Required | Status | Notes |
 |---------|-------------|--------|-------|
-| `List<T>` | Yes | ✅ | Eager list backed by `java.util.List` |
+| `List<T>` | Yes | ✅ | Eager immutable list (`ListRuntime`: `append`, `concat`, `reverse`, `filter`; `List.map`, `length`, `isEmpty`, `head`, `get`, `contains`) |
 | `Nil()` | Yes | ✅ | Empty list constructor |
 | `listOf(...)` | Yes | ✅ | List literal constructor |
 | `Map<K, V>` | Yes | ✅ | Immutable ordered map (`MapRuntime`), `Map.empty()`, `Map.of(...)`, null-rejecting |
