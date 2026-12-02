@@ -199,7 +199,7 @@ public final class TypeNormalizer {
                         for (int i = 0; i < Math.min(alias.typeParams().size(), g.typeArgs().size()); i++) {
                             subst.put(alias.typeParams().get(i), resolve(g.typeArgs().get(i), seen, moduleContext));
                         }
-                        TypeExpr substituted = substituteTypeParams(alias.targetType(), subst);
+                        TypeExpr substituted = substituteTypeParams(alias.targetType(), subst, typeTargets);
                         TypeExpr resolved = resolve(substituted, seen, aliasMod);
                         seen.remove(seenKey);
                         yield resolved;
@@ -256,32 +256,47 @@ public final class TypeNormalizer {
      * Exhaustively substitutes generic type parameters across all {@link TypeExpr} forms.
      */
     public static TypeExpr substituteTypeParams(TypeExpr type, Map<String, TypeExpr> subst) {
+        return substituteTypeParams(type, subst, null);
+    }
+
+    private static TypeExpr substituteTypeParams(
+        TypeExpr type,
+        Map<String, TypeExpr> subst,
+        IdentityHashMap<TypeExpr, TopLevelDecl> typeTargets
+    ) {
         if (type == null || subst == null || subst.isEmpty()) return type;
         return switch (type) {
             case SimpleTypeExpr s -> subst.getOrDefault(s.name(), s);
-            case GenericTypeExpr g -> new GenericTypeExpr(
-                g.name(),
-                g.typeArgs().stream().map(a -> substituteTypeParams(a, subst)).toList(),
-                g.span()
-            );
+            case GenericTypeExpr g -> {
+                GenericTypeExpr substituted = new GenericTypeExpr(
+                    g.name(),
+                    g.typeArgs().stream().map(a -> substituteTypeParams(a, subst, typeTargets)).toList(),
+                    g.span()
+                );
+                TopLevelDecl target = typeTargets != null ? typeTargets.get(g) : null;
+                if (target != null) {
+                    typeTargets.put(substituted, target);
+                }
+                yield substituted;
+            }
             case UnitTypeExpr u -> u;
             case CapabilityTypeExpr c -> new CapabilityTypeExpr(
-                c.mode(), substituteTypeParams(c.inner(), subst), c.span());
+                c.mode(), substituteTypeParams(c.inner(), subst, typeTargets), c.span());
             case CaptureSetTypeExpr cs -> cs;
             case RefinedTypeExpr r -> new RefinedTypeExpr(
-                r.binderName(), substituteTypeParams(r.baseType(), subst), r.predicate(), r.span());
+                r.binderName(), substituteTypeParams(r.baseType(), subst, typeTargets), r.predicate(), r.span());
             case RangeTypeExpr r -> new RangeTypeExpr(
-                substituteTypeParams(r.baseType(), subst),
+                substituteTypeParams(r.baseType(), subst, typeTargets),
                 r.lowerBound(), r.upperBound(), r.upperInclusive(), r.span());
             case FunctionTypeExpr f -> new FunctionTypeExpr(
-                f.paramTypes().stream().map(p -> substituteTypeParams(p, subst)).toList(),
-                substituteTypeParams(f.returnType(), subst),
+                f.paramTypes().stream().map(p -> substituteTypeParams(p, subst, typeTargets)).toList(),
+                substituteTypeParams(f.returnType(), subst, typeTargets),
                 f.effects(),
                 f.captureBounds(),
                 f.span()
             );
             case TupleTypeExpr t -> new TupleTypeExpr(
-                t.elements().stream().map(e -> substituteTypeParams(e, subst)).toList(),
+                t.elements().stream().map(e -> substituteTypeParams(e, subst, typeTargets)).toList(),
                 t.span()
             );
         };

@@ -570,4 +570,26 @@ class CrossModuleSoundnessTest {
         assertEquals(1, res.exitCode(), "a.value() must not satisfy b.require refinement v == b.value(): " + res.stdout());
         assertTrue(res.stdout().contains("NGJ-REF-001"), "Expected NGJ-REF-001: " + res.stdout());
     }
+
+    @Test
+    void parameterizedAliasPreservesNominalIdentityInJavaAdapter() throws Exception {
+        Path file = tempDir.resolve("param_alias_result.ngj");
+        Files.writeString(file, """
+            package demo;
+
+            public enum Result<T, E> {
+                Good(value: Int),
+                Bad(message: String)
+            }
+
+            public type Wrapped<T> = Result<T, AdapterError>;
+
+            @java_adapter("java.lang.Integer.parseInt")
+            public extern fn parse(s: String) -> Wrapped<Int> effects(FsRead);
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(file);
+        assertEquals(1, res.exitCode(), "Parameterized alias to user-defined enum Result must not match builtin adapter carrier: " + res.stdout());
+        assertTrue(res.stdout().contains("NGJ-INTEROP-003"), "Expected NGJ-INTEROP-003: " + res.stdout());
+    }
 }
