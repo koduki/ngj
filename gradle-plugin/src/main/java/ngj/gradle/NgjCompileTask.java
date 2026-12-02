@@ -14,6 +14,7 @@ import org.gradle.api.GradleException;
 import org.gradle.api.file.ConfigurableFileCollection;
 import org.gradle.api.file.DirectoryProperty;
 import org.gradle.api.provider.Property;
+import org.gradle.api.tasks.CacheableTask;
 import org.gradle.api.tasks.Classpath;
 import org.gradle.api.tasks.IgnoreEmptyDirectories;
 import org.gradle.api.tasks.Input;
@@ -32,6 +33,7 @@ import org.gradle.process.ExecOperations;
 /**
  * Gradle task that runs {@code ngj.cli.Main build} to compile NGJ source files to JVM bytecode.
  */
+@CacheableTask
 public abstract class NgjCompileTask extends DefaultTask {
 
     @Inject

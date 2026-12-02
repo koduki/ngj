@@ -23,10 +23,12 @@ import org.gradle.api.tasks.TaskAction;
 import org.gradle.jvm.toolchain.JavaLanguageVersion;
 import org.gradle.jvm.toolchain.JavaToolchainService;
 import org.gradle.process.ExecOperations;
+import org.gradle.work.DisableCachingByDefault;
 
 /**
  * Gradle task that runs {@code ngj.cli.Main check} on NGJ source files.
  */
+@DisableCachingByDefault(because = "Verification task without declared outputs")
 public abstract class NgjCheckTask extends DefaultTask {
 
     @Inject
