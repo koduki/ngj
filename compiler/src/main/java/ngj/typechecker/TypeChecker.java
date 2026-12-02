@@ -2162,9 +2162,23 @@ public final class TypeChecker {
         
         // Check exhaustiveness for enum types
         if (scrutineeType != null) {
+            TypeExpr scrutineeCarrier = currentNormalizer().unwrapToCarrier(scrutineeType);
+            TopLevelDecl resolvedDecl = resolveTypeTargetForCompare(scrutineeCarrier);
             var typeName = getTypeName(scrutineeType);
-            var typeInfo = typeEnv.get(typeName);
-            
+            TypeInfo typeInfo;
+            if (resolvedDecl instanceof EnumDecl resolvedEnum) {
+                var variants = resolvedEnum.variants().stream()
+                    .map(v -> new VariantInfo(v.name(), v.fields().stream()
+                        .map(f -> new FieldInfo(f.name(), f.type()))
+                        .toList()))
+                    .toList();
+                typeInfo = new TypeInfo(TypeInfo.Kind.ENUM, variants);
+            } else if (resolvedDecl != null) {
+                typeInfo = null;
+            } else {
+                typeInfo = typeEnv.get(typeName);
+            }
+
             if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.ENUM) {
                 checkMatchExhaustiveness(matchExpr, typeInfo, typeName);
             }
@@ -2293,7 +2307,7 @@ public final class TypeChecker {
             case LiteralPattern _ -> {}
             case BindingPattern binding -> addLocal(binding.name(), scrutineeType);
             case ConstructorPattern ctor -> {
-                var normalizer = TypeNormalizer.ofAliases(aliasEnv);
+                var normalizer = currentNormalizer();
                 var carrier = scrutineeType != null ? normalizer.unwrapToCarrier(scrutineeType) : null;
                 var path = ctor.typePath();
                 int lastDot = path.lastIndexOf('.');

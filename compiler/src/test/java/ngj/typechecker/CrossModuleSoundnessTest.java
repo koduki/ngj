@@ -592,4 +592,66 @@ class CrossModuleSoundnessTest {
         assertEquals(1, res.exitCode(), "Parameterized alias to user-defined enum Result must not match builtin adapter carrier: " + res.stdout());
         assertTrue(res.stdout().contains("NGJ-INTEROP-003"), "Expected NGJ-INTEROP-003: " + res.stdout());
     }
+
+    @Test
+    void qualifiedPredicateCallRejectsEffectfulAdapter() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+
+            @java_adapter("java.lang.System.setProperty")
+            public extern fn value(k: String, v: String) -> Option<String> effects(FsWrite);
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+            import a.value;
+
+            public fn bad(x: {v: Option<String> where v == a.value("key", "changed")}) -> Option<String> effects() {
+                return x;
+            }
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(fileA, fileB);
+        assertEquals(1, res.exitCode(), "Qualified effectful call inside refinement predicate must be rejected: " + res.stdout());
+        assertTrue(res.stdout().contains("NGJ-REF-002"), "Expected NGJ-REF-002: " + res.stdout());
+    }
+
+    @Test
+    void matchExhaustivenessUsesResolvedCrossPackageEnum() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+
+            public enum E {
+                First(),
+                Second()
+            }
+
+            public fn make() -> E effects() {
+                return Second();
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+            import a.make;
+
+            public enum E {
+                First()
+            }
+
+            public fn bad() -> Int effects() {
+                return match (a.make()) {
+                    case First() => { 1 }
+                };
+            }
+            """, StandardCharsets.UTF_8);
+
+        RunResult res = checkFiles(fileA, fileB);
+        assertEquals(1, res.exitCode(), "Match on a.make() returning a.E must require Second(): " + res.stdout());
+        assertTrue(res.stdout().contains("NGJ-MATCH-001"), "Expected NGJ-MATCH-001: " + res.stdout());
+    }
 }

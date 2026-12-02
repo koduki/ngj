@@ -259,6 +259,15 @@ public final class RefinementChecker {
         }
     }
 
+    private static String extractQualifiedPath(Expr expr) {
+        if (expr instanceof IdentExpr id) return id.name();
+        if (expr instanceof FieldAccessExpr fa) {
+            String base = extractQualifiedPath(fa.object());
+            return base != null ? base + "." + fa.fieldName() : null;
+        }
+        return null;
+    }
+
     private void checkPredicatePurity(Expr expr, Set<String> mutableVars, SourceSpan contextSpan) {
         if (expr == null) return;
         switch (expr) {
@@ -278,6 +287,19 @@ public final class RefinementChecker {
             case ParenExpr par -> checkPredicatePurity(par.inner(), mutableVars, contextSpan);
             case CallExpr call -> {
                 FnDecl resolvedCall = typedProgram.resolveCallTarget(call);
+                if (resolvedCall == null && call.callee() instanceof IdentExpr id) {
+                    if (activeRefinementModule != null && !activeRefinementModule.isEmpty()) {
+                        resolvedCall = typedProgram.qualifiedFnDecls().get(activeRefinementModule + "." + id.name());
+                    }
+                    if (resolvedCall == null) {
+                        resolvedCall = fnDecls.get(id.name());
+                    }
+                } else if (resolvedCall == null && call.callee() instanceof FieldAccessExpr fa) {
+                    String qPath = extractQualifiedPath(fa);
+                    if (qPath != null) {
+                        resolvedCall = typedProgram.qualifiedFnDecls().get(qPath);
+                    }
+                }
                 if (resolvedCall != null) {
                     if (!resolvedCall.effects().isEmpty() || !resolvedCall.captureBounds().isEmpty()) {
                         reportPurityError(
@@ -285,19 +307,7 @@ public final class RefinementChecker {
                             call.span() != null ? call.span() : contextSpan
                         );
                     }
-                } else if (call.callee() instanceof IdentExpr id) {
-                    var fn = fnDecls.get(id.name());
-                    if (fn != null && (!fn.effects().isEmpty() || !fn.captureBounds().isEmpty())) {
-                        reportPurityError(
-                            "Refinement predicate cannot call effectful or capturing function '" + id.name() + "'",
-                            call.span() != null ? call.span() : contextSpan
-                        );
-                    }
                 } else if (call.callee() instanceof FieldAccessExpr fa) {
-                    String m = fa.fieldName();
-                    if (!m.equals("len") && !m.equals("length") && !m.equals("isEmpty")) {
-                        // Allow pure length/size queries; check object purity
-                    }
                     checkPredicatePurity(fa.object(), mutableVars, contextSpan);
                 }
                 for (var arg : call.args()) {
