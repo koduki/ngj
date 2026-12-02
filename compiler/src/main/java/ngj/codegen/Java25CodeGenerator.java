@@ -1038,13 +1038,17 @@ public final class Java25CodeGenerator {
             };
             case GenericTypeExpr generic -> switch (generic.name()) {
                 case "Result" -> {
-                    EnumDecl curResult = findEnumInCurrentModule("Result");
+                    boolean legacyMode = typedProgram.qualifiedFnDecls().isEmpty()
+                        && typedProgram.qualifiedEnumDecls().isEmpty();
+                    EnumDecl curResult = legacyMode ? findEnumInCurrentModule("Result") : null;
                     yield curResult != null
                         ? classDescForDecl(curResult, "Result")
                         : ClassDesc.of("java.util.AbstractMap$SimpleImmutableEntry");
                 }
                 case "Option" -> {
-                    EnumDecl curOption = findEnumInCurrentModule("Option");
+                    boolean legacyMode = typedProgram.qualifiedFnDecls().isEmpty()
+                        && typedProgram.qualifiedEnumDecls().isEmpty();
+                    EnumDecl curOption = legacyMode ? findEnumInCurrentModule("Option") : null;
                     yield curOption != null
                         ? classDescForDecl(curOption, "Option")
                         : ClassDesc.of("java.util.Optional");

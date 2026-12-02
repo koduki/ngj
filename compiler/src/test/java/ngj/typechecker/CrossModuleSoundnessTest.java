@@ -654,4 +654,46 @@ class CrossModuleSoundnessTest {
         assertEquals(1, res.exitCode(), "Match on a.make() returning a.E must require Second(): " + res.stdout());
         assertTrue(res.stdout().contains("NGJ-MATCH-001"), "Expected NGJ-MATCH-001: " + res.stdout());
     }
+
+    @Test
+    void crossModuleBuiltinOptionPreservedDespiteLocalEnumOption() throws Exception {
+        Path fileA = tempDir.resolve("a.ngj");
+        Files.writeString(fileA, """
+            package a;
+
+            public fn make() -> Option<Int> effects() {
+                return Some(42);
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path fileB = tempDir.resolve("b.ngj");
+        Files.writeString(fileB, """
+            package b;
+            import a.make;
+
+            public enum Option<T> {
+                LocalNone()
+            }
+
+            public fn caller() -> Int effects() {
+                val x = a.make();
+                return 42;
+            }
+            """, StandardCharsets.UTF_8);
+
+        Path outDir = tempDir.resolve("classes_builtin_opt");
+        Files.createDirectories(outDir);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[] { "build", "--format=json", "--target=java25", "--out=" + outDir, fileA.toString(), fileB.toString() },
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        assertEquals(0, code, "Build calling a.make() -> Option<Int> from module with local enum Option must succeed: " + out.toString(StandardCharsets.UTF_8));
+        try (var loader = new java.net.URLClassLoader(new java.net.URL[] { outDir.toUri().toURL() })) {
+            Class<?> callerCls = loader.loadClass("b.caller$Fn");
+            assertEquals(42, callerCls.getMethod("invoke").invoke(null));
+        }
+    }
 }
