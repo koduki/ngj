@@ -707,7 +707,7 @@ public class ChaldeasStep2OracleTest {
             List<?> inspected = (List<?>) invokeFn(loader, "oracle.step2.ac2.str.inspectString$Fn",
                 new Class<?>[]{String.class}, "  yame-Step2  ");
             assertEquals(
-                List.of("13", "false", "true", "true", "true", "yame-Step2", "  YAME-STEP2  ", "  yame-step2  ", "  YAME-Step2  "),
+                List.of("14", "false", "true", "true", "true", "yame-Step2", "  YAME-STEP2  ", "  yame-step2  ", "  YAME-Step2  "),
                 inspected
             );
 
