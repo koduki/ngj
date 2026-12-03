@@ -1,8 +1,8 @@
-# NGJ Compiler - Multi-stage Dockerfile
+# YAME Compiler - Multi-stage Dockerfile
 # =============================================================================
 # Valhalla JDK Configuration
 # =============================================================================
-# NGJ targets JDK 28 Early-Access with JEP 401 (Value Objects) preview feature.
+# YAME targets JDK 28 Early-Access with JEP 401 (Value Objects) preview feature.
 # Pinned build: JDK 28 EA Build 24 (2026-11-12)
 # Download: https://jdk.java.net/28/
 #
@@ -34,7 +34,7 @@ RUN curl -sSL -o /tmp/jdk.tar.gz "${VALHALLA_JDK_URL}" \
     && rm /tmp/jdk.tar.gz
 
 # =============================================================================
-# Stage 1: Builder - Compile the NGJ compiler with JDK 25
+# Stage 1: Builder - Compile the YAME compiler with JDK 25
 # =============================================================================
 FROM eclipse-temurin:25-jdk-jammy AS builder
 
@@ -63,7 +63,7 @@ COPY --from=jdk-download /opt/jdk /opt/jdk
 ENV JAVA_HOME=/opt/jdk
 ENV PATH="${JAVA_HOME}/bin:${PATH}"
 
-LABEL org.opencontainers.image.title="NGJ Compiler"
+LABEL org.opencontainers.image.title="YAME Compiler"
 LABEL org.opencontainers.image.description="AIエージェント向け型安全JVM言語コンパイラ (Valhalla foundation)"
 LABEL org.opencontainers.image.version="0.1.0-SNAPSHOT"
 LABEL org.opencontainers.image.source="https://github.com/koduki/ngj"
@@ -73,14 +73,14 @@ LABEL org.opencontainers.image.base.feature="JEP 401 Value Objects (Preview)"
 WORKDIR /app
 
 # Copy the fat JAR from builder
-COPY --from=builder /build/compiler/build/libs/compiler-*-all.jar /app/ngjc.jar
+COPY --from=builder /build/compiler/build/libs/compiler-*-all.jar /app/yamec.jar
 
 # Create a non-root user for security
-RUN groupadd -r ngj && useradd -r -g ngj ngj
-USER ngj
+RUN groupadd -r yame && useradd -r -g yame yame
+USER yame
 
 # Default entrypoint with preview features enabled
-ENTRYPOINT ["java", "--enable-preview", "-jar", "/app/ngjc.jar"]
+ENTRYPOINT ["java", "--enable-preview", "-jar", "/app/yamec.jar"]
 CMD ["--help"]
 
 # =============================================================================

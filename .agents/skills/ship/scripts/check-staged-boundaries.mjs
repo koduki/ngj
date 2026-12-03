@@ -4,9 +4,9 @@
  * Enforces boundary locks on staged git changes (`git diff --cached --name-status -z`)
  * for surfaces where `.agents/hooks.json` PreToolUse hooks do not fire:
  * - `neverUnlockablePatterns` (.env*, *.keystore, *.jks, *.p12): ALWAYS denied regardless
- *   of status, active /ship state, allowedProtectedPaths, or NGJ_ALLOW_BOUNDARY_EDIT.
+ *   of status, active /ship state, allowedProtectedPaths, or YAME_ALLOW_BOUNDARY_EDIT.
  * - `protectedPatterns`: denied for any status during an active /ship run unless matched
- *   in `state.allowedProtectedPaths` (or overridden via NGJ_ALLOW_BOUNDARY_EDIT=1).
+ *   in `state.allowedProtectedPaths` (or overridden via YAME_ALLOW_BOUNDARY_EDIT=1).
  * - `oraclePatterns` / `oracleTestFiles`: when `oracleLocked === true`, allows initial `A`
  *   addition on a feature branch and denies `M`, `D`, `T`, `R` (evaluating rename oldPath
  *   as `D` and new path as `A`).
@@ -46,7 +46,7 @@ const DEFAULT_CONTRACT = [
 
 const DEFAULT_ORACLE = [
   /(^|\/)tests\/oracle\//,
-  /(^|\/)compiler\/src\/test\/java\/ngj\/oracle\//,
+  /(^|\/)compiler\/src\/test\/java\/yame\/oracle\//,
   /\.oracle\.test\.cjs$/,
   /OracleTest\.java$/,
   /_oracle\.py$/,
@@ -208,7 +208,7 @@ export function evaluateStagedEntries(entries = [], options = {}) {
     oracleTestFiles = [],
     allowedProtectedPaths = [],
     config = {},
-    overrideEnv = process.env.NGJ_ALLOW_BOUNDARY_EDIT === "1" || process.env.SHIP_ALLOW_BOUNDARY_EDIT === "1",
+    overrideEnv = process.env.YAME_ALLOW_BOUNDARY_EDIT === "1" || process.env.SHIP_ALLOW_BOUNDARY_EDIT === "1",
   } = options;
 
   const ctx = {
@@ -304,7 +304,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         console.error(`  - [${v.rule}] ${v.status} ${v.path}: ${v.reason}`);
       }
       console.error(
-        "Remediation: unstage the restricted file(s), request S2 allowedProtectedPaths approval, or (for human-approved non-secret edits only) re-run with NGJ_ALLOW_BOUNDARY_EDIT=1.",
+        "Remediation: unstage the restricted file(s), request S2 allowedProtectedPaths approval, or (for human-approved non-secret edits only) re-run with YAME_ALLOW_BOUNDARY_EDIT=1.",
       );
       process.exit(1);
     }

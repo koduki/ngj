@@ -1,10 +1,10 @@
 ---
 trigger: glob
-globs: "compiler/src/main/java/ngj/cli/**/*.java, compiler/src/main/java/ngj/diagnostic/**/*.java, compiler/src/main/java/ngj/Compiler.java"
-description: "CLI wire contract, structured diagnostics, typed holes, and authority boundaries for NGJ agent tooling."
+globs: "compiler/src/main/java/yame/cli/**/*.java, compiler/src/main/java/yame/diagnostic/**/*.java, compiler/src/main/java/yame/Compiler.java"
+description: "CLI wire contract, structured diagnostics, typed holes, and authority boundaries for YAME agent tooling."
 ---
 
-# NGJ Agent CLI & Diagnostics Rules
+# YAME Agent CLI & Diagnostics Rules
 
 1. **CLI Exit Code Contract (`docs/AGENT_TOOLING.md` §2)**:
    - `0`: operation succeeded (`valid` for `check`)
@@ -15,7 +15,7 @@ description: "CLI wire contract, structured diagnostics, typed holes, and author
 2. **Structured JSON & Stream Separation**:
    - Emit machine-readable JSON strictly to `stdout` and human progress/errors to `stderr`.
    - Include `schema_version`, `compiler_version`, `source_revision`, `policy_digest`, and `target_profile` metadata on protocol responses, and enforce `--revision` / `--max-bytes` deterministically.
-   - Report source spans using half-open UTF-8 byte offsets and stable diagnostic IDs (`NGJ-*`).
+   - Report source spans using half-open UTF-8 byte offsets and stable diagnostic IDs (`YAME-*`).
 3. **Typed Holes & Certainty Separation**:
    - Never treat programs containing `?name` holes as `valid` or assume unresolved hole effects are pure.
    - Distinguish definite contradictions (`certainty: "definite"`) from unresolved constraints.

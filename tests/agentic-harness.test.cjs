@@ -15,10 +15,10 @@ function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('ship.config.json defines cloud-first Remote Agents, 1-gate, one-by-one grilling, Clean-Room Oracle, and Codex 10-min policy for NGJ', async () => {
+test('ship.config.json defines cloud-first Remote Agents, 1-gate, one-by-one grilling, Clean-Room Oracle, and Codex 10-min policy for YAME', async () => {
   const { loadShipConfig } = await import('../.agents/skills/ship/scripts/state.mjs');
   const cfg = loadShipConfig(REPO_ROOT);
-  assert.equal(cfg.project.name, 'NGJ');
+  assert.equal(cfg.project.name, 'YAME');
   assert.equal(cfg.project.repository, 'koduki/ngj');
   assert.equal(cfg.execution.primaryEnvironment, 'remote-agent');
   assert.equal(cfg.execution.subagentWorkspaceMode, 'inherit');
@@ -63,7 +63,7 @@ test('ship.config.json defines cloud-first Remote Agents, 1-gate, one-by-one gri
   assert.equal(cfg.ciSelfHeal.microFixMaxLines, 50);
 });
 
-test('run-all-guards passes cleanly on the live NGJ repository', async () => {
+test('run-all-guards passes cleanly on the live YAME repository', async () => {
   const { runGuards } = await import('../scripts/guards/run-all-guards.mjs');
   const report = runGuards(REPO_ROOT, { changedOnly: false });
   assert.equal(report.passed, true, `Unexpected guard violations: ${JSON.stringify(report.violations, null, 2)}`);
@@ -72,7 +72,7 @@ test('run-all-guards passes cleanly on the live NGJ repository', async () => {
 
 test('run-all-guards blocks suppressions, skips, Java suppressions, Valhalla/build drift, LLM dependencies, secrets, invalid JSON, and weak oracle tests', async () => {
   const { runGuards } = await import('../scripts/guards/run-all-guards.mjs');
-  const tmp = makeTempDir('ngj-guard-test-');
+  const tmp = makeTempDir('yame-guard-test-');
   try {
     const write = (rel, content) => {
       const full = path.join(tmp, rel);
@@ -82,15 +82,15 @@ test('run-all-guards blocks suppressions, skips, Java suppressions, Valhalla/bui
 
     write('scripts/bad.mjs', '// eslint-disable-next-line\nconst x = 1;\n');
     write('tests/bad.test.cjs', 'test.skip("weakened", () => {});\n');
-    write('compiler/src/test/java/ngj/BadTest.java', '@Disabled\nclass BadTest {}\n');
+    write('compiler/src/test/java/yame/BadTest.java', '@Disabled\nclass BadTest {}\n');
     write('tests/oracle/empty.oracle.test.cjs', 'const test = require("node:test"); test("no ac or assert", () => {});\n');
     write(
-      'compiler/src/main/java/ngj/Foo.java',
+      'compiler/src/main/java/yame/Foo.java',
       '@SuppressWarnings("rawtypes")\nclass Foo { String url = "https://api.openai.com/v1/chat"; String tok = "ghp_1234567890abcdefghijklmno"; }\n',
     );
     write('build.gradle.kts', 'val VALHALLA_JDK_VERSION = 21\n');
     write('compiler/build.gradle.kts', 'plugins { id("application") }\n');
-    write('Dockerfile', 'FROM debian:bookworm-slim\nENTRYPOINT ["java", "-jar", "/app/ngjc.jar"]\n');
+    write('Dockerfile', 'FROM debian:bookworm-slim\nENTRYPOINT ["java", "-jar", "/app/yamec.jar"]\n');
     write('.agents/hooks.json', '{ invalid-json }\n');
     write('release.keystore', 'dummy');
 
@@ -130,7 +130,7 @@ test('custom-subagent-frontmatter guard validates .agents/agents/*.md allowlists
     'ship-verifier.md',
   ]);
 
-  const tmp = makeTempDir('ngj-subagent-guard-');
+  const tmp = makeTempDir('yame-subagent-guard-');
   try {
     const write = (rel, content) => {
       const full = path.join(tmp, rel);
@@ -266,7 +266,7 @@ test('guard-boundaries enforces two-way Clean-Room Oracle isolation, S2 allowedP
   // Two-way Clean-Room Oracle Isolation:
   // 1) During S3a_ORACLE_TEST_GEN: ONLY oracle test files may be written; production code is blocked!
   assert.equal(
-    evaluateBoundaryWrite('/repo/compiler/src/test/java/ngj/oracle/ValhallaOracleTest.java', {
+    evaluateBoundaryWrite('/repo/compiler/src/test/java/yame/oracle/ValhallaOracleTest.java', {
       config,
       currentState: 'S3a_ORACLE_TEST_GEN',
       contractLocked: true,
@@ -284,7 +284,7 @@ test('guard-boundaries enforces two-way Clean-Room Oracle isolation, S2 allowedP
     'allow',
   );
   assert.equal(
-    evaluateBoundaryWrite('/repo/compiler/src/main/java/ngj/typechecker/TypeChecker.java', {
+    evaluateBoundaryWrite('/repo/compiler/src/main/java/yame/typechecker/TypeChecker.java', {
       config,
       currentState: 'S3a_ORACLE_TEST_GEN',
       contractLocked: true,
@@ -295,12 +295,12 @@ test('guard-boundaries enforces two-way Clean-Room Oracle isolation, S2 allowedP
 
   // 2) After lock-oracle (S3b onward): production code is allowed, but ALL oracle tests are hard-locked!
   assert.equal(
-    evaluateBoundaryWrite('/repo/compiler/src/test/java/ngj/oracle/ValhallaOracleTest.java', {
+    evaluateBoundaryWrite('/repo/compiler/src/test/java/yame/oracle/ValhallaOracleTest.java', {
       config,
       currentState: 'S3b_IMPL_WORKFLOW',
       contractLocked: true,
       oracleLocked: true,
-      oracleTestFiles: ['compiler/src/test/java/ngj/oracle/ValhallaOracleTest.java'],
+      oracleTestFiles: ['compiler/src/test/java/yame/oracle/ValhallaOracleTest.java'],
     }).decision,
     'deny',
   );
@@ -314,7 +314,7 @@ test('guard-boundaries enforces two-way Clean-Room Oracle isolation, S2 allowedP
     'deny',
   );
   assert.equal(
-    evaluateBoundaryWrite('/repo/compiler/src/main/java/ngj/typechecker/TypeChecker.java', {
+    evaluateBoundaryWrite('/repo/compiler/src/main/java/yame/typechecker/TypeChecker.java', {
       config,
       currentState: 'S3b_IMPL_WORKFLOW',
       contractLocked: true,
@@ -339,7 +339,7 @@ test('guard-commands blocks hook bypass, force push, destructive reset/clean, ro
   assert.equal(evaluateCommand('gh auth token').decision, 'deny');
   assert.equal(evaluateCommand('printenv GH_TOKEN').decision, 'deny');
 
-  assert.equal(evaluateCommand('NGJ_BUILD_JDK_VERSION=25 ./gradlew test').decision, 'allow');
+  assert.equal(evaluateCommand('YAME_BUILD_JDK_VERSION=25 ./gradlew test').decision, 'allow');
   assert.equal(evaluateCommand('node --test tests/agentic-harness.test.cjs').decision, 'allow');
 });
 
@@ -347,7 +347,7 @@ test('/ship state machine enforces S3a oracle-before-impl lock, --oracle-passed,
   const stateMod = await import('../.agents/skills/ship/scripts/state.mjs');
   const stopMod = await import('../.agents/skills/ship/scripts/stop-driver.mjs');
   const sessionInitMod = await import('../.agents/skills/ship/scripts/session-init.mjs');
-  const tmp = makeTempDir('ngj-ship-state-');
+  const tmp = makeTempDir('yame-ship-state-');
   const statePath = path.join(tmp, '.ship', 'runs', 'feat_demo.json');
   const stateCli = path.join(REPO_ROOT, '.agents', 'skills', 'ship', 'scripts', 'state.mjs');
 
@@ -375,29 +375,29 @@ test('/ship state machine enforces S3a oracle-before-impl lock, --oracle-passed,
     // lock-oracle rejects empty or unverified-Red oracle tests
     assert.throws(() => stateMod.lockOracle(statePath, { files: [] }), /requires at least one oracle test file/);
     assert.throws(
-      () => stateMod.lockOracle(statePath, { files: ['compiler/src/test/java/ngj/oracle/DemoOracleTest.java'], preImplRedVerified: false }),
+      () => stateMod.lockOracle(statePath, { files: ['compiler/src/test/java/yame/oracle/DemoOracleTest.java'], preImplRedVerified: false }),
       /pre-implementation Red failure/,
     );
 
     // Lock oracle with Red verification -> enters S3b_IMPL_WORKFLOW
     const locked = stateMod.lockOracle(statePath, {
-      files: ['compiler/src/test/java/ngj/oracle/DemoOracleTest.java'],
+      files: ['compiler/src/test/java/yame/oracle/DemoOracleTest.java'],
       preImplRedVerified: true,
     });
     assert.equal(locked.oracleLocked, true);
-    assert.deepEqual(locked.oracleTestFiles, ['compiler/src/test/java/ngj/oracle/DemoOracleTest.java']);
+    assert.deepEqual(locked.oracleTestFiles, ['compiler/src/test/java/yame/oracle/DemoOracleTest.java']);
     assert.equal(locked.currentState, 'S3b_IMPL_WORKFLOW');
 
     // SessionStart hook surfaces active state
-    const prevEnv = process.env.NGJ_SHIP_STATE_FILE;
-    process.env.NGJ_SHIP_STATE_FILE = statePath;
+    const prevEnv = process.env.YAME_SHIP_STATE_FILE;
+    process.env.YAME_SHIP_STATE_FILE = statePath;
     try {
       const initOut = sessionInitMod.runSessionInit(tmp);
       assert.equal(initOut.injectSteps.length, 1);
       assert.match(initOut.injectSteps[0].systemMessage.systemMessage, /S3b_IMPL_WORKFLOW/);
     } finally {
-      if (prevEnv === undefined) delete process.env.NGJ_SHIP_STATE_FILE;
-      else process.env.NGJ_SHIP_STATE_FILE = prevEnv;
+      if (prevEnv === undefined) delete process.env.YAME_SHIP_STATE_FILE;
+      else process.env.YAME_SHIP_STATE_FILE = prevEnv;
     }
 
     // Stop hook auto-continues up to MAX_STALLS_PER_STATE then escalates
@@ -413,7 +413,7 @@ test('/ship state machine enforces S3a oracle-before-impl lock, --oracle-passed,
     // Resume via CLI into default target (S3b)
     const { stdout: s3bStdout } = await execFileAsync(process.execPath, [stateCli, 'resume'], {
       cwd: REPO_ROOT,
-      env: { ...process.env, NGJ_SHIP_STATE_FILE: statePath },
+      env: { ...process.env, YAME_SHIP_STATE_FILE: statePath },
     });
     assert.equal(JSON.parse(s3bStdout).currentState, 'S3b_IMPL_WORKFLOW');
 
@@ -438,7 +438,7 @@ test('/ship state machine enforces S3a oracle-before-impl lock, --oracle-passed,
     const { stdout: s5Stdout } = await execFileAsync(
       process.execPath,
       [stateCli, 'resume', 'S5_PR_CI_HEAL_LOOP', '--reset-retries', 'ci,codex'],
-      { cwd: REPO_ROOT, env: { ...process.env, NGJ_SHIP_STATE_FILE: statePath } },
+      { cwd: REPO_ROOT, env: { ...process.env, YAME_SHIP_STATE_FILE: statePath } },
     );
     const resumedS5 = JSON.parse(s5Stdout);
     assert.equal(resumedS5.currentState, 'S5_PR_CI_HEAL_LOOP');
@@ -461,7 +461,7 @@ test('/ship state machine enforces S3a oracle-before-impl lock, --oracle-passed,
 
 test('run-oracle-tests discovers Java, Node, and Python clean-room oracle suites and supports --require-non-empty', async () => {
   const { runOracleSuites } = await import('../scripts/guards/run-oracle-tests.mjs');
-  const tmp = makeTempDir('ngj-oracle-runner-');
+  const tmp = makeTempDir('yame-oracle-runner-');
   try {
     assert.equal(runOracleSuites(tmp, { requireNonEmpty: false }).passed, true);
     assert.equal(runOracleSuites(tmp, { requireNonEmpty: true }).passed, false);
@@ -473,7 +473,7 @@ test('run-oracle-tests discovers Java, Node, and Python clean-room oracle suites
       "const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('[AC-1] contract passes', () => { assert.equal(1 + 1, 2); });\n",
       'utf8',
     );
-    const javaOracleDir = path.join(tmp, 'compiler', 'src', 'test', 'java', 'ngj', 'oracle');
+    const javaOracleDir = path.join(tmp, 'compiler', 'src', 'test', 'java', 'yame', 'oracle');
     fs.mkdirSync(javaOracleDir, { recursive: true });
     fs.writeFileSync(
       path.join(javaOracleDir, 'SampleOracleTest.java'),
@@ -491,12 +491,12 @@ test('run-oracle-tests discovers Java, Node, and Python clean-room oracle suites
   }
 });
 
-test('LogSage CI log compressor filters noise and classifies NGJ Gradle compile, test, toolchain, and Valhalla failures within token budget', async () => {
+test('LogSage CI log compressor filters noise and classifies YAME Gradle compile, test, toolchain, and Valhalla failures within token budget', async () => {
   const { compressCiLog, formatMarkdown } = await import('../scripts/guards/ci-log-compressor.mjs');
   const rawCompileLog = [
     ...Array.from({ length: 120 }, (_, i) => `2026-11-26T01:00:00.000Z Download https://repo.maven.apache.org/pkg-${i}.jar`),
     '2026-11-26T01:01:00.000Z > Task :compiler:compileJava FAILED',
-    '2026-11-26T01:01:00.100Z compiler/src/main/java/ngj/typechecker/TypeChecker.java:42: error: cannot find symbol',
+    '2026-11-26T01:01:00.100Z compiler/src/main/java/yame/typechecker/TypeChecker.java:42: error: cannot find symbol',
     '2026-11-26T01:01:00.200Z FAILURE: Build failed with an exception.',
   ].join('\n');
 
@@ -516,7 +516,7 @@ test('LogSage CI log compressor filters noise and classifies NGJ Gradle compile,
   ].join('\n');
   assert.equal(compressCiLog(testLog).category, 'gradle_test');
 
-  const valhallaLog = 'Error: Preview features are not enabled for ngj/cli/Main (class file version 72.65535).';
+  const valhallaLog = 'Error: Preview features are not enabled for yame/cli/Main (class file version 72.65535).';
   assert.equal(compressCiLog(valhallaLog).category, 'valhalla_jdk_check');
 
   const toolchainLog = 'Cannot find a Java installation on your machine matching: {languageVersion=25}.';
@@ -542,7 +542,7 @@ test('check-staged-boundaries and .githooks/pre-commit enforce secondary boundar
     currentState: 'S3b_IMPL_WORKFLOW',
     contractLocked: true,
     oracleLocked: true,
-    oracleTestFiles: ['compiler/src/test/java/ngj/oracle/ValhallaOracleTest.java'],
+    oracleTestFiles: ['compiler/src/test/java/yame/oracle/ValhallaOracleTest.java'],
     allowedProtectedPaths: [],
     config,
     overrideEnv: false,
@@ -557,7 +557,7 @@ test('check-staged-boundaries and .githooks/pre-commit enforce secondary boundar
   assert.equal(
     stagedMod.evaluateStagedEntries(
       stagedMod.parseNameStatusOutput(
-        'R100\0compiler/src/test/java/ngj/oracle/ValhallaOracleTest.java\0compiler/src/test/java/ngj/TmpTest.java\0',
+        'R100\0compiler/src/test/java/yame/oracle/ValhallaOracleTest.java\0compiler/src/test/java/yame/TmpTest.java\0',
         true,
       ),
       activeLocked,
@@ -579,7 +579,7 @@ test('check-staged-boundaries and .githooks/pre-commit enforce secondary boundar
     '.githooks/pre-commit must run check-staged-boundaries.mjs before run-all-guards.mjs',
   );
 
-  const tmpRepo = makeTempDir('ngj-staged-git-');
+  const tmpRepo = makeTempDir('yame-staged-git-');
   const tmpState = path.join(tmpRepo, '.ship', 'runs', 'test.json');
   try {
     const copyIntoRepo = (rel) => {
@@ -626,7 +626,7 @@ test('check-staged-boundaries and .githooks/pre-commit enforce secondary boundar
     const commitBlocked = await execFileAsync(
       'git',
       ['commit', '-m', 'tamper tracked oracle'],
-      { cwd: tmpRepo, env: { ...process.env, NGJ_SHIP_STATE_FILE: tmpState } },
+      { cwd: tmpRepo, env: { ...process.env, YAME_SHIP_STATE_FILE: tmpState } },
     ).then(() => ({ blocked: false }), (err) => ({ blocked: true, code: err.code }));
 
     assert.equal(commitBlocked.blocked, true, '.githooks/pre-commit must block staged M edit to locked oracle file');
@@ -646,10 +646,10 @@ test('check-staged-boundaries and .githooks/pre-commit enforce secondary boundar
     await execFileAsync(
       process.execPath,
       [checkCli, '--cwd', tmpRepo],
-      { cwd: REPO_ROOT, env: { ...process.env, NGJ_SHIP_STATE_FILE: tmpState } },
+      { cwd: REPO_ROOT, env: { ...process.env, YAME_SHIP_STATE_FILE: tmpState } },
     );
 
-    // Staging .env -> always blocked even with NGJ_ALLOW_BOUNDARY_EDIT=1
+    // Staging .env -> always blocked even with YAME_ALLOW_BOUNDARY_EDIT=1
     fs.writeFileSync(path.join(tmpRepo, '.env'), 'DUMMY_CONFIG=local\n', 'utf8');
     await execFileAsync('git', ['add', '.env'], { cwd: tmpRepo });
     const secretBlocked = await execFileAsync(
@@ -657,7 +657,7 @@ test('check-staged-boundaries and .githooks/pre-commit enforce secondary boundar
       [checkCli, '--cwd', tmpRepo],
       {
         cwd: REPO_ROOT,
-        env: { ...process.env, NGJ_SHIP_STATE_FILE: tmpState, NGJ_ALLOW_BOUNDARY_EDIT: '1' },
+        env: { ...process.env, YAME_SHIP_STATE_FILE: tmpState, YAME_ALLOW_BOUNDARY_EDIT: '1' },
       },
     ).then(() => false, () => true);
     assert.equal(secretBlocked, true, 'Staged .env must always be blocked');
@@ -670,7 +670,7 @@ test('Codex review parser and wait-pr-gates handle state markers, running grace,
   const { parseCodexReviewOutput } = await import('../.agents/skills/ship/scripts/run-codex-review.mjs');
   const gates = await import('../.agents/skills/ship/scripts/wait-pr-gates.mjs');
 
-  const localParsed = parseCodexReviewOutput('P1: Missing NGJ-NULL-001 check in TypeChecker.java\nVerdict: patch is incorrect');
+  const localParsed = parseCodexReviewOutput('P1: Missing YAME-NULL-001 check in TypeChecker.java\nVerdict: patch is incorrect');
   assert.equal(localParsed.verdict, 'issues_found');
   assert.equal(localParsed.p1Count, 1);
 
@@ -809,7 +809,7 @@ test('Codex review parser and wait-pr-gates handle state markers, running grace,
           statusCheckRollup: [{ name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS' }],
           reviews: [],
           comments: [
-            { author: { login: 'ngj-bot' }, createdAt: new Date(t0 + 1000).toISOString(), body: '@codex review' },
+            { author: { login: 'yame-bot' }, createdAt: new Date(t0 + 1000).toISOString(), body: '@codex review' },
             { author: { login: 'chatgpt-codex-connector[bot]' }, createdAt: new Date(t0 + 2000).toISOString(), updatedAt: new Date(nowMs).toISOString(), body },
           ],
         });
@@ -830,7 +830,7 @@ test('Codex review parser and wait-pr-gates handle state markers, running grace,
   assert.ok(logs.length >= 1);
 });
 
-test('Agent prompts, rules, SKILL.md, and AGENTS.md (<= 90 lines) encode hardened /ship contracts for NGJ', () => {
+test('Agent prompts, rules, SKILL.md, and AGENTS.md (<= 90 lines) encode hardened /ship contracts for YAME', () => {
   const read = (rel) => fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
 
   const skillMd = read('.agents/skills/ship/SKILL.md');
@@ -879,7 +879,7 @@ test('Proposal A: ship.config.json scopeLimits/soundnessSweep and state.mjs 2-st
   assert.ok(cfg.codexReview.findingCategories.includes('composite-value'));
   assert.ok(cfg.codexReview.findingCategories.includes('eval-order'));
 
-  const tmp = makeTempDir('ngj-sweep-state-');
+  const tmp = makeTempDir('yame-sweep-state-');
   const statePath = path.join(tmp, '.ship', 'runs', 'feat_sweep.json');
   const stateCli = path.join(REPO_ROOT, '.agents', 'skills', 'ship', 'scripts', 'state.mjs');
   try {
@@ -897,7 +897,7 @@ test('Proposal A: ship.config.json scopeLimits/soundnessSweep and state.mjs 2-st
     const { stdout: summaryOut } = await execFileAsync(
       process.execPath,
       [stateCli, 'finding-summary'],
-      { cwd: REPO_ROOT, env: { ...process.env, NGJ_SHIP_STATE_FILE: statePath } },
+      { cwd: REPO_ROOT, env: { ...process.env, YAME_SHIP_STATE_FILE: statePath } },
     );
     const summary = JSON.parse(summaryOut);
     assert.equal(summary.totalInRun, 2);
@@ -907,7 +907,7 @@ test('Proposal A: ship.config.json scopeLimits/soundnessSweep and state.mjs 2-st
     const { stdout: clearedOut } = await execFileAsync(
       process.execPath,
       [stateCli, 'clear-sweep', 'Audited all 6 checkers via TypeNormalizer'],
-      { cwd: REPO_ROOT, env: { ...process.env, NGJ_SHIP_STATE_FILE: statePath } },
+      { cwd: REPO_ROOT, env: { ...process.env, YAME_SHIP_STATE_FILE: statePath } },
     );
     const cleared = JSON.parse(clearedOut);
     assert.equal(cleared.requiredCrossPassSweep, null);
@@ -920,7 +920,7 @@ test('Proposal A: ship.config.json scopeLimits/soundnessSweep and state.mjs 2-st
 
 test('Guards 10 & 11 block non-exhaustive AST switches with default and duplicate resolveTypeAlias outside TypeNormalizer', async () => {
   const { runGuards } = await import('../scripts/guards/run-all-guards.mjs');
-  const tmp = makeTempDir('ngj-guard10-11-');
+  const tmp = makeTempDir('yame-guard10-11-');
   try {
     const write = (rel, content) => {
       const full = path.join(tmp, rel);
@@ -929,9 +929,9 @@ test('Guards 10 & 11 block non-exhaustive AST switches with default and duplicat
     };
 
     write(
-      'compiler/src/main/java/ngj/typechecker/LeakyChecker.java',
+      'compiler/src/main/java/yame/typechecker/LeakyChecker.java',
       [
-        'package ngj.typechecker;',
+        'package yame.typechecker;',
         'class LeakyChecker {',
         '  private TypeExpr resolveTypeAlias(TypeExpr t) { return t; }',
         '  void walk(Statement s) {',

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Generic Antigravity PreToolUse boundary lock hook.
- * Loads boundary regexes from `.agents/ship.config.json` (with safe NGJ fallbacks):
+ * Loads boundary regexes from `.agents/ship.config.json` (with safe YAME fallbacks):
  * - `neverUnlockablePatterns` (.env, .keystore, etc.): ALWAYS denied, never unlockable.
  * - `protectedPatterns` (CI, guards, hooks, agents, Dockerfile, wrapper, licenses): denied by default,
  *   unlockable ONLY for exact paths explicitly approved in S2 (`state.allowedProtectedPaths`).
@@ -44,7 +44,7 @@ const DEFAULT_CONTRACT = [
 
 const DEFAULT_ORACLE = [
   /(^|\/)tests\/oracle\//,
-  /(^|\/)compiler\/src\/test\/java\/ngj\/oracle\//,
+  /(^|\/)compiler\/src\/test\/java\/yame\/oracle\//,
   /\.oracle\.test\.cjs$/,
   /OracleTest\.java$/,
   /_oracle\.py$/,
@@ -75,7 +75,7 @@ export function evaluateBoundaryWrite(targetPath, options = {}) {
     oracleTestFiles = [],
     allowedProtectedPaths = [],
     config = {},
-    overrideEnv = process.env.NGJ_ALLOW_BOUNDARY_EDIT === "1" || process.env.SHIP_ALLOW_BOUNDARY_EDIT === "1",
+    overrideEnv = process.env.YAME_ALLOW_BOUNDARY_EDIT === "1" || process.env.SHIP_ALLOW_BOUNDARY_EDIT === "1",
   } = options;
 
   if (!normalized) {

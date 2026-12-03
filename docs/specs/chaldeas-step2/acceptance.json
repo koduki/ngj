@@ -1,6 +1,6 @@
 {
   "slug": "chaldeas-step2",
-  "oracleFile": "compiler/src/test/java/ngj/oracle/ChaldeasStep2OracleTest.java",
+  "oracleFile": "compiler/src/test/java/yame/oracle/ChaldeasStep2OracleTest.java",
   "criteria": [
     {
       "id": "AC-1",
@@ -29,7 +29,7 @@
     {
       "id": "AC-4",
       "requirement": "DERIVE-JSON-01",
-      "description": "Typecheck and execute @derive(JsonCodec) toJson()/fromJson(String) -> Result<T, String> for record and enum ({'$tag':...}) supporting List<T>, Map<String, V>, Option<T>, Float, Double, Secret(****) masking, Java record-style field() accessors, and NGJ-DERIVE-001/NGJ-SCHEMA-001 diagnostics.",
+      "description": "Typecheck and execute @derive(JsonCodec) toJson()/fromJson(String) -> Result<T, String> for record and enum ({'$tag':...}) supporting List<T>, Map<String, V>, Option<T>, Float, Double, Secret(****) masking, Java record-style field() accessors, and YAME-DERIVE-001/YAME-SCHEMA-001 diagnostics.",
       "automated": true,
       "passed": true,
       "status": "PASSED"
@@ -37,7 +37,7 @@
     {
       "id": "AC-5",
       "requirement": "GRADLE-01",
-      "description": "Publish dev.ngj:ngj-compiler and dev.ngj:ngj-runtime to mavenLocal and execute dev.ngj Gradle plugin (ngjCheck, compileNgj with default target=valhalla and configurable target=java25) in a mixed Java+NGJ project via Gradle TestKit.",
+      "description": "Publish dev.yame:yame-compiler and dev.yame:yame-runtime to mavenLocal and execute dev.yame Gradle plugin (yameCheck, compileYame with default target=valhalla and configurable target=java25) in a mixed Java+YAME project via Gradle TestKit.",
       "automated": true,
       "passed": true,
       "status": "PASSED"

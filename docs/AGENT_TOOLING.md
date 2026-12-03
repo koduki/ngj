@@ -16,24 +16,24 @@ release buildは全穴を拒否する。MVPでは穴を含む成果物の実行�
 ## 2. CLI契約
 
 ```text
-ngjc check --format=json --diagnostic-detail=agent --profile=restricted --revision=<hash> [--classpath=<cp>] <files_or_dirs>
-ngjc context --format=json --hole=<id> --revision=<hash> --max-bytes=16000
-ngjc context --format=json --proof-hole=<id> --revision=<hash> --max-bytes=16000
-ngjc inspect --format=json --symbol=<id> --revision=<hash>
-ngjc inspect --protocol=<id> --format=mermaid --revision=<hash>
-ngjc obligations --format=json --revision=<hash> <files>
-ngjc check-patch --format=json --policy=strict-gates --base-revision=<hash> --patch=<file>
-ngjc certify-spec --format=json --symbol=<id> --revision=<hash>
-ngjc build --target=valhalla|valhalla-compat|java25 --profile=restricted [--out=<dir>] [--classpath=<cp>] <files_or_dirs>
+yamec check --format=json --diagnostic-detail=agent --profile=restricted --revision=<hash> [--classpath=<cp>] <files_or_dirs>
+yamec context --format=json --hole=<id> --revision=<hash> --max-bytes=16000
+yamec context --format=json --proof-hole=<id> --revision=<hash> --max-bytes=16000
+yamec inspect --format=json --symbol=<id> --revision=<hash>
+yamec inspect --protocol=<id> --format=mermaid --revision=<hash>
+yamec obligations --format=json --revision=<hash> <files>
+yamec check-patch --format=json --policy=strict-gates --base-revision=<hash> --patch=<file>
+yamec certify-spec --format=json --symbol=<id> --revision=<hash>
+yamec build --target=valhalla|valhalla-compat|java25 --profile=restricted [--out=<dir>] [--classpath=<cp>] <files_or_dirs>
 ```
 
 全応答に`schema_version`, `compiler_version`, `source_revision`, `policy_digest`, `target_profile`を含む。revisionはソースと依存lockの内容digestから生成する。診断の再利用時はpolicy digestも一致させる。JSONはstdout、進捗はstderr。通常診断でstack traceや環境変数を漏らさない。
 
-- **ディレクトリ入力（`<files_or_dirs>`）**: `ngjc check`および`ngjc build`にディレクトリを指定した場合、配下の`*.ngj`ファイルを決定的なパス辞書順で再帰的に収集する。
-- **`--out=<dir>`**: `ngjc build`の`.class`出力先ディレクトリを指定する（既定: `build/classes`）。
+- **ディレクトリ入力（`<files_or_dirs>`）**: `yamec check`および`yamec build`にディレクトリを指定した場合、配下の`*.yame`ファイルを決定的なパス辞書順で再帰的に収集する。
+- **`--out=<dir>`**: `yamec build`の`.class`出力先ディレクトリを指定する（既定: `build/classes`）。
 - **`--classpath=<cp>`**: OSパス区切り文字で区切られたJARまたはクラスディレクトリを指定し、`@java_adapter`のJavaクラス・`public static`メソッド署名検証に使用する。
 - **`--target=valhalla|valhalla-compat|java25`**:
-  - `valhalla`（既定）: classfile major `72`（`NGJ_RUNTIME_CLASS_VERSION`指定時はその値）、minor `65535`、`ACC_IDENTITY`なしで出力する。`ngjc check`および`--target=valhalla`はJDK 28 EA + `--enable-preview`を要求し、非Valhalla環境では`TARGET-02`（exit 3）で明示的に失敗する。
+  - `valhalla`（既定）: classfile major `72`（`YAME_RUNTIME_CLASS_VERSION`指定時はその値）、minor `65535`、`ACC_IDENTITY`なしで出力する。`yamec check`および`--target=valhalla`はJDK 28 EA + `--enable-preview`を要求し、非Valhalla環境では`TARGET-02`（exit 3）で明示的に失敗する。
   - `valhalla-compat` / `java25`: classfile major `69`、minor `0`、`ACC_IDENTITY`（`0x0020`）付きで出力し、標準JDK 25上で`--enable-preview`なしにロード・実行可能とする（構造的`equals`/`hashCode`・sealed enum階層は維持）。`--version`・`--help`と同様、JDK 25環境での`TARGET-02`チェックをバイパスする。
 
 | exit | 意味 |
@@ -52,7 +52,7 @@ context/inspect/obligationsは正常な情報取得をexit 0とする。buildの
 
 ```json
 {
-  "schema_version": "ngj.diagnostics/2",
+  "schema_version": "yame.diagnostics/2",
   "compiler_version": "0.3.0-valhalla",
   "source_revision": "sha256:example",
   "policy_digest": "sha256:policy-example",
@@ -60,11 +60,11 @@ context/inspect/obligationsは正常な情報取得をexit 0とする。buildの
   "diagnostic_detail": "agent",
   "status": "invalid",
   "diagnostics": [{
-    "id": "NGJ-EFFECT-001",
+    "id": "YAME-EFFECT-001",
     "severity": "error",
     "certainty": "definite",
     "message": "DbWrite exceeds the declared effect bound",
-    "primary_span": {"file": "src/service.ngj", "start_byte": 120, "end_byte": 145},
+    "primary_span": {"file": "src/service.yame", "start_byte": 120, "end_byte": 145},
     "expr_snippet": "db.insert(row)",
     "symbol_id": "app.service.findUser",
     "expected": {"effects": ["DbRead"]},
@@ -95,7 +95,7 @@ Capture/Separation診断では`read`/`update`/`consume`/寿命境界の発生位
 
 ```json
 {
-  "schema_version": "ngj.context/2",
+  "schema_version": "yame.context/2",
   "compiler_version": "0.3.0-valhalla",
   "source_revision": "sha256:example",
   "policy_digest": "sha256:policy-example",
@@ -116,7 +116,7 @@ Capture/Separation診断では`read`/`update`/`consume`/寿命境界の発生位
 }
 ```
 
-`ngjc context --proof-hole=<id>`では、目標述語に含まれる型・関数シンボルから利用可能な`spec fn`および証明済み`lemma`の署名・前提・事後条件を同じbyte budget内で返す。
+`yamec context --proof-hole=<id>`では、目標述語に含まれる型・関数シンボルから利用可能な`spec fn`および証明済み`lemma`の署名・前提・事後条件を同じbyte budget内で返す。
 
 検索順は期待型・ローカルbindingからの型依存、利用可能なconstructor/関数、契約・補題、関連する使用例。tokenizer依存のtoken数ではなくbyte budgetを基準とし、token推定は任意metadataとする。循環参照はsymbol IDで打ち切る。省略を明記し、全文取得のIDを返す。
 
@@ -127,13 +127,13 @@ Capture/Separation診断では`read`/`update`/`consume`/寿命境界の発生位
 `check-patch`は適用前revisionを照合し、仮想workspaceで構文/型/Effect/Capture-Separation/篩型/契約を再検査する。元のworkspaceへの書込みは行わない。API差分には型、Effect上限、Capabilityモード（`read`/`update`/`consume`）、公開契約、許可adapterの変更を含める。
 
 `--policy=strict-gates`指定時は、以下の**Trust-First機械ゲート**をすべて満たさない限りexit 1でパッチを拒否する：
-- **`spec-drift`**: ホストが凍結した公開契約・`spec fn`/`spec predicate`・`protocol`定義のAST正規化ハッシュ改変を拒否（`NGJ-GATE-SPEC-DRIFT`）。
-- **`axiom-drift`**: 許可リスト外の`@trusted_pure` / `unsafe java_interop` / 新規外部公理追加を拒否（`NGJ-GATE-AXIOM-DRIFT`）。
-- **`forbidden-construct`**: `proof-required`ビルドでの`assume`・検証スキップ属性・無検査キャスト相当の混入を拒否（`NGJ-GATE-FORBIDDEN`）。
-- **`sibling-check`**: 変更パッチが依存関係グラフ上の呼び出し元・兄弟モジュールの型・証明を破壊していないことを検証（`NGJ-GATE-SIBLING`）。
-- **`obligation-monotonicity`**: `ngjc obligations`で集計する未解決穴・未証明義務が増加していないか、完了報告時に0であることを検証。
+- **`spec-drift`**: ホストが凍結した公開契約・`spec fn`/`spec predicate`・`protocol`定義のAST正規化ハッシュ改変を拒否（`YAME-GATE-SPEC-DRIFT`）。
+- **`axiom-drift`**: 許可リスト外の`@trusted_pure` / `unsafe java_interop` / 新規外部公理追加を拒否（`YAME-GATE-AXIOM-DRIFT`）。
+- **`forbidden-construct`**: `proof-required`ビルドでの`assume`・検証スキップ属性・無検査キャスト相当の混入を拒否（`YAME-GATE-FORBIDDEN`）。
+- **`sibling-check`**: 変更パッチが依存関係グラフ上の呼び出し元・兄弟モジュールの型・証明を破壊していないことを検証（`YAME-GATE-SIBLING`）。
+- **`obligation-monotonicity`**: `yamec obligations`で集計する未解決穴・未証明義務が増加していないか、完了報告時に0であることを検証。
 
-`ngjc certify-spec`は対象シンボルの検証品質をSurface A（SMT受理）/ Surface B（事前条件の非空虚性・凍結`spec`への`ensures`拘束）/ Surface C（`Post2Exe`による負例テスト拒否率・ミューテーション＋PBTによる強仕様/弱仕様証人生成）の三層JSONとして出力する。
+`yamec certify-spec`は対象シンボルの検証品質をSurface A（SMT受理）/ Surface B（事前条件の非空虚性・凍結`spec`への`ensures`拘束）/ Surface C（`Post2Exe`による負例テスト拒否率・ミューテーション＋PBTによる強仕様/弱仕様証人生成）の三層JSONとして出力する。
 
 変更関数だけでなく、依存する呼び出し元、再帰成分、derive、公開ABIを無効化する。cache keyにcompiler version、target、source、依存lock、policyを含める。診断の同一性はincremental/full checkで比較する。シンボルIDによる置換はテキスト位置ずれを減らすが、型検査を省略する理由にはしない。
 
@@ -145,11 +145,11 @@ Capture/Separation診断では`read`/`update`/`consume`/寿命境界の発生位
 
 ## 7. v0.3構文と診断境界
 
-[EBNF.md](EBNF.md)の正規構文だけをcontextの生成例に使用する。旧構文の混在は移行診断（`NGJ-MIGRATE-*`）で示す。Result伝播先のfunction/lambda/fork境界IDを保持し、for callback内の`?`および`return`は明示的に拒否する（`NGJ-PROP-002`）。関数の`return`漏れ（`NGJ-RETURN-001`）、非`Unit`式文による戻り値消失（`NGJ-TYPE-016`）、`Option`への`?`（`NGJ-PROP-001`）、constructorの括弧不足は原因に即した診断を返す。全関数の型・Effectは明示署名から取得する。
+[EBNF.md](EBNF.md)の正規構文だけをcontextの生成例に使用する。旧構文の混在は移行診断（`YAME-MIGRATE-*`）で示す。Result伝播先のfunction/lambda/fork境界IDを保持し、for callback内の`?`および`return`は明示的に拒否する（`YAME-PROP-002`）。関数の`return`漏れ（`YAME-RETURN-001`）、非`Unit`式文による戻り値消失（`YAME-TYPE-016`）、`Option`への`?`（`YAME-PROP-001`）、constructorの括弧不足は原因に即した診断を返す。全関数の型・Effectは明示署名から取得する。
 
 Step 2で追加された主要診断ID：
-- `NGJ-LEX-002`: 不正またはオーバーフローした浮動小数点リテラル（`Float` / `Double`）。
-- `NGJ-DERIVE-001`: 無効な`@derive`対象・引数、または`JsonCodec`における`String`以外の`Map<K, V>`キー型。
-- `NGJ-SCHEMA-001`: `@derive(JsonCodec)` / `@boundary_schema`におけるシリアライズ不可フィールドまたは循環参照。
-- `NGJ-TYPE-025`: `String` / `Map` / プリミティブ（`Int`, `Long`, `Bool`, `Float`, `Double`）レシーバ上の未知メソッド呼び出し。
+- `YAME-LEX-002`: 不正またはオーバーフローした浮動小数点リテラル（`Float` / `Double`）。
+- `YAME-DERIVE-001`: 無効な`@derive`対象・引数、または`JsonCodec`における`String`以外の`Map<K, V>`キー型。
+- `YAME-SCHEMA-001`: `@derive(JsonCodec)` / `@boundary_schema`におけるシリアライズ不可フィールドまたは循環参照。
+- `YAME-TYPE-025`: `String` / `Map` / プリミティブ（`Int`, `Long`, `Bool`, `Float`, `Double`）レシーバ上の未知メソッド呼び出し。
 

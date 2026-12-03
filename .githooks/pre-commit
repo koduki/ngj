@@ -7,7 +7,7 @@ cd "$repo_root"
 echo "[pre-commit] Checking staged boundary locks..."
 node .agents/skills/ship/scripts/check-staged-boundaries.mjs
 
-echo "[pre-commit] Running NGJ non-ignorable guards..."
+echo "[pre-commit] Running YAME non-ignorable guards..."
 node scripts/guards/run-all-guards.mjs --changed-only
 
 echo "[pre-commit] Running fast syntax checks..."

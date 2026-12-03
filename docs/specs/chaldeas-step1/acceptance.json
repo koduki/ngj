@@ -1,11 +1,11 @@
 {
   "slug": "chaldeas-step1",
-  "oracleFile": "compiler/src/test/java/ngj/oracle/ChaldeasStep1OracleTest.java",
+  "oracleFile": "compiler/src/test/java/yame/oracle/ChaldeasStep1OracleTest.java",
   "criteria": [
     {
       "id": "AC-1",
       "requirement": "INTEROP-01",
-      "description": "Parse and typecheck @java_adapter(\"fqcn.method\") [public] extern fn ...; declarations; reject missing/malformed @java_adapter with NGJ-INTEROP-001 and missing/mismatched Java class/method on --classpath with NGJ-INTEROP-003.",
+      "description": "Parse and typecheck @java_adapter(\"fqcn.method\") [public] extern fn ...; declarations; reject missing/malformed @java_adapter with YAME-INTEROP-001 and missing/mismatched Java class/method on --classpath with YAME-INTEROP-003.",
       "automated": true,
       "passed": true,
       "status": "PASSED (oracle 11/11, gradle 327/327)"
@@ -21,7 +21,7 @@
     {
       "id": "AC-3",
       "requirement": "INTEROP-EFFECT-01",
-      "description": "Enforce effects(...) on extern fn: reject empty effects() without @trusted_pure + --trusted-allowlist (NGJ-INTEROP-002 / NGJ-CAP-004), propagate extern effects to callers (NGJ-EFFECT-001), enforce IfcPcChecker privileged effects (NGJ-IFC-PC-001), and support dotted effect paths in effects(...).",
+      "description": "Enforce effects(...) on extern fn: reject empty effects() without @trusted_pure + --trusted-allowlist (YAME-INTEROP-002 / YAME-CAP-004), propagate extern effects to callers (YAME-EFFECT-001), enforce IfcPcChecker privileged effects (YAME-IFC-PC-001), and support dotted effect paths in effects(...).",
       "automated": true,
       "passed": true,
       "status": "PASSED (oracle 11/11, gradle 327/327)"
@@ -37,7 +37,7 @@
     {
       "id": "AC-5",
       "requirement": "CLI-01",
-      "description": "ngjc build supports --out=<dir>, --classpath=<cp>, and recursive *.ngj directory inputs (deterministic ordering); ngjc check supports recursive directory inputs.",
+      "description": "yamec build supports --out=<dir>, --classpath=<cp>, and recursive *.yame directory inputs (deterministic ordering); yamec check supports recursive directory inputs.",
       "automated": true,
       "passed": true,
       "status": "PASSED (oracle 11/11, gradle 327/327)"
@@ -45,7 +45,7 @@
     {
       "id": "AC-6",
       "requirement": "TARGET-01",
-      "description": "ngjc build --target=java25 and --target=valhalla-compat bypass checkValhallaJdk() without NGJ_SKIP_JDK_CHECK, emit major version 69, minor 0, ACC_IDENTITY (0x0020), preserve structural equals/hashCode and sealed enums, and execute cleanly on standard JDK 25; default --target=valhalla and ngjc check preserve TARGET-02 (exit 3 on non-Valhalla JDK).",
+      "description": "yamec build --target=java25 and --target=valhalla-compat bypass checkValhallaJdk() without YAME_SKIP_JDK_CHECK, emit major version 69, minor 0, ACC_IDENTITY (0x0020), preserve structural equals/hashCode and sealed enums, and execute cleanly on standard JDK 25; default --target=valhalla and yamec check preserve TARGET-02 (exit 3 on non-Valhalla JDK).",
       "automated": true,
       "passed": true,
       "status": "PASSED (oracle 11/11, gradle 327/327)"

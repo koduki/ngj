@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "project": {
-    "name": "NGJ",
+    "name": "YAME",
     "repository": "koduki/ngj",
     "defaultBranch": "main"
   },
@@ -58,7 +58,7 @@
     "requirePreImplRedCheck": true,
     "lockOracleDuringImplementation": true,
     "locations": {
-      "java": "compiler/src/test/java/ngj/oracle/<Name>OracleTest.java",
+      "java": "compiler/src/test/java/yame/oracle/<Name>OracleTest.java",
       "node": "tests/oracle/<slug>.oracle.test.cjs",
       "python": "tests/oracle/test_<slug>_oracle.py"
     }
@@ -129,7 +129,7 @@
     ],
     "oraclePatterns": [
       "(^|/)tests/oracle/",
-      "(^|/)compiler/src/test/java/ngj/oracle/",
+      "(^|/)compiler/src/test/java/yame/oracle/",
       "\\.oracle\\.test\\.cjs$",
       "OracleTest\\.java$",
       "_oracle\\.py$"
@@ -145,6 +145,6 @@
     "tests": [
       "node --test tests/*.test.cjs"
     ],
-    "gradle": "NGJ_BUILD_JDK_VERSION=25 ./gradlew test"
+    "gradle": "YAME_BUILD_JDK_VERSION=25 ./gradlew test"
   }
 }

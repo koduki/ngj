@@ -1,4 +1,4 @@
-# NGJ MVP Coverage Matrix
+# YAME MVP Coverage Matrix
 
 > Issue #2 tracking document
 > Status: v0.3 implementation tracking
@@ -15,11 +15,11 @@ their implementation status, and explicit exclusions.
 |---------|-------------|--------|-------|
 | `package` declaration | Yes | ✅ | Single module per file, v0.3 canonical syntax |
 | Explicit `import` | Yes | ✅ | Named imports only |
-| Wildcard import `*` | **No - Reject** | ✅ | Produces `NGJ-PARSE-001` |
+| Wildcard import `*` | **No - Reject** | ✅ | Produces `YAME-PARSE-001` |
 | `public` visibility | Yes | ✅ | Public vs module-private |
 | Multi-file name resolution | Yes | ✅ | Cross-module references via `NameResolver.resolveAll` |
 | Cross-module codegen | Yes | ✅ | Qualified `package.Symbol` resolution in typechecker & codegen |
-| Legacy `module`/`pub` | **No - Reject** | ✅ | Migration diagnostic `NGJ-MIGRATE-001`/`003` |
+| Legacy `module`/`pub` | **No - Reject** | ✅ | Migration diagnostic `YAME-MIGRATE-001`/`003` |
 
 ### Basic Types
 
@@ -27,8 +27,8 @@ their implementation status, and explicit exclusions.
 |------|-------------|--------|-------|
 | `Int` (i32) | Yes | ✅ | Overflow = fault |
 | `Long` (i64) | Yes | ✅ | Overflow = fault |
-| `Float` (f32) | Yes | ✅ | IEEE 754, 1-slot JVM `float`, `NGJ-LEX-002` on malformed literal |
-| `Double` (f64) | Yes | ✅ | IEEE 754, 2-slot JVM `double`, `NGJ-LEX-002` on malformed literal |
+| `Float` (f32) | Yes | ✅ | IEEE 754, 1-slot JVM `float`, `YAME-LEX-002` on malformed literal |
+| `Double` (f64) | Yes | ✅ | IEEE 754, 2-slot JVM `double`, `YAME-LEX-002` on malformed literal |
 | `Bool` | Yes | ✅ | `true`/`false` |
 | `String` | Yes | ✅ | Immutable UTF-8 (`StringRuntime`, `+` concat, `.toString()`, helpers) |
 | `Unit` | Yes | ✅ | Implicit for side-effect statements |
@@ -38,17 +38,17 @@ their implementation status, and explicit exclusions.
 | Feature | MVP Required | Status | Notes |
 |---------|-------------|--------|-------|
 | `record` (immutable struct) | Yes | ✅ | v0.3 syntax: `record Name(field: Type);` |
-| `enum` (closed sum type) | Yes | ✅ | Exhaustive match required (`NGJ-MATCH-001`) |
+| `enum` (closed sum type) | Yes | ✅ | Exhaustive match required (`YAME-MATCH-001`) |
 | Constructor call | Yes | ✅ | v0.3 syntax: `TypeName(value)` |
 | Field access | Yes | ✅ | `value.field` |
-| Legacy `data` keyword | **No - Reject** | ✅ | Migration diagnostic `NGJ-MIGRATE-005` |
+| Legacy `data` keyword | **No - Reject** | ✅ | Migration diagnostic `YAME-MIGRATE-005` |
 
 ### Functions and Expressions
 
 | Feature | MVP Required | Status | Notes |
 |---------|-------------|--------|-------|
 | Typed function declaration | Yes | ✅ | Explicit param/return types |
-| Mandatory `return` in functions | Yes | ✅ | `return <expr>;` required on all paths (`NGJ-RETURN-001`) |
+| Mandatory `return` in functions | Yes | ✅ | `return <expr>;` required on all paths (`YAME-RETURN-001`) |
 | `val` binding | Yes | ✅ | Immutable local variables |
 | `var` binding | Yes | ✅ | Mutable local variables |
 | Assignment statement | Yes | ✅ | `var = value;` |
@@ -60,7 +60,7 @@ their implementation status, and explicit exclusions.
 | Short-circuit logic | Yes | ✅ | `&&` `||` |
 | Exhaustive `match` | Yes | ✅ | v0.3 syntax: `match (value) { case Pattern => { ... } }` |
 | Mandatory semicolons | Yes | ✅ | Required after statements; not after expression-block tail |
-| Legacy `let` keyword | **No - Reject** | ✅ | Migration diagnostic `NGJ-MIGRATE-006` |
+| Legacy `let` keyword | **No - Reject** | ✅ | Migration diagnostic `YAME-MIGRATE-006` |
 
 ### Error Handling
 
@@ -71,8 +71,8 @@ their implementation status, and explicit exclusions.
 | `Ok(v)` / `Err(e)` | Yes | ✅ | Result constructors |
 | `Some(v)` / `None()` | Yes | ✅ | Option constructors, `None()` with parentheses |
 | Postfix `?` on Result | Yes | ✅ | Same-E propagation only |
-| Postfix `?` on Option | **No - Reject** | ✅ | v0.3 rejects, use `match` instead (`NGJ-PROP-001`) |
-| Different-E `?` | **No - Reject** | ✅ | Rejected (`NGJ-TYPE-019`), must use explicit conversion |
+| Postfix `?` on Option | **No - Reject** | ✅ | v0.3 rejects, use `match` instead (`YAME-PROP-001`) |
+| Different-E `?` | **No - Reject** | ✅ | Rejected (`YAME-TYPE-019`), must use explicit conversion |
 
 ### Type Inference
 
@@ -81,7 +81,7 @@ their implementation status, and explicit exclusions.
 | Local `val`/`var` inference | Yes | ✅ | From initializer |
 | Constructor expected type | Yes | ✅ | Type context flows down to holes and arguments |
 | Public signature explicit | Yes | ✅ | No inference for public API |
-| Unknown type as `Any` | **No - Reject** | ✅ | Must be error (`NGJ-NAME-001`) |
+| Unknown type as `Any` | **No - Reject** | ✅ | Must be error (`YAME-NAME-001`) |
 
 ### Partial Programs
 
@@ -97,8 +97,8 @@ their implementation status, and explicit exclusions.
 | Feature | MVP Required | Status | Notes |
 |---------|-------------|--------|-------|
 | Pure `effects()` | Yes | ✅ | v0.3 syntax, no external effects |
-| Named effects `effects(Effect1)` | Phase 2 (`CAP-02`) | ✅ | Effect subtyping enforced (`NGJ-EFFECT-001` when exceeded) |
-| Legacy `! {}` syntax | **No - Reject** | ✅ | Migration diagnostic `NGJ-MIGRATE-004` |
+| Named effects `effects(Effect1)` | Phase 2 (`CAP-02`) | ✅ | Effect subtyping enforced (`YAME-EFFECT-001` when exceeded) |
+| Legacy `! {}` syntax | **No - Reject** | ✅ | Migration diagnostic `YAME-MIGRATE-004` |
 
 ### Collections
 
@@ -116,8 +116,8 @@ their implementation status, and explicit exclusions.
 | `for (x <- list) { ... }` | Yes | ✅ | Iteration over `List<T>`, single generator |
 | `for (x <- list) yield { ... }` | Yes | ✅ | List comprehension producing `List<U>` |
 | `while (condition) { ... }` | Yes | ✅ | Loop with parenthesized condition |
-| `?` or `return` in `for` body | **No - Reject** | ✅ | Propagation boundary diagnostic `NGJ-PROP-002` |
-| Outer `var` capture in `for` | **No - Reject** | ✅ | Capture diagnostic `NGJ-CAPTURE-001` |
+| `?` or `return` in `for` body | **No - Reject** | ✅ | Propagation boundary diagnostic `YAME-PROP-002` |
+| Outer `var` capture in `for` | **No - Reject** | ✅ | Capture diagnostic `YAME-CAPTURE-001` |
 | `for-yield` over non-`?` `Result` | Yes | ✅ | Produces `List<Result<T,E>>`, not `Result<List<T>,E>` |
 
 ### Execution
@@ -134,26 +134,26 @@ their implementation status, and explicit exclusions.
 
 | Feature | MVP Required | Status | Notes |
 |---------|-------------|--------|-------|
-| `@java_adapter` / `extern fn` | Yes | ✅ | Static Java adapter boundary (`NGJ-INTEROP-001`/`002`/`003`), `null -> Option.None()`, `Result<T, AdapterError>` |
+| `@java_adapter` / `extern fn` | Yes | ✅ | Static Java adapter boundary (`YAME-INTEROP-001`/`002`/`003`), `null -> Option.None()`, `Result<T, AdapterError>` |
 | `@trusted_pure` + `--trusted-allowlist` | Yes | ✅ | Required for pure `effects()` `extern fn` declarations |
-| `@derive(JsonCodec)` / `@boundary_schema` | Yes | ✅ | Reflectionless `toJson()` / `fromJson()`, `enum` `$tag`, `Secret(****)` masking, `NGJ-DERIVE-001` / `NGJ-SCHEMA-001` |
+| `@derive(JsonCodec)` / `@boundary_schema` | Yes | ✅ | Reflectionless `toJson()` / `fromJson()`, `enum` `$tag`, `Secret(****)` masking, `YAME-DERIVE-001` / `YAME-SCHEMA-001` |
 | Java `record`-style accessors | Yes | ✅ | `public T fieldName()` emitted on `record`, `data`, and `enum` variants |
 
 ## CLI & Build Integration Coverage
 
 | Command / Plugin | MVP Required | Status | Notes |
 |---------|-------------|--------|-------|
-| `ngjc check` | Yes | ✅ | Validate source (files or recursive directory walk) |
-| `ngjc context` | Yes | ✅ | Hole context retrieval |
-| `ngjc inspect` | Yes | ✅ | Symbol information |
-| `ngjc build` | Yes | ✅ | Generate class files |
+| `yamec check` | Yes | ✅ | Validate source (files or recursive directory walk) |
+| `yamec context` | Yes | ✅ | Hole context retrieval |
+| `yamec inspect` | Yes | ✅ | Symbol information |
+| `yamec build` | Yes | ✅ | Generate class files |
 | `--format=json` | Yes | ✅ | Machine-readable output |
 | `--revision=<hash>` | Yes | ✅ | Source digest validation |
 | `--out=<dir>` | Yes | ✅ | Output directory for generated `.class` files (default: `build/classes`) |
 | `--classpath=<cp>` | Yes | ✅ | Classpath entries for `@java_adapter` Java signature verification |
 | `--target=java25` / `valhalla-compat` / `valhalla` | Yes | ✅ | `java25`/`valhalla-compat` emit major `69` w/ `ACC_IDENTITY`; `valhalla` emits major `72` preview |
-| Recursive directory input | Yes | ✅ | Deterministic sorted `*.ngj` discovery for `check`/`build` |
-| `dev.ngj` Gradle plugin & `mavenLocal()` | Yes | ✅ | `NgjExtension` (`target = "valhalla"`), `ngjCheck`, `compileNgj`, `ngj-compiler` + `ngj-runtime` |
+| Recursive directory input | Yes | ✅ | Deterministic sorted `*.yame` discovery for `check`/`build` |
+| `dev.yame` Gradle plugin & `mavenLocal()` | Yes | ✅ | `YameExtension` (`target = "valhalla"`), `yameCheck`, `compileYame`, `yame-compiler` + `yame-runtime` |
 
 ### Exit Codes
 
@@ -169,7 +169,7 @@ their implementation status, and explicit exclusions.
 
 | Phase | Feature ID | Feature | Status | Notes |
 |-------|------------|---------|--------|-------|
-| Phase 2 | `CAP-02` | Capability tracking (`caps(...)`, `read`/`update`/`consume`, effect subtyping) | ✅ | Implemented in compiler; `NGJ-EFFECT-001` on effect exceedance |
+| Phase 2 | `CAP-02` | Capability tracking (`caps(...)`, `read`/`update`/`consume`, effect subtyping) | ✅ | Implemented in compiler; `YAME-EFFECT-001` on effect exceedance |
 | Phase 2 | `SEP-01` | Separation / ownership & region/borrow checking (`build`/freeze, `Bytes`/`Slice`/`Arena`) | ✅ | Implemented in compiler |
 | Phase 2 | `REF-01` | First-class refinement types (`{v: T where expr}`, `Int[lo..hi]`) | ✅ | Implemented in compiler |
 | Phase 2 | `DIAG-01` | Structured diagnostics & agent protocol (`--format=json`, UTF-8 byte spans) | ✅ | Implemented in compiler & CLI |
@@ -178,7 +178,7 @@ their implementation status, and explicit exclusions.
 | Phase 3 | `BUDGET-01` | `resource` declarations & `Budget<K>` tracking | ✅ | Implemented in compiler |
 | Phase 3 | `IFC-03` | Information flow control (`Secret`, `Untrusted`, `Declassify`, PC-guard) | ✅ | Implemented in compiler |
 | Phase 4 | `PROOF-01` | Contracts & proofs (`spec fn`, `spec predicate`, `requires`/`ensures`, `proof`/`invariant`/`lemma`) | ✅ | Implemented in compiler |
-| Phase 4 | `CERT-01` | Spec certification (`ngjc certify-spec`, `Post2Exe`) | ✅ | Implemented in compiler & CLI |
+| Phase 4 | `CERT-01` | Spec certification (`yamec certify-spec`, `Post2Exe`) | ✅ | Implemented in compiler & CLI |
 
 > **Runtime Note:** JDK 28 EA Valhalla `--enable-preview` execution & Docker runtime checks are verified in CI (host JDK 25 unit tests do not execute JDK 28 EA preview bytecode).
 
@@ -221,9 +221,9 @@ The following features remain excluded and must be rejected with
 - [ ] Add `--enable-preview` to compile and runtime flags for `ACC_VALUE` classfile bits (verified in CI)
 - [x] Implement structural `equals`/`hashCode` for `record` and `enum` variants
 - [x] Implement sealed hierarchy for enum variants
-- [x] Enforce no-`null` rule (`NGJ-TYPE-020`)
+- [x] Enforce no-`null` rule (`YAME-TYPE-020`)
 - [x] Implement value-based `==` comparison semantics (`Objects.equals` for composite value types)
-- [x] Enhance match exhaustiveness diagnostics (include missing variant names in `NGJ-MATCH-001`)
+- [x] Enhance match exhaustiveness diagnostics (include missing variant names in `YAME-MATCH-001`)
 - [x] Verify `Int`/`Long`/`Bool` behave as value types
 - [ ] Add `identity class` syntax support (staged feature)
 - [x] Add Java interop tests for null → Option conversion (`@java_adapter` / `extern fn`)
@@ -251,7 +251,7 @@ Required compiler changes:
 - [x] Parse payload-carrying enum variants
 - [x] Generate sealed hierarchy (interface + variant classes)
 - [x] Support nested/destructuring patterns in `match`
-- [x] Implement exhaustiveness checking with precise diagnostics (`NGJ-MATCH-001`)
+- [x] Implement exhaustiveness checking with precise diagnostics (`YAME-MATCH-001`)
 - [x] Support built-in generic enums (`Option<T>`, `Result<T, E>`)
 - [x] Ensure `?` operator works with `Result<T, E>`
 
@@ -265,7 +265,7 @@ JEP 401 is a preview feature. If semantics change before final:
 ### Fallback Strategy
 
 If Valhalla features are unavailable or unstable:
-- `valhalla-compat` profile: emit identity classes with value semantics enforced at NGJ level
+- `valhalla-compat` profile: emit identity classes with value semantics enforced at YAME level
 - Language semantics remain identical
 - JVM optimizations (flattening, scalarization) are lost
 - This is a temporary fallback, not a permanent alternative
@@ -279,8 +279,8 @@ Each feature must have:
 3. **Execution tests** (where applicable): Runtime behavior verification
 
 Test fixtures are located in:
-- `compiler/src/test/resources/fixtures/positive/` - Valid NGJ source files
-- `compiler/src/test/resources/fixtures/negative/` - Invalid NGJ source files (with expected diagnostics)
+- `compiler/src/test/resources/fixtures/positive/` - Valid YAME source files
+- `compiler/src/test/resources/fixtures/negative/` - Invalid YAME source files (with expected diagnostics)
 
 ## Status Legend
 
