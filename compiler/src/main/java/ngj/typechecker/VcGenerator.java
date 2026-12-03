@@ -1185,6 +1185,18 @@ public final class VcGenerator {
                     default -> null;
                 };
             }
+            if ("List".equals(objId.name())) {
+                if ("filter".equals(method) || "append".equals(method)
+                    || "concat".equals(method) || "reverse".equals(method)) {
+                    TypeExpr listArg = !call.args().isEmpty()
+                        ? resolveAliasType(inferExprType(call.args().get(0), varTypes, ssaEnv))
+                        : null;
+                    if (listArg instanceof GenericTypeExpr g && "List".equals(g.name())) {
+                        return g;
+                    }
+                    return new GenericTypeExpr("List", List.of(new SimpleTypeExpr("_", call.span())), call.span());
+                }
+            }
             if (typeDecls.get(objId.name()) instanceof EnumDecl) {
                 return new SimpleTypeExpr(objId.name(), call.span());
             }
@@ -1229,6 +1241,7 @@ public final class VcGenerator {
                 case "length" -> new SimpleTypeExpr("Int", call.span());
                 case "isEmpty", "contains" -> new SimpleTypeExpr("Bool", call.span());
                 case "get", "head" -> new GenericTypeExpr("Option", List.of(elemType), call.span());
+                case "append", "concat", "reverse", "filter" -> new GenericTypeExpr("List", List.of(elemType), call.span());
                 default -> null;
             };
         }

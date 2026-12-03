@@ -344,50 +344,41 @@ val withZero: List<Int> = Cons(0, nums)   // [0, 1, 2, 3]
 
 ### 5.2 Standard Operations
 
-```
-// Head: first element (may be absent)
-fn head<T>(list: List<T>) -> Option<T> effects() { ... }
+`List<T>` operations are backed by `ngj.runtime.ListRuntime` (null-rejecting, returning unmodifiable lists without mutating inputs).
 
-// Tail: all but first (may be empty)
-fn tail<T>(list: List<T>) -> List<T> effects() { ... }
+```scala
+// Receiver methods (pure; all return new values without mutating xs)
+xs.length() -> Int
+xs.isEmpty() -> Bool
+xs.head() -> Option<T>
+xs.get(index: Int) -> Option<T>
+xs.contains(elem: T) -> Bool
+xs.append(elem: T) -> List<T>           // append single element to end
+xs.concat(other: List<T>) -> List<T>    // concatenate two lists
+xs.reverse() -> List<T>                 // reverse element order
+xs.filter(pred: (T) -> Bool) -> List<T> // keep elements matching pure predicate
 
-// Length
-fn length<T>(list: List<T>) -> Int effects() { ... }
-
-// IsEmpty
-fn isEmpty<T>(list: List<T>) -> Bool effects() { ... }
-
-// Get by index (may be absent)
-fn get<T>(list: List<T>, index: Int) -> Option<T> effects() { ... }
-
-// Map: transform each element
-fn map<T, U>(list: List<T>, f: (T) -> U) -> List<U> effects() { ... }
-
-// Filter: keep elements matching predicate
-fn filter<T>(list: List<T>, p: (T) -> Bool) -> List<T> effects() { ... }
-
-// FoldLeft: reduce from left
-fn foldLeft<T, U>(list: List<T>, init: U, f: (U, T) -> U) -> U effects() { ... }
-
-// Append
-fn append<T>(a: List<T>, b: List<T>) -> List<T> effects() { ... }
-
-// Reverse
-fn reverse<T>(list: List<T>) -> List<T> effects() { ... }
-
-// Contains (requires Eq)
-fn contains<T>(list: List<T>, elem: T) -> Bool effects() { ... }
+// Static helpers
+List.map(xs: List<T>, f: (T) -> U) -> List<U>
+List.filter(xs: List<T>, pred: (T) -> Bool) -> List<T>
+List.append(xs: List<T>, elem: T) -> List<T>
+List.concat(a: List<T>, b: List<T>) -> List<T>
+List.reverse(xs: List<T>) -> List<T>
 ```
 
 ### 5.3 Value Semantics
 
-```
-val a: List<Int> = listOf(1, 2, 3)
-val b: List<Int> = listOf(1, 2, 3)
+```scala
+val a: List<Int> = listOf(1, 2, 3);
+val b: List<Int> = listOf(1, 2, 3);
 
 a == b  // true (structural equality)
 
-val c = Cons(0, a)  // a is unchanged
+val c = Cons(0, a);        // [0, 1, 2, 3]; a is unchanged
+val d = a.append(4);       // [1, 2, 3, 4]; a is unchanged
+val e = a.concat(listOf(4, 5)); // [1, 2, 3, 4, 5]
+val f = a.reverse();       // [3, 2, 1]
+val g = List.filter(a, (x: Int) => { x % 2 == 1 }); // [1, 3]
 a == listOf(1, 2, 3)  // still true
 ```
 

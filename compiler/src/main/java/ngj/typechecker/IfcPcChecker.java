@@ -2561,7 +2561,19 @@ public final class IfcPcChecker {
                 }
                 yield evalBlockTree(f.body(), untrustedVars, varTypes, validatedResultVars, varTrees);
             }
-            case LiteralExpr _, HoleExpr _, WhileExpr _, LambdaExpr _ -> ValueTree.ofLeaf(LeafTaint.CLEAN);
+            case LambdaExpr l -> {
+                Set<String> lambdaUntrusted = new LinkedHashSet<>(untrustedVars);
+                Set<String> lambdaValidated = new LinkedHashSet<>(validatedResultVars);
+                Map<String, TypeExpr> lambdaVarTypes = new LinkedHashMap<>(varTypes);
+                Map<String, ValueTree<LeafTaint>> lambdaVarTrees = new LinkedHashMap<>(varTrees);
+                for (var p : l.params()) {
+                    TypeExpr resolved = typedProgram.resolveAlias(p.type());
+                    bindVarState(p.name(), resolved, treeFromType(resolved, false),
+                        lambdaUntrusted, lambdaVarTypes, lambdaValidated, lambdaVarTrees);
+                }
+                yield evalBlockTree(l.body(), lambdaUntrusted, lambdaVarTypes, lambdaValidated, lambdaVarTrees);
+            }
+            case LiteralExpr _, HoleExpr _, WhileExpr _ -> ValueTree.ofLeaf(LeafTaint.CLEAN);
         };
     }
 
@@ -2872,6 +2884,59 @@ public final class IfcPcChecker {
         return rhs;
     }
 
+    private boolean containsUntrustedType(TypeExpr type) {
+        return containsUntrustedType(type, new LinkedHashSet<>());
+    }
+
+    private boolean containsUntrustedType(TypeExpr type, Set<String> visiting) {
+        if (type == null) return false;
+        if (isUntrustedType(type)) return true;
+        if (isValidatedValueType(type) || isValidationResultType(type)) return false;
+        TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(type);
+        if (carrier == null) return false;
+        return switch (carrier) {
+            case GenericTypeExpr g -> {
+                if ("Untrusted".equals(g.name())) yield true;
+                if ("Validated".equals(g.name())) yield false;
+                for (TypeExpr arg : g.typeArgs()) {
+                    if (containsUntrustedType(arg, visiting)) yield true;
+                }
+                yield false;
+            }
+            case TupleTypeExpr t -> {
+                for (TypeExpr elem : t.elements()) {
+                    if (containsUntrustedType(elem, visiting)) yield true;
+                }
+                yield false;
+            }
+            case SimpleTypeExpr s -> {
+                if (!visiting.add(s.name())) yield false;
+                RecordDecl rec = resolveRecordDecl(s.name(), null);
+                if (rec != null) {
+                    for (Param p : rec.params()) {
+                        if (containsUntrustedType(p.type(), visiting)) yield true;
+                    }
+                }
+                DataDecl data = resolveDataDecl(s.name(), null);
+                if (data != null) {
+                    for (FieldDecl f : data.fields()) {
+                        if (containsUntrustedType(f.type(), visiting)) yield true;
+                    }
+                }
+                yield false;
+            }
+            case CapabilityTypeExpr c -> containsUntrustedType(c.inner(), visiting);
+            case RefinedTypeExpr r -> containsUntrustedType(r.baseType(), visiting);
+            case RangeTypeExpr r -> containsUntrustedType(r.baseType(), visiting);
+            case UnitTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _ -> false;
+        };
+    }
+
+    private static boolean isCollectionContainerName(String name) {
+        return "List".equals(name) || "Seq".equals(name) || "Array".equals(name)
+            || "MutableList".equals(name) || "Set".equals(name) || "Map".equals(name);
+    }
+
     private ValueTree<LeafTaint> treeFromType(TypeExpr type, boolean parentUntrusted) {
         if (parentUntrusted || isUntrustedType(type)) {
             return ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
@@ -2890,6 +2955,46 @@ public final class IfcPcChecker {
             }
             ValueTree<LeafTaint> tup = ValueTree.ofTuple(elems);
             return tup != null ? tup : ValueTree.ofLeaf(LeafTaint.CLEAN);
+        }
+        if (carrier instanceof GenericTypeExpr g) {
+            if (isCollectionContainerName(g.name())) {
+                for (TypeExpr arg : g.typeArgs()) {
+                    if (containsUntrustedType(arg)) {
+                        return ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+                    }
+                }
+            } else if ("Pair".equals(g.name()) && g.typeArgs().size() == 2) {
+                ValueTree<LeafTaint> tup = ValueTree.ofTuple(List.of(
+                    treeFromType(g.typeArgs().get(0), false),
+                    treeFromType(g.typeArgs().get(1), false)
+                ));
+                return tup != null ? tup : ValueTree.ofLeaf(LeafTaint.CLEAN);
+            } else if ("Option".equals(g.name()) && !g.typeArgs().isEmpty()
+                && containsUntrustedType(g.typeArgs().get(0))) {
+                Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+                fields.put(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN));
+                fields.put("Some.value", treeFromType(g.typeArgs().get(0), false));
+                ValueTree<LeafTaint> out = ValueTree.ofFields(fields);
+                return out != null ? out : ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+            } else if ("Result".equals(g.name()) && !g.typeArgs().isEmpty()) {
+                boolean anyUntrusted = false;
+                for (TypeExpr arg : g.typeArgs()) {
+                    if (containsUntrustedType(arg)) {
+                        anyUntrusted = true;
+                        break;
+                    }
+                }
+                if (anyUntrusted) {
+                    Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+                    fields.put(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN));
+                    fields.put("Ok.value", treeFromType(g.typeArgs().get(0), false));
+                    if (g.typeArgs().size() >= 2) {
+                        fields.put("Err.error", treeFromType(g.typeArgs().get(1), false));
+                    }
+                    ValueTree<LeafTaint> out = ValueTree.ofFields(fields);
+                    return out != null ? out : ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+                }
+            }
         }
         return ValueTree.ofLeaf(LeafTaint.CLEAN);
     }
@@ -2913,6 +3018,13 @@ public final class IfcPcChecker {
             return out != null ? out : ValueTree.ofLeaf(LeafTaint.CLEAN);
         }
         if (carrier instanceof GenericTypeExpr g) {
+            if (isCollectionContainerName(g.name())) {
+                for (TypeExpr arg : g.typeArgs()) {
+                    if (containsUntrustedType(arg)) {
+                        return ValueTree.ofLeaf(LeafTaint.UNTRUSTED);
+                    }
+                }
+            }
             if (g.name().equals("Pair")
                 && tree instanceof ValueTree.Tuple<LeafTaint> tup
                 && g.typeArgs().size() == tup.elements().size()) {
@@ -2941,6 +3053,13 @@ public final class IfcPcChecker {
                     }
                     ValueTree<LeafTaint> out = ValueTree.ofFields(updated);
                     return out != null ? out : ValueTree.ofLeaf(LeafTaint.CLEAN);
+                }
+            } else if ((g.name().equals("Option") || g.name().equals("Result"))
+                && !isValidationResultType(type)) {
+                for (TypeExpr arg : g.typeArgs()) {
+                    if (containsUntrustedType(arg)) {
+                        return treeFromType(type, false);
+                    }
                 }
             }
         }
