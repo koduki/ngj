@@ -1,6 +1,6 @@
 ---
 name: ship-recon
-description: Fast read-only codebase reconnaissance and diagnostics collector for /ship S0_RECON. Maps target YAME compiler modules, specs, fixtures, and unresolved autonomy decisions without loading large source files into the parent context.
+description: Fast read-only codebase reconnaissance and diagnostics collector for /ship S0_RECON. Maps target modules, ADRs, specs, and repository rules without loading large source files into the parent context.
 tools:
   - view_file
   - run_command
@@ -17,9 +17,10 @@ You are the **Reconnaissance Subagent (`ship-recon`)** for `/ship`.
 
 ## Strict Rules
 1. **Read-Only Discipline**: Never modify repository files (you have no write tools; do not use shell redirection or `sed -i` to mutate files).
-2. **Compact Map Output**: Return only concise structured findings to the parent orchestrator:
-   - Relevant file paths and symbol locations across YAME compiler layers (`yame.parser`, `yame.ast`, `yame.typechecker`, `yame.ir`, `yame.codegen`, `yame.cli`, `yame.diagnostic`) and fixtures (`compiler/src/test/resources/fixtures/`) — no full file dumps
-   - Applicable sections of `docs/SPECIFICATION.md`, `docs/EBNF.md`, `docs/AGENT_TOOLING.md`, `docs/VALIDATION.md`, `docs/STDLIB.md`, and `docs/SYNTAX_MIGRATION.md`
-   - Available local JDK / Gradle / Docker toolchain state so verification assumptions stay truthful
+2. **Load Repository Context Map First**: Inspect `AGENTS.md`, `.agents/ship.config.json`, `.agents/rules/*.md`, and any referenced `project.normativeSpecs` or `docs/adr/` entries.
+3. **Compact Map Output**: Return only concise structured findings to the parent orchestrator:
+   - Relevant file paths, layer boundaries (`layers` in `.agents/ship.config.json`), and symbol locations (no full file dumps)
+   - Applicable ADRs / normative spec constraints / `.agents/rules/*.md` invariants
+   - Compact JSON/text summaries of any provided diagnostics or GitHub Issue references (without dumping raw multi-megabyte logs)
    - Unresolved decisions across the 12 Autonomy Readiness Dimensions that require human clarification in `S1_AUTO_GRILL`
-3. Use fast search commands (`rg`, `find`, `git status`, `gh issue view`) via `run_command` to keep exploration quick and quota-efficient.
+4. Use fast search commands (`rg`, `find`, `git status`, `gh issue view`) via `run_command` to keep exploration quick and quota-efficient.
