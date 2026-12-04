@@ -1212,4 +1212,51 @@ class UntrustedValidatedRegressionTest {
             "Standalone IfcPcChecker.checkAll(units) must detect YAME-IFC-PC-001 on shadowed ValidationError.flag: " + ifc.getDiagnostics()
         );
     }
+
+    @Test
+    void recursiveTypesCrossingValidatedTerminateWithoutStackOverflow() throws Exception {
+        Path cleanFile = tempDir.resolve("RecursiveValidatedClean.yame");
+        Files.writeString(cleanFile, """
+            package demo.recval;
+
+            public record Node(next: Option<Validated<Node>>);
+            public record ResultNode(next: Option<Result<Validated<ResultNode>, ValidationError>>);
+            public enum RecEnum {
+                Step(next: Validated<RecEnum>),
+                End()
+            }
+
+            public fn run(n: Node, rn: ResultNode, re: RecEnum) -> Int effects() {
+                return 1;
+            }
+            """, StandardCharsets.UTF_8);
+
+        CliResult cleanRes = runCheck(cleanFile);
+        assertEquals(ExitCode.SUCCESS, cleanRes.exitCode,
+            "Recursive types crossing Validated/Result<Validated> must pass check without StackOverflowError: " + cleanRes.stdout + "\n" + cleanRes.stderr);
+
+        Path taintedFile = tempDir.resolve("RecursiveValidatedTainted.yame");
+        Files.writeString(taintedFile, """
+            package demo.recvaltainted;
+
+            public record TaintedNode(flag: Untrusted<Bool>, next: Option<Validated<TaintedNode>>);
+
+            public fn pay() -> Int effects(PaymentWrite) { return 1; }
+
+            public fn bad(v: Validated<TaintedNode>) -> Int effects(PaymentWrite) {
+                if (v.value.flag.raw) {
+                    return pay();
+                } else {
+                    return 0;
+                }
+            }
+            """, StandardCharsets.UTF_8);
+
+        CliResult taintedRes = runCheck(taintedFile);
+        assertEquals(ExitCode.INVALID, taintedRes.exitCode,
+            "Recursive tainted record inside Validated must still emit YAME-IFC-PC-001 without StackOverflowError: " + taintedRes.stdout);
+        assertTrue(taintedRes.stdout.contains("YAME-IFC-PC-001"),
+            "Expected YAME-IFC-PC-001 for Validated<TaintedNode>, got: " + taintedRes.stdout);
+    }
 }
+

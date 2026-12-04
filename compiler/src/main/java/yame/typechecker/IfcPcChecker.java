@@ -2253,31 +2253,39 @@ public final class IfcPcChecker {
     }
 
     private boolean isValidatedValueType(TypeExpr type) {
+        return isValidatedValueType(type, new LinkedHashSet<>());
+    }
+
+    private boolean isValidatedValueType(TypeExpr type, Set<String> visiting) {
         TypeExpr resolved = typedProgram.resolveAlias(type);
         if (resolved == null) return false;
         return switch (resolved) {
             case GenericTypeExpr g -> g.name().equals("Validated")
                 && typedProgram.resolveTypeTarget(g) == null
-                && g.typeArgs().stream().noneMatch(this::containsUntrustedType);
+                && g.typeArgs().stream().noneMatch(arg -> containsUntrustedType(arg, visiting));
             case SimpleTypeExpr s -> s.name().equals("Validated")
                 && typedProgram.resolveTypeTarget(s) == null;
-            case CapabilityTypeExpr c -> isValidatedValueType(c.inner());
-            case RefinedTypeExpr r -> isValidatedValueType(r.baseType());
-            case RangeTypeExpr r -> isValidatedValueType(r.baseType());
+            case CapabilityTypeExpr c -> isValidatedValueType(c.inner(), visiting);
+            case RefinedTypeExpr r -> isValidatedValueType(r.baseType(), visiting);
+            case RangeTypeExpr r -> isValidatedValueType(r.baseType(), visiting);
             case UnitTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> false;
         };
     }
 
     private boolean isValidationResultType(TypeExpr type) {
+        return isValidationResultType(type, new LinkedHashSet<>());
+    }
+
+    private boolean isValidationResultType(TypeExpr type, Set<String> visiting) {
         TypeExpr resolved = typedProgram.resolveAlias(type);
         if (resolved == null) return false;
         return switch (resolved) {
             case GenericTypeExpr g -> g.name().equals("Result")
                 && !g.typeArgs().isEmpty()
-                && isValidatedValueType(g.typeArgs().get(0));
-            case CapabilityTypeExpr c -> isValidationResultType(c.inner());
-            case RefinedTypeExpr r -> isValidationResultType(r.baseType());
-            case RangeTypeExpr r -> isValidationResultType(r.baseType());
+                && isValidatedValueType(g.typeArgs().get(0), visiting);
+            case CapabilityTypeExpr c -> isValidationResultType(c.inner(), visiting);
+            case RefinedTypeExpr r -> isValidationResultType(r.baseType(), visiting);
+            case RangeTypeExpr r -> isValidationResultType(r.baseType(), visiting);
             case SimpleTypeExpr _, UnitTypeExpr _, CaptureSetTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> false;
         };
     }
@@ -3148,7 +3156,7 @@ public final class IfcPcChecker {
     private boolean containsUntrustedType(TypeExpr type, Set<String> visiting) {
         if (type == null) return false;
         if (isUntrustedType(type)) return true;
-        if (isValidatedValueType(type) || isValidationResultType(type)) return false;
+        if (isValidatedValueType(type, visiting) || isValidationResultType(type, visiting)) return false;
         TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(type);
         if (carrier == null) return false;
         return switch (carrier) {
