@@ -8,13 +8,13 @@
 - Agent CLI & structured diagnostic protocol: `docs/AGENT_TOOLING.md`
 - Conformance matrix & validation plan: `docs/VALIDATION.md`, `docs/MVP_COVERAGE.md`
 - Compiler implementation & tests: `compiler/src/main/java/yame/` (`parser`, `ast`, `typechecker`, `ir`, `codegen`, `cli`, `diagnostic`), `compiler/src/test/java/yame/`, `compiler/src/test/resources/fixtures/`
-- End-to-end autonomous workflow (`/ship`): `.agents/skills/ship/SKILL.md` (configured by `.agents/ship.config.json`; resume escalated runs via `state.mjs resume`)
-- Tiered custom subagents (`.agents/agents/*.md`, validated by `custom-subagent-frontmatter` guard): `ship-recon` (`flash`), `ship-architect` (`pro`), `oracle-test-author` (`pro`), `ship-implementer` (`standard`: `flash` / `complex`: `inherit`), `ship-verifier` (`flash`), `ship-reviewer` (`pro`)
-- Non-ignorable deterministic guards & staged boundary lock: `scripts/guards/run-all-guards.mjs`, `.agents/skills/ship/scripts/check-staged-boundaries.mjs` (wired in `.githooks/pre-commit`)
+- End-to-end autonomous workflow (`/ship`): `.agents/skills/ship/SKILL.md` (Core locked by `.agents/karakuri.lock.json` from `koduki/karakuri-harness`; configured by `.agents/ship.config.json`)
+- Tiered custom subagents (`.agents/agents/*.md`, composed from Core + `.agents/agent-overlays/*.md`): `ship-recon` (`flash`), `ship-architect` (`pro`), `oracle-test-author` (`pro`), `ship-implementer` (`standard`: `flash` / `complex`: `inherit`), `ship-verifier` (`flash`), `ship-reviewer` (`pro`)
+- Non-ignorable deterministic guards & staged boundary lock: `scripts/guards/run-all-guards.mjs` (`repo-guards.mjs` plugin), `.agents/skills/ship/scripts/check-staged-boundaries.mjs` (wired in `.githooks/pre-commit`)
 
 ## 2. Hard Boundaries (AI Must Never Modify Without Explicit Human Approval in S2)
 - Secret/signing files (NEVER unlockable): `.env*`, `*.keystore`, `*.jks`, `*.p12`
-- CI/CD & harness controls: `.github/workflows/**`, `scripts/guards/**`, `.agents/hooks.json`, `.agents/ship.config.json`, `.agents/agents/**`
+- CI/CD & Karakuri harness controls: `.github/workflows/**`, `.githooks/**`, `scripts/guards/**`, `.agents/hooks.json`, `.agents/ship.config.json`, `.agents/karakuri.lock.json`, `.agents/agents/**`, `.agents/agent-overlays/**`, `.agents/skills/ship/**`
 - Toolchain, container & legal supply chain: `gradle/wrapper/gradle-wrapper.properties`, `Dockerfile`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `LICENSES/**`
 - Approved specifications & feature contracts (locked automatically after `/ship` S2 approval): `docs/SPECIFICATION.md`, `docs/EBNF.md`, `docs/AGENT_TOOLING.md`, `docs/VALIDATION.md`, `docs/adr/**`, `docs/specs/**/spec.md`
 - Clean-room spec-derived oracle tests (authored in separate agent process during `S3a_ORACLE_TEST_GEN`, hard-locked during implementation): `tests/oracle/**`, `compiler/src/test/java/yame/oracle/**`, `*.oracle.test.cjs`, `*OracleTest.java`, `*_oracle.py`

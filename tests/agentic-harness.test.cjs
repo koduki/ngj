@@ -19,7 +19,7 @@ test('ship.config.json defines cloud-first Remote Agents, 1-gate, one-by-one gri
   const { loadShipConfig } = await import('../.agents/skills/ship/scripts/state.mjs');
   const cfg = loadShipConfig(REPO_ROOT);
   assert.equal(cfg.project.name, 'YAME');
-  assert.equal(cfg.project.repository, 'koduki/ngj');
+  assert.equal(cfg.project.repository, 'koduki/yame');
   assert.equal(cfg.execution.primaryEnvironment, 'remote-agent');
   assert.equal(cfg.execution.subagentWorkspaceMode, 'inherit');
   assert.deepEqual(cfg.execution.agents, {
@@ -779,7 +779,7 @@ test('Codex review parser and wait-pr-gates handle state markers, running grace,
   const prCommentCalls = [];
   const logs = [];
   const report = await gates.pollPr(17, {
-    repo: 'koduki/ngj',
+    repo: 'koduki/yame',
     pollSeconds: 100,
     heartbeatSeconds: 100,
     autoMentionAfterSec: 90,
@@ -803,7 +803,7 @@ test('Codex review parser and wait-pr-gates handle state markers, running grace,
           ? `No major issues found.\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${headSha}","status":"completed","has_any_findings":false,"has_unresolved_findings":false}} -->`
           : `Codex is reviewing...\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${headSha}","status":"running","has_any_findings":null,"has_unresolved_findings":null}} -->`;
         return JSON.stringify({
-          url: 'https://github.com/koduki/ngj/pull/17',
+          url: 'https://github.com/koduki/yame/pull/17',
           headRefOid: headSha,
           commits: [{ oid: headSha, committedDate: new Date(t0 - 10_000).toISOString() }],
           statusCheckRollup: [{ name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS' }],
@@ -953,6 +953,64 @@ test('Guards 10 & 11 block non-exhaustive AST switches with default and duplicat
     const ids = new Set(report.violations.map((v) => v.ruleId));
     assert.ok(ids.has('no-non-exhaustive-ast-switch'), `Expected Guard 10 violation, got: ${Array.from(ids).join(', ')}`);
     assert.ok(ids.has('no-duplicate-type-alias-resolver'), `Expected Guard 11 violation, got: ${Array.from(ids).join(', ')}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('karakuri.lock.json locks Core and agent-overlays at v0.2.0 and flags tampering via karakuri-core-integrity', async () => {
+  const crypto = require('node:crypto');
+  const { runGuards } = await import('../scripts/guards/run-all-guards.mjs');
+
+  const lockAbs = path.join(REPO_ROOT, '.agents', 'karakuri.lock.json');
+  assert.equal(fs.existsSync(lockAbs), true, '.agents/karakuri.lock.json must exist');
+  const lockData = JSON.parse(fs.readFileSync(lockAbs, 'utf8'));
+  assert.equal(lockData.harness, 'koduki/karakuri-harness');
+  assert.equal(lockData.version, '0.2.0');
+  assert.equal(lockData.sourceRef, 'v0.2.0');
+
+  for (const agentFile of [
+    '.agents/agents/oracle-test-author.md',
+    '.agents/agents/ship-architect.md',
+    '.agents/agents/ship-implementer.md',
+    '.agents/agents/ship-reviewer.md',
+  ]) {
+    const meta = lockData.files[agentFile];
+    assert.ok(meta, `Missing ${agentFile} in karakuri.lock.json`);
+    assert.ok(meta.overlay && meta.overlaySha256, `${agentFile} must record overlay and overlaySha256`);
+    const actualSha = crypto.createHash('sha256').update(fs.readFileSync(path.join(REPO_ROOT, agentFile))).digest('hex');
+    assert.equal(actualSha, meta.sha256);
+    const actualOverlaySha = crypto
+      .createHash('sha256')
+      .update(fs.readFileSync(path.join(REPO_ROOT, meta.overlay)))
+      .digest('hex');
+    assert.equal(actualOverlaySha, meta.overlaySha256);
+  }
+
+  const tmp = makeTempDir('yame-karakuri-tamper-');
+  try {
+    const copyFile = (rel) => {
+      const src = path.join(REPO_ROOT, rel);
+      const dst = path.join(tmp, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(src, dst);
+    };
+
+    copyFile('.agents/karakuri.lock.json');
+    for (const [rel, meta] of Object.entries(lockData.files)) {
+      copyFile(rel);
+      if (meta?.overlay) copyFile(meta.overlay);
+    }
+
+    const cleanRes = runGuards(tmp, { changedOnly: false, skipRepoGuards: true });
+    assert.equal(cleanRes.passed, true, JSON.stringify(cleanRes.violations, null, 2));
+
+    fs.appendFileSync(path.join(tmp, '.agents', 'skills', 'ship', 'scripts', 'state.mjs'), '\n// tampered\n', 'utf8');
+    const tamperedRes = runGuards(tmp, { changedOnly: false, skipRepoGuards: true });
+    assert.equal(tamperedRes.passed, false);
+    assert.ok(
+      tamperedRes.violations.some((v) => v.ruleId === 'karakuri-core-integrity' && v.file.endsWith('state.mjs')),
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
