@@ -19,7 +19,7 @@ test('ship.config.json defines cloud-first Remote Agents, 1-gate, one-by-one gri
   const { loadShipConfig } = await import('../.agents/skills/ship/scripts/state.mjs');
   const cfg = loadShipConfig(REPO_ROOT);
   assert.equal(cfg.project.name, 'YAME');
-  assert.equal(cfg.project.repository, 'koduki/ngj');
+  assert.equal(cfg.project.repository, 'koduki/yame');
   assert.equal(cfg.execution.primaryEnvironment, 'remote-agent');
   assert.equal(cfg.execution.subagentWorkspaceMode, 'inherit');
   assert.deepEqual(cfg.execution.agents, {
@@ -779,7 +779,7 @@ test('Codex review parser and wait-pr-gates handle state markers, running grace,
   const prCommentCalls = [];
   const logs = [];
   const report = await gates.pollPr(17, {
-    repo: 'koduki/ngj',
+    repo: 'koduki/yame',
     pollSeconds: 100,
     heartbeatSeconds: 100,
     autoMentionAfterSec: 90,
@@ -803,7 +803,7 @@ test('Codex review parser and wait-pr-gates handle state markers, running grace,
           ? `No major issues found.\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${headSha}","status":"completed","has_any_findings":false,"has_unresolved_findings":false}} -->`
           : `Codex is reviewing...\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"${headSha}","status":"running","has_any_findings":null,"has_unresolved_findings":null}} -->`;
         return JSON.stringify({
-          url: 'https://github.com/koduki/ngj/pull/17',
+          url: 'https://github.com/koduki/yame/pull/17',
           headRefOid: headSha,
           commits: [{ oid: headSha, committedDate: new Date(t0 - 10_000).toISOString() }],
           statusCheckRollup: [{ name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS' }],

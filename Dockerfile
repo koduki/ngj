@@ -66,7 +66,7 @@ ENV PATH="${JAVA_HOME}/bin:${PATH}"
 LABEL org.opencontainers.image.title="YAME Compiler"
 LABEL org.opencontainers.image.description="AIエージェント向け型安全JVM言語コンパイラ (Valhalla foundation)"
 LABEL org.opencontainers.image.version="0.1.0-SNAPSHOT"
-LABEL org.opencontainers.image.source="https://github.com/koduki/ngj"
+LABEL org.opencontainers.image.source="https://github.com/koduki/yame"
 LABEL org.opencontainers.image.base.name="JDK 28 EA Build 24"
 LABEL org.opencontainers.image.base.feature="JEP 401 Value Objects (Preview)"
 

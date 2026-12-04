@@ -2,7 +2,7 @@
   "schema": 2,
   "project": {
     "name": "YAME",
-    "repository": "koduki/ngj",
+    "repository": "koduki/yame",
     "defaultBranch": "main"
   },
   "execution": {
