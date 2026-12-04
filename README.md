@@ -25,5 +25,6 @@
 - [Validation plan](docs/VALIDATION.md): conformance cases, performance checks and controlled AI-generation experiments.
 - [Research basis](docs/RESEARCH.md): primary sources and the limits of transferring their findings to YAME.
 - [Examples and adapter contracts](examples/README.md): illustrative REST, payment, binary parser, CLI and typed-hole examples.
+- [YAME agent skill](.agents/skills/yame/SKILL.md): reusable AI skill (`SKILL.md` + `references/`) for writing, verifying, and integrating YAME v0.3 applications.
 
 The compiler is intended to remain deterministic and usable without an LLM. Agent frameworks, model calls and token-level constrained decoding are optional clients of its APIs.
