@@ -50,6 +50,7 @@ public final class Java25CodeGenerator {
     private static final ClassDesc CD_VALIDATED_VALUE = ClassDesc.of("yame.runtime.ValidatedValue");
     private static final ClassDesc CD_VALIDATION_ERROR = ClassDesc.of("yame.runtime.ValidationError");
     private static final ClassDesc CD_ADAPTER_ERROR = ClassDesc.of("yame.runtime.AdapterError");
+    private static final String BUILTIN_VALIDATION_ERROR_TYPE = "yame.runtime.ValidationError";
     
     private static int getTargetClassVersion() {
         String env = System.getenv("YAME_RUNTIME_CLASS_VERSION");
@@ -69,6 +70,7 @@ public final class Java25CodeGenerator {
     private String target = "valhalla";
     private Path outputDir = Path.of("build/classes");
     private TypedProgram typedProgram = TypedProgram.empty();
+    private boolean typedProgramProvided = false;
     private boolean unitsRegistered = false;
     private final IdentityHashMap<TopLevelDecl, String> declModules = new IdentityHashMap<>();
     private final Map<String, RecordDecl> records = new HashMap<>();
@@ -127,6 +129,11 @@ public final class Java25CodeGenerator {
 
     public void setTypedProgram(TypedProgram typedProgram) {
         this.typedProgram = typedProgram != null ? typedProgram : TypedProgram.empty();
+        this.typedProgramProvided = typedProgram != null;
+    }
+
+    private boolean isLegacyUntypedMode() {
+        return !typedProgramProvided;
     }
 
     public void registerUnits(List<CompilationUnit> units) {
@@ -232,7 +239,8 @@ public final class Java25CodeGenerator {
             mergedQAliases,
             mergedQRecords,
             mergedQDatas,
-            mergedQEnums
+            mergedQEnums,
+            !isLegacyUntypedMode()
         );
     }
 
@@ -347,17 +355,19 @@ public final class Java25CodeGenerator {
 
     private RecordDecl findRecord(String name) {
         if (name == null) return null;
-        RecordDecl r = qualifiedRecords.get(name);
-        if (r != null) return r;
-        r = typedProgram.qualifiedRecordDecls().get(name);
-        if (r != null) return r;
         if (name.contains(".")) {
-            return null;
+            RecordDecl r = qualifiedRecords.get(name);
+            if (r != null) return r;
+            return typedProgram.qualifiedRecordDecls().get(name);
         }
         String qCur = qualify(currentModule, name);
-        r = qualifiedRecords.get(qCur);
+        RecordDecl r = qualifiedRecords.get(qCur);
         if (r != null) return r;
         r = typedProgram.qualifiedRecordDecls().get(qCur);
+        if (r != null) return r;
+        r = qualifiedRecords.get(name);
+        if (r != null) return r;
+        r = typedProgram.qualifiedRecordDecls().get(name);
         if (r != null) return r;
         r = records.get(name);
         if (r != null) return r;
@@ -366,17 +376,19 @@ public final class Java25CodeGenerator {
 
     private DataDecl findData(String name) {
         if (name == null) return null;
-        DataDecl d = qualifiedDatas.get(name);
-        if (d != null) return d;
-        d = typedProgram.qualifiedDataDecls().get(name);
-        if (d != null) return d;
         if (name.contains(".")) {
-            return null;
+            DataDecl d = qualifiedDatas.get(name);
+            if (d != null) return d;
+            return typedProgram.qualifiedDataDecls().get(name);
         }
         String qCur = qualify(currentModule, name);
-        d = qualifiedDatas.get(qCur);
+        DataDecl d = qualifiedDatas.get(qCur);
         if (d != null) return d;
         d = typedProgram.qualifiedDataDecls().get(qCur);
+        if (d != null) return d;
+        d = qualifiedDatas.get(name);
+        if (d != null) return d;
+        d = typedProgram.qualifiedDataDecls().get(name);
         if (d != null) return d;
         d = datas.get(name);
         if (d != null) return d;
@@ -385,17 +397,19 @@ public final class Java25CodeGenerator {
 
     private EnumDecl findEnum(String name) {
         if (name == null) return null;
-        EnumDecl e = qualifiedEnums.get(name);
-        if (e != null) return e;
-        e = typedProgram.qualifiedEnumDecls().get(name);
-        if (e != null) return e;
         if (name.contains(".")) {
-            return null;
+            EnumDecl e = qualifiedEnums.get(name);
+            if (e != null) return e;
+            return typedProgram.qualifiedEnumDecls().get(name);
         }
         String qCur = qualify(currentModule, name);
-        e = qualifiedEnums.get(qCur);
+        EnumDecl e = qualifiedEnums.get(qCur);
         if (e != null) return e;
         e = typedProgram.qualifiedEnumDecls().get(qCur);
+        if (e != null) return e;
+        e = qualifiedEnums.get(name);
+        if (e != null) return e;
+        e = typedProgram.qualifiedEnumDecls().get(name);
         if (e != null) return e;
         e = enums.get(name);
         if (e != null) return e;
@@ -404,17 +418,19 @@ public final class Java25CodeGenerator {
 
     private FnDecl findFunction(String name) {
         if (name == null) return null;
-        FnDecl f = qualifiedFunctions.get(name);
-        if (f != null) return f;
-        f = typedProgram.qualifiedFnDecls().get(name);
-        if (f != null) return f;
         if (name.contains(".")) {
-            return null;
+            FnDecl f = qualifiedFunctions.get(name);
+            if (f != null) return f;
+            return typedProgram.qualifiedFnDecls().get(name);
         }
         String qCur = qualify(currentModule, name);
-        f = qualifiedFunctions.get(qCur);
+        FnDecl f = qualifiedFunctions.get(qCur);
         if (f != null) return f;
         f = typedProgram.qualifiedFnDecls().get(qCur);
+        if (f != null) return f;
+        f = qualifiedFunctions.get(name);
+        if (f != null) return f;
+        f = typedProgram.qualifiedFnDecls().get(name);
         if (f != null) return f;
         f = functions.get(name);
         if (f != null) return f;
@@ -456,42 +472,97 @@ public final class Java25CodeGenerator {
         return null;
     }
 
+    private TopLevelDecl findDefaultPackageUserType(String shortName) {
+        if (shortName == null || shortName.contains(".")) return null;
+        RecordDecl r = qualifiedRecords.getOrDefault(shortName, typedProgram.qualifiedRecordDecls().get(shortName));
+        if (r != null) return r;
+        DataDecl d = qualifiedDatas.getOrDefault(shortName, typedProgram.qualifiedDataDecls().get(shortName));
+        if (d != null) return d;
+        return qualifiedEnums.getOrDefault(shortName, typedProgram.qualifiedEnumDecls().get(shortName));
+    }
+
     private boolean isBuiltinValidationErrorShadowed() {
         return findUserTypeInCurrentScope("ValidationError") != null;
     }
 
-    private boolean isBuiltinValidationErrorObject(Expr obj) {
-        if (isBuiltinValidationErrorShadowed()) {
+    private boolean isBuiltinValidationErrorType(TypeExpr type) {
+        if (type == null) {
             return false;
         }
-        TypeExpr typedObj = obj != null ? typedProgram.typeOf(obj) : null;
-        if (typedObj != null) {
-            if (typedProgram.resolveTypeTarget(typedObj) != null) {
-                return false;
-            }
-            TypeExpr carrier = typeNormalizer.unwrapToCarrier(typedObj);
-            if (typedProgram.resolveTypeTarget(carrier) != null) {
-                return false;
-            }
+        TopLevelDecl directTarget = typedProgram.resolveTypeTarget(type);
+        if (directTarget instanceof RecordDecl || directTarget instanceof DataDecl || directTarget instanceof EnumDecl) {
+            return false;
         }
-        return true;
+        TypeExpr carrier = typeNormalizer.unwrapToCarrier(type);
+        TopLevelDecl carrierTarget = typedProgram.resolveTypeTarget(carrier);
+        if (carrierTarget instanceof RecordDecl || carrierTarget instanceof DataDecl || carrierTarget instanceof EnumDecl) {
+            return false;
+        }
+        if (carrier instanceof SimpleTypeExpr s && "ValidationError".equals(s.name())) {
+            return !isLegacyUntypedMode() || !isBuiltinValidationErrorShadowed();
+        }
+        return false;
     }
 
-    private boolean isBuiltinWrapperObject(Expr obj, String wrapperName) {
-        if (findUserTypeInCurrentScope(wrapperName) != null) {
+    private boolean isBuiltinValidationErrorObject(CodeGenContext ctx, Expr obj) {
+        if (obj == null) {
             return false;
         }
-        TypeExpr typedObj = obj != null ? typedProgram.typeOf(obj) : null;
+        TypeExpr typedObj = typedProgram.typeOf(obj);
         if (typedObj != null) {
-            if (typedProgram.resolveTypeTarget(typedObj) != null) {
-                return false;
+            return isBuiltinValidationErrorType(typedObj);
+        }
+        TypeExpr resolvedExpr = ctx != null ? resolveExpressionTypeExpr(ctx, obj) : null;
+        if (resolvedExpr != null) {
+            return isBuiltinValidationErrorType(resolvedExpr);
+        }
+        if (ctx != null) {
+            String inferred = inferTypeName(ctx, obj);
+            if (BUILTIN_VALIDATION_ERROR_TYPE.equals(inferred)) {
+                return true;
             }
-            TypeExpr carrier = typeNormalizer.unwrapToCarrier(typedObj);
-            if (typedProgram.resolveTypeTarget(carrier) != null) {
+            if (!"ValidationError".equals(inferred)) {
                 return false;
             }
         }
-        return true;
+        return !isBuiltinValidationErrorShadowed();
+    }
+
+    private boolean isBuiltinWrapperType(TypeExpr type, String wrapperName) {
+        if (type == null || wrapperName == null) {
+            return false;
+        }
+        TopLevelDecl directTarget = typedProgram.resolveTypeTarget(type);
+        if (directTarget instanceof RecordDecl || directTarget instanceof DataDecl || directTarget instanceof EnumDecl) {
+            return false;
+        }
+        TypeExpr carrier = typeNormalizer.unwrapToCarrier(type);
+        TopLevelDecl carrierTarget = typedProgram.resolveTypeTarget(carrier);
+        if (carrierTarget instanceof RecordDecl || carrierTarget instanceof DataDecl || carrierTarget instanceof EnumDecl) {
+            return false;
+        }
+        if (carrier instanceof GenericTypeExpr g && wrapperName.equals(g.name())) {
+            return !isLegacyUntypedMode() || findUserTypeInCurrentScope(wrapperName) == null;
+        }
+        if (carrier instanceof SimpleTypeExpr s && wrapperName.equals(s.name())) {
+            return !isLegacyUntypedMode() || findUserTypeInCurrentScope(wrapperName) == null;
+        }
+        return false;
+    }
+
+    private boolean isBuiltinWrapperObject(CodeGenContext ctx, Expr obj, String wrapperName) {
+        if (obj == null) {
+            return false;
+        }
+        TypeExpr typedObj = typedProgram.typeOf(obj);
+        if (typedObj != null) {
+            return isBuiltinWrapperType(typedObj, wrapperName);
+        }
+        TypeExpr resolvedExpr = ctx != null ? resolveExpressionTypeExpr(ctx, obj) : null;
+        if (resolvedExpr != null) {
+            return isBuiltinWrapperType(resolvedExpr, wrapperName);
+        }
+        return findUserTypeInCurrentScope(wrapperName) == null;
     }
 
     public List<Path> generate(CompilationUnit unit) throws CodeGenException {
@@ -1151,10 +1222,12 @@ public final class Java25CodeGenerator {
                 case "Task" -> ClassDesc.of("yame.runtime.ScopeRuntime$TaskHandle");
                 case "AdapterError" -> CD_ADAPTER_ERROR;
                 case "ValidationError" -> {
-                    TopLevelDecl shadowed = findUserTypeInCurrentScope("ValidationError");
-                    if (shadowed instanceof RecordDecl r) yield classDescForDecl(r, r.name());
-                    if (shadowed instanceof DataDecl d) yield classDescForDecl(d, d.name());
-                    if (shadowed instanceof EnumDecl e) yield classDescForDecl(e, e.name());
+                    if (isLegacyUntypedMode()) {
+                        TopLevelDecl shadowed = findUserTypeInCurrentScope("ValidationError");
+                        if (shadowed instanceof RecordDecl r) yield classDescForDecl(r, r.name());
+                        if (shadowed instanceof DataDecl d) yield classDescForDecl(d, d.name());
+                        if (shadowed instanceof EnumDecl e) yield classDescForDecl(e, e.name());
+                    }
                     yield CD_VALIDATION_ERROR;
                 }
                 case "_", "RefinementError", "OverflowError", "RangeError", "IndexError", "TaskError", "ScopeError", "Bytes", "Arena" -> ConstantDescs.CD_Object;
@@ -1328,7 +1401,7 @@ public final class Java25CodeGenerator {
                                 yield "Validated";
                             }
                             if ("ValidationError".equals(name) && !isBuiltinValidationErrorShadowed()) {
-                                yield "ValidationError";
+                                yield BUILTIN_VALIDATION_ERROR_TYPE;
                             }
                             RecordDecl r = findRecord(name);
                             if (r != null) {
@@ -1402,7 +1475,7 @@ public final class Java25CodeGenerator {
                     String recvType = inferTypeName(ctx, access.object());
                     String mName = access.fieldName();
                     if (recvType.equals("Untrusted") && mName.equals("raw") && call.args().isEmpty()
-                        && isBuiltinWrapperObject(access.object(), "Untrusted")) {
+                        && isBuiltinWrapperObject(ctx, access.object(), "Untrusted")) {
                         TypeExpr typedCall = typedProgram.typeOf(call);
                         if (typedCall != null && !containsPlaceholder(typedCall)) {
                             yield getTypeName(typedCall);
@@ -1410,15 +1483,16 @@ public final class Java25CodeGenerator {
                         yield resolveWrappedInnerTypeName(ctx, access.object(), "Untrusted");
                     }
                     if (recvType.equals("Validated") && (mName.equals("value") || mName.equals("get"))
-                        && call.args().isEmpty() && isBuiltinWrapperObject(access.object(), "Validated")) {
+                        && call.args().isEmpty() && isBuiltinWrapperObject(ctx, access.object(), "Validated")) {
                         TypeExpr typedCall = typedProgram.typeOf(call);
                         if (typedCall != null && !containsPlaceholder(typedCall)) {
                             yield getTypeName(typedCall);
                         }
                         yield resolveWrappedInnerTypeName(ctx, access.object(), "Validated");
                     }
-                    if (recvType.equals("ValidationError") && (mName.equals("code") || mName.equals("message"))
-                        && call.args().isEmpty() && isBuiltinValidationErrorObject(access.object())) {
+                    if ((BUILTIN_VALIDATION_ERROR_TYPE.equals(recvType) || "ValidationError".equals(recvType))
+                        && (mName.equals("code") || mName.equals("message"))
+                        && call.args().isEmpty() && isBuiltinValidationErrorObject(ctx, access.object())) {
                         yield "String";
                     }
                     if (recvType.equals("String")) {
@@ -1490,16 +1564,16 @@ public final class Java25CodeGenerator {
                 }
                 var objType = inferTypeName(ctx, access.object());
                 if ("Untrusted".equals(objType) && "raw".equals(access.fieldName())
-                    && isBuiltinWrapperObject(access.object(), "Untrusted")) {
+                    && isBuiltinWrapperObject(ctx, access.object(), "Untrusted")) {
                     yield resolveWrappedInnerTypeName(ctx, access.object(), "Untrusted");
                 }
                 if ("Validated".equals(objType) && "value".equals(access.fieldName())
-                    && isBuiltinWrapperObject(access.object(), "Validated")) {
+                    && isBuiltinWrapperObject(ctx, access.object(), "Validated")) {
                     yield resolveWrappedInnerTypeName(ctx, access.object(), "Validated");
                 }
-                if ("ValidationError".equals(objType)
+                if ((BUILTIN_VALIDATION_ERROR_TYPE.equals(objType) || "ValidationError".equals(objType))
                     && ("code".equals(access.fieldName()) || "message".equals(access.fieldName()))
-                    && isBuiltinValidationErrorObject(access.object())) {
+                    && isBuiltinValidationErrorObject(ctx, access.object())) {
                     yield "String";
                 }
                 if ("AdapterError".equals(objType)
@@ -1579,7 +1653,7 @@ public final class Java25CodeGenerator {
                 TopLevelDecl target = typedProgram.resolveConstructorTarget(c);
                 if (target != null) yield qualifiedDeclName(target);
                 if ("ValidationError".equals(c.typePath()) && !isBuiltinValidationErrorShadowed()) {
-                    yield "ValidationError";
+                    yield BUILTIN_VALIDATION_ERROR_TYPE;
                 }
                 RecordDecl r = findRecord(c.typePath());
                 if (r != null) yield qualifiedDeclName(r);
@@ -1671,12 +1745,12 @@ public final class Java25CodeGenerator {
                     }
                     String recvType = inferTypeName(ctx, access.object());
                     if ("Untrusted".equals(recvType) && "raw".equals(access.fieldName())
-                        && call.args().isEmpty() && isBuiltinWrapperObject(access.object(), "Untrusted")) {
+                        && call.args().isEmpty() && isBuiltinWrapperObject(ctx, access.object(), "Untrusted")) {
                         yield resolveWrappedInnerTypeExpr(ctx, access.object(), "Untrusted");
                     }
                     if ("Validated".equals(recvType)
                         && ("value".equals(access.fieldName()) || "get".equals(access.fieldName()))
-                        && call.args().isEmpty() && isBuiltinWrapperObject(access.object(), "Validated")) {
+                        && call.args().isEmpty() && isBuiltinWrapperObject(ctx, access.object(), "Validated")) {
                         yield resolveWrappedInnerTypeExpr(ctx, access.object(), "Validated");
                     }
                 }
@@ -1685,11 +1759,11 @@ public final class Java25CodeGenerator {
             case FieldAccessExpr access -> {
                 String objType = inferTypeName(ctx, access.object());
                 if ("Untrusted".equals(objType) && "raw".equals(access.fieldName())
-                    && isBuiltinWrapperObject(access.object(), "Untrusted")) {
+                    && isBuiltinWrapperObject(ctx, access.object(), "Untrusted")) {
                     yield resolveWrappedInnerTypeExpr(ctx, access.object(), "Untrusted");
                 }
                 if ("Validated".equals(objType) && "value".equals(access.fieldName())
-                    && isBuiltinWrapperObject(access.object(), "Validated")) {
+                    && isBuiltinWrapperObject(ctx, access.object(), "Validated")) {
                     yield resolveWrappedInnerTypeExpr(ctx, access.object(), "Validated");
                 }
                 TypeExpr typedObj = typedProgram.typeOf(access.object());
@@ -2847,8 +2921,16 @@ public final class Java25CodeGenerator {
             case "Pair" -> ClassDesc.of("yame.runtime.Pair");
             case "Task" -> ClassDesc.of("yame.runtime.ScopeRuntime$TaskHandle");
             case "AdapterError" -> CD_ADAPTER_ERROR;
+            case BUILTIN_VALIDATION_ERROR_TYPE -> CD_VALIDATION_ERROR;
             case "ValidationError" -> {
-                TopLevelDecl shadowed = findUserTypeInCurrentScope("ValidationError");
+                TopLevelDecl shadowed = isLegacyUntypedMode()
+                    ? findUserTypeInCurrentScope("ValidationError")
+                    : findDefaultPackageUserType("ValidationError");
+                if (shadowed == null) {
+                    shadowed = isLegacyUntypedMode()
+                        ? findDefaultPackageUserType("ValidationError")
+                        : findUserTypeInCurrentScope("ValidationError");
+                }
                 if (shadowed instanceof RecordDecl r) yield classDescForDecl(r, r.name());
                 if (shadowed instanceof DataDecl d) yield classDescForDecl(d, d.name());
                 if (shadowed instanceof EnumDecl e) yield classDescForDecl(e, e.name());
@@ -3087,7 +3169,7 @@ public final class Java25CodeGenerator {
     }
     
     private boolean isValidatedBoolCondition(CodeGenContext ctx, Expr cond) {
-        if (cond == null || !isBuiltinWrapperObject(cond, "Validated")) {
+        if (cond == null || !isBuiltinWrapperObject(ctx, cond, "Validated")) {
             return false;
         }
         TypeExpr condType = resolveExpressionTypeExpr(ctx, cond);
@@ -4112,7 +4194,7 @@ public final class Java25CodeGenerator {
             var memberName = access.fieldName();
             var objType = inferTypeName(ctx, access.object());
             if ("Untrusted".equals(objType) && "raw".equals(memberName) && call.args().isEmpty()
-                && isBuiltinWrapperObject(access.object(), "Untrusted")) {
+                && isBuiltinWrapperObject(ctx, access.object(), "Untrusted")) {
                 generateExpr(ctx, access.object());
                 ctx.code.checkcast(CD_UNTRUSTED_VALUE);
                 ctx.code.invokevirtual(CD_UNTRUSTED_VALUE, "raw", MethodTypeDesc.of(ConstantDescs.CD_Object));
@@ -4124,7 +4206,7 @@ public final class Java25CodeGenerator {
                 return;
             }
             if ("Validated".equals(objType) && ("value".equals(memberName) || "get".equals(memberName))
-                && call.args().isEmpty() && isBuiltinWrapperObject(access.object(), "Validated")) {
+                && call.args().isEmpty() && isBuiltinWrapperObject(ctx, access.object(), "Validated")) {
                 generateExpr(ctx, access.object());
                 ctx.code.checkcast(CD_VALIDATED_VALUE);
                 ctx.code.invokevirtual(
@@ -4139,8 +4221,9 @@ public final class Java25CodeGenerator {
                 castOrUnboxToType(ctx, innerTypeExpr, innerTypeName);
                 return;
             }
-            if ("ValidationError".equals(objType) && ("code".equals(memberName) || "message".equals(memberName))
-                && call.args().isEmpty() && isBuiltinValidationErrorObject(access.object())) {
+            if ((BUILTIN_VALIDATION_ERROR_TYPE.equals(objType) || "ValidationError".equals(objType))
+                && ("code".equals(memberName) || "message".equals(memberName))
+                && call.args().isEmpty() && isBuiltinValidationErrorObject(ctx, access.object())) {
                 generateExpr(ctx, access.object());
                 ctx.code.checkcast(CD_VALIDATION_ERROR);
                 ctx.code.invokevirtual(CD_VALIDATION_ERROR, memberName, MethodTypeDesc.of(ConstantDescs.CD_String));
@@ -4733,8 +4816,16 @@ public final class Java25CodeGenerator {
             case "Pair" -> ctx.code.checkcast(ClassDesc.of("yame.runtime.Pair"));
             case "Task" -> ctx.code.checkcast(ClassDesc.of("yame.runtime.ScopeRuntime$TaskHandle"));
             case "AdapterError" -> ctx.code.checkcast(CD_ADAPTER_ERROR);
+            case BUILTIN_VALIDATION_ERROR_TYPE -> ctx.code.checkcast(CD_VALIDATION_ERROR);
             case "ValidationError" -> {
-                TopLevelDecl shadowed = findUserTypeInCurrentScope("ValidationError");
+                TopLevelDecl shadowed = isLegacyUntypedMode()
+                    ? findUserTypeInCurrentScope("ValidationError")
+                    : findDefaultPackageUserType("ValidationError");
+                if (shadowed == null) {
+                    shadowed = isLegacyUntypedMode()
+                        ? findDefaultPackageUserType("ValidationError")
+                        : findUserTypeInCurrentScope("ValidationError");
+                }
                 if (shadowed instanceof RecordDecl r) {
                     ctx.code.checkcast(classDescForDecl(r, r.name()));
                 } else if (shadowed instanceof DataDecl d) {
@@ -5238,7 +5329,10 @@ public final class Java25CodeGenerator {
                             emitBoundOrNestedPattern(ctx, fieldPat, innerType, innerTypeExpr, failLabel);
                         }
                     }
-                } else if (patTarget == null && tag.equals("Validated") && findUserTypeInCurrentScope("Validated") == null) {
+                } else if (patTarget == null && tag.equals("Validated")
+                    && (scrutTypeExpr != null
+                        ? isBuiltinWrapperType(scrutTypeExpr, "Validated")
+                        : findUserTypeInCurrentScope("Validated") == null)) {
                     ctx.code.aload(scrutSlot);
                     ctx.code.instanceOf(CD_VALIDATED_VALUE);
                     ctx.code.ifeq(failLabel);
@@ -5266,7 +5360,10 @@ public final class Java25CodeGenerator {
                             emitBoundOrNestedPattern(ctx, fieldPat, innerType, innerTypeExpr, failLabel);
                         }
                     }
-                } else if (patTarget == null && tag.equals("Untrusted") && findUserTypeInCurrentScope("Untrusted") == null) {
+                } else if (patTarget == null && tag.equals("Untrusted")
+                    && (scrutTypeExpr != null
+                        ? isBuiltinWrapperType(scrutTypeExpr, "Untrusted")
+                        : findUserTypeInCurrentScope("Untrusted") == null)) {
                     ctx.code.aload(scrutSlot);
                     ctx.code.instanceOf(CD_UNTRUSTED_VALUE);
                     ctx.code.ifeq(failLabel);
@@ -5294,7 +5391,10 @@ public final class Java25CodeGenerator {
                             emitBoundOrNestedPattern(ctx, fieldPat, innerType, innerTypeExpr, failLabel);
                         }
                     }
-                } else if (patTarget == null && tag.equals("ValidationError") && !isBuiltinValidationErrorShadowed()) {
+                } else if (patTarget == null && tag.equals("ValidationError")
+                    && (scrutTypeExpr != null
+                        ? isBuiltinValidationErrorType(scrutTypeExpr)
+                        : !isBuiltinValidationErrorShadowed())) {
                     ctx.code.aload(scrutSlot);
                     ctx.code.instanceOf(CD_VALIDATION_ERROR);
                     ctx.code.ifeq(failLabel);
@@ -5655,7 +5755,7 @@ public final class Java25CodeGenerator {
         var objTypeName = inferTypeName(ctx, access.object());
         generateExpr(ctx, access.object());
         if ("Untrusted".equals(objTypeName) && "raw".equals(access.fieldName())
-            && isBuiltinWrapperObject(access.object(), "Untrusted")) {
+            && isBuiltinWrapperObject(ctx, access.object(), "Untrusted")) {
             ctx.code.checkcast(CD_UNTRUSTED_VALUE);
             ctx.code.invokevirtual(CD_UNTRUSTED_VALUE, "raw", MethodTypeDesc.of(ConstantDescs.CD_Object));
             TypeExpr innerTypeExpr = resolveWrappedInnerTypeExpr(ctx, access.object(), "Untrusted");
@@ -5666,7 +5766,7 @@ public final class Java25CodeGenerator {
             return;
         }
         if ("Validated".equals(objTypeName) && "value".equals(access.fieldName())
-            && isBuiltinWrapperObject(access.object(), "Validated")) {
+            && isBuiltinWrapperObject(ctx, access.object(), "Validated")) {
             ctx.code.checkcast(CD_VALIDATED_VALUE);
             ctx.code.invokevirtual(CD_VALIDATED_VALUE, "value", MethodTypeDesc.of(ConstantDescs.CD_Object));
             TypeExpr innerTypeExpr = resolveWrappedInnerTypeExpr(ctx, access.object(), "Validated");
@@ -5676,7 +5776,8 @@ public final class Java25CodeGenerator {
             castOrUnboxToType(ctx, innerTypeExpr, innerTypeName);
             return;
         }
-        if ("ValidationError".equals(objTypeName) && isBuiltinValidationErrorObject(access.object())) {
+        if ((BUILTIN_VALIDATION_ERROR_TYPE.equals(objTypeName) || "ValidationError".equals(objTypeName))
+            && isBuiltinValidationErrorObject(ctx, access.object())) {
             if ("code".equals(access.fieldName())) {
                 ctx.code.checkcast(CD_VALIDATION_ERROR);
                 ctx.code.invokevirtual(CD_VALIDATION_ERROR, "code", MethodTypeDesc.of(ConstantDescs.CD_String));
@@ -7197,7 +7298,18 @@ public final class Java25CodeGenerator {
             return qualifiedDeclName(resolvedTarget);
         }
         return switch (resolved) {
-            case SimpleTypeExpr simple -> simple.name();
+            case SimpleTypeExpr simple -> {
+                if ("ValidationError".equals(simple.name())) {
+                    if (isLegacyUntypedMode()) {
+                        TopLevelDecl shadowed = findUserTypeInCurrentScope("ValidationError");
+                        if (shadowed != null) {
+                            yield qualifiedDeclName(shadowed);
+                        }
+                    }
+                    yield BUILTIN_VALIDATION_ERROR_TYPE;
+                }
+                yield simple.name();
+            }
             case GenericTypeExpr generic -> generic.name();
             case UnitTypeExpr _ -> "Unit";
             case CapabilityTypeExpr cap -> getTypeName(cap.inner());

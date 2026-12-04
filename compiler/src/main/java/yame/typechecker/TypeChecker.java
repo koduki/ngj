@@ -163,7 +163,8 @@ public final class TypeChecker {
             TypeNormalizer unitNormalizer = new TypeNormalizer(
                 aliasEnv, recordEnv, dataEnv, enumEnv,
                 typeTargets, declModules,
-                qualifiedAliasEnv, qualifiedRecordEnv, qualifiedDataEnv, qualifiedEnumEnv
+                qualifiedAliasEnv, qualifiedRecordEnv, qualifiedDataEnv, qualifiedEnumEnv,
+                true
             );
             for (var decl : unit.declarations()) {
                 if (decl instanceof FnDecl fn) {
@@ -185,7 +186,8 @@ public final class TypeChecker {
         TypeNormalizer typeNormalizer = new TypeNormalizer(
             aliasEnv, recordEnv, dataEnv, enumEnv,
             typeTargets, declModules,
-            qualifiedAliasEnv, qualifiedRecordEnv, qualifiedDataEnv, qualifiedEnumEnv
+            qualifiedAliasEnv, qualifiedRecordEnv, qualifiedDataEnv, qualifiedEnumEnv,
+            true
         );
         TypedProgram typedProgram = new TypedProgram(
             typeNormalizer,
@@ -1690,8 +1692,20 @@ public final class TypeChecker {
                         ));
                         yield null;
                     }
+                    if (carrier instanceof SimpleTypeExpr s
+                        && resolvedTarget == null
+                        && (s.name().equals("ValidationError") || s.name().equals("AdapterError"))) {
+                        diagnostics.add(Diagnostic.error(
+                            "YAME-TYPE-025",
+                            "Unknown field '" + access.fieldName() + "' on type " + s.name(),
+                            access.span()
+                        ));
+                        yield null;
+                    }
                     var typeName = getTypeName(objType);
-                    var typeInfo = typeEnv.get(typeName);
+                    var typeInfo = resolvedTarget == null && builtinTypeEnv.containsKey(typeName)
+                        ? builtinTypeEnv.get(typeName)
+                        : typeEnv.get(typeName);
                     if (resolvedTarget == null && typeInfo != null
                         && (typeInfo.kind() == TypeInfo.Kind.DATA || typeInfo.kind() == TypeInfo.Kind.ENUM)) {
                         if (typeInfo.kind() == TypeInfo.Kind.DATA) {
@@ -2337,7 +2351,9 @@ public final class TypeChecker {
             } else if (resolvedDecl != null) {
                 typeInfo = null;
             } else {
-                typeInfo = typeEnv.get(typeName);
+                typeInfo = builtinTypeEnv.containsKey(typeName)
+                    ? builtinTypeEnv.get(typeName)
+                    : typeEnv.get(typeName);
             }
 
             if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.ENUM) {
@@ -2477,12 +2493,16 @@ public final class TypeChecker {
                 var typeName = carrier != null ? getTypeName(carrier) : "";
                 List<TypeExpr> typeArgs = carrier instanceof GenericTypeExpr gen ? gen.typeArgs() : List.of();
                 List<FieldInfo> resolvedFields = new ArrayList<>();
+                boolean builtinScrutinee = carrier != null
+                    && typeTargets.get(carrier) == null
+                    && !typeName.isEmpty()
+                    && builtinTypeEnv.containsKey(typeName);
 
                 // 1. User-defined EnumDecl with generic type-parameter substitution
                 EnumDecl enumDecl = carrier != null && typeTargets.get(carrier) instanceof EnumDecl targetEnum
                     ? targetEnum
-                    : (!typeName.isEmpty() ? enumEnv.get(typeName) : null);
-                if (enumDecl == null && qualifier != null) {
+                    : (!builtinScrutinee && !typeName.isEmpty() ? enumEnv.get(typeName) : null);
+                if (enumDecl == null && !builtinScrutinee && qualifier != null) {
                     var resolvedQual = getTypeName(new SimpleTypeExpr(qualifier, ctor.span()));
                     enumDecl = enumEnv.get(resolvedQual);
                 }
@@ -2518,7 +2538,7 @@ public final class TypeChecker {
 
                 // 2. User-defined RecordDecl
                 boolean matchedRecord = false;
-                if (!matchedEnum && resolvedFields.isEmpty()) {
+                if (!matchedEnum && resolvedFields.isEmpty() && !builtinScrutinee) {
                     RecordDecl rec = carrier != null && typeTargets.get(carrier) instanceof RecordDecl targetRec
                         ? targetRec
                         : (!typeName.isEmpty() ? recordEnv.get(typeName) : recordEnv.get(path));
@@ -2538,7 +2558,7 @@ public final class TypeChecker {
                 }
 
                 // 3. User-defined DataDecl
-                if (!matchedEnum && !matchedRecord && resolvedFields.isEmpty()) {
+                if (!matchedEnum && !matchedRecord && resolvedFields.isEmpty() && !builtinScrutinee) {
                     DataDecl data = carrier != null && typeTargets.get(carrier) instanceof DataDecl targetData
                         ? targetData
                         : (!typeName.isEmpty() ? dataEnv.get(typeName) : dataEnv.get(path));
@@ -2582,7 +2602,9 @@ public final class TypeChecker {
                 // 5. Built-in non-generic enums/data registered in typeEnv (e.g., RangeError, IndexError, ValidationError)
                 String builtinLookupName = !typeName.isEmpty() ? typeName : shortName;
                 if (resolvedFields.isEmpty() && !builtinLookupName.isEmpty()) {
-                    var typeInfo = typeEnv.get(builtinLookupName);
+                    var typeInfo = builtinScrutinee && builtinTypeEnv.containsKey(builtinLookupName)
+                        ? builtinTypeEnv.get(builtinLookupName)
+                        : typeEnv.get(builtinLookupName);
                     if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.ENUM) {
                         for (var variant : typeInfo.variants()) {
                             if (variant.name().equals(shortName)) {
@@ -2984,8 +3006,7 @@ public final class TypeChecker {
             }
         }
         if (objType != null && objTypeName.equals("ValidationError")
-            && resolveTypeTargetForCompare(resolvedObjType) == null
-            && resolveDeclByTypePath("ValidationError") == null) {
+            && resolveTypeTargetForCompare(resolvedObjType) == null) {
             if (method.equals("code") || method.equals("message")) {
                 checkFixedArgMethod("YAME-TYPE-014", "ValidationError." + method, call, argTypes, List.of());
                 return new SimpleTypeExpr("String", call.span());
@@ -2998,8 +3019,7 @@ public final class TypeChecker {
             return null;
         }
         if (objType != null && objTypeName.equals("Untrusted")
-            && resolveTypeTargetForCompare(resolvedObjType) == null
-            && resolveDeclByTypePath("Untrusted") == null) {
+            && resolveTypeTargetForCompare(resolvedObjType) == null) {
             if (method.equals("raw")) {
                 checkFixedArgMethod("YAME-TYPE-014", "Untrusted.raw", call, argTypes, List.of());
                 if (resolvedObjType instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()) {
@@ -3015,8 +3035,7 @@ public final class TypeChecker {
             return null;
         }
         if (objType != null && objTypeName.equals("Validated")
-            && resolveTypeTargetForCompare(resolvedObjType) == null
-            && resolveDeclByTypePath("Validated") == null) {
+            && resolveTypeTargetForCompare(resolvedObjType) == null) {
             if (method.equals("value") || method.equals("get")) {
                 checkFixedArgMethod("YAME-TYPE-014", "Validated." + method, call, argTypes, List.of());
                 if (resolvedObjType instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()) {
@@ -3849,7 +3868,8 @@ public final class TypeChecker {
         return new TypeNormalizer(
             aliasEnv, recordEnv, dataEnv, enumEnv,
             typeTargets, declModules,
-            qualifiedAliasEnv, qualifiedRecordEnv, qualifiedDataEnv, qualifiedEnumEnv
+            qualifiedAliasEnv, qualifiedRecordEnv, qualifiedDataEnv, qualifiedEnumEnv,
+            true
         );
     }
 

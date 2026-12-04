@@ -7,6 +7,9 @@ import yame.cli.Main;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -15,7 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Regression tests for P0/P1 findings in TypeChecker and IfcPcChecker around
+ * Regression tests for P0/P1 findings in TypeChecker, IfcPcChecker, and Java25CodeGenerator around
  * Untrusted<T>, Validated<T>, and built-in/shadowed ValidationError.
  */
 class UntrustedValidatedRegressionTest {
@@ -34,6 +37,23 @@ class UntrustedValidatedRegressionTest {
             new PrintStream(err, true, StandardCharsets.UTF_8)
         );
         return new CliResult(code, out.toString(StandardCharsets.UTF_8), err.toString(StandardCharsets.UTF_8));
+    }
+
+    private CliResult runBuildJava25(Path target, Path outDir) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = Main.run(
+            new String[]{"build", "--format=json", "--target=java25", "--out=" + outDir, target.toString()},
+            new PrintStream(out, true, StandardCharsets.UTF_8),
+            new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        return new CliResult(code, out.toString(StandardCharsets.UTF_8), err.toString(StandardCharsets.UTF_8));
+    }
+
+    private Object invokeFn(URLClassLoader loader, String className, Class<?>[] paramTypes, Object... args) throws Exception {
+        Class<?> clazz = Class.forName(className, true, loader);
+        Method invoke = clazz.getMethod("invoke", paramTypes);
+        return invoke.invoke(null, args);
     }
 
     // =========================================================================
@@ -469,5 +489,727 @@ class UntrustedValidatedRegressionTest {
             "Calling .code() on enum-shadowed ValidationError must fail: " + methodRes.stdout);
         assertTrue(methodRes.stdout.contains("YAME-TYPE-025"),
             "Expected YAME-TYPE-025 for enum ValidationError.code(): " + methodRes.stdout);
+    }
+
+    // =========================================================================
+    // 5. [P1] Cross-module ValidationError identity across TypeChecker, IfcPcChecker, Java25CodeGenerator
+    // =========================================================================
+
+    @Test
+    void directionALocalRecordShadowsValidationErrorWhileCallingImportedBuiltinFunctionsOnJvm25() throws Exception {
+        Path pkgDir = tempDir.resolve("dir_a_record_exec");
+        Files.createDirectories(pkgDir);
+
+        Files.writeString(pkgDir.resolve("DemoA.yame"), """
+            package demo.a;
+
+            public fn make() -> ValidationError effects() {
+                return ValidationError("E1", "bad");
+            }
+
+            public fn makeResult(ok: Bool) -> Result<Validated<String>, ValidationError> effects() {
+                if (ok) {
+                    return Ok(Validated("good"));
+                } else {
+                    return Err(ValidationError("E2", "fail"));
+                }
+            }
+
+            public fn acceptBuiltin(e: ValidationError) -> String effects() {
+                return e.code() + ":" + e.message;
+            }
+            """, StandardCharsets.UTF_8);
+
+        Files.writeString(pkgDir.resolve("DemoB.yame"), """
+            package demo.b;
+            import demo.a.make;
+            import demo.a.makeResult;
+            import demo.a.acceptBuiltin;
+
+            public record ValidationError(reason: String, severity: Int);
+
+            public fn runBuiltin() -> String effects() {
+                val e = make();
+                val viaProps = e.code + "|" + e.message;
+                val viaMethods = e.code() + "|" + e.message();
+                val echoed = acceptBuiltin(e);
+                val fromRes = match (makeResult(false)) {
+                    case Ok(v) => { v.value },
+                    case Err(err) => { err.code + "/" + err.message() + "/" + acceptBuiltin(err) }
+                };
+                return viaProps + ";" + viaMethods + ";" + echoed + ";" + fromRes;
+            }
+
+            public fn runBoth() -> String effects() {
+                val e = make();
+                val localErr = ValidationError("oops", 2);
+                val localPart = localErr.reason + "#" + localErr.severity.toString();
+                val chained = make().code + "/" + make().message() + "/" + acceptBuiltin(make());
+                return e.code() + ":" + e.message + " vs " + localPart + " -> " + acceptBuiltin(e) + " [" + chained + "]";
+            }
+            """, StandardCharsets.UTF_8);
+
+        CliResult checkRes = runCheck(pkgDir);
+        assertEquals(ExitCode.SUCCESS, checkRes.exitCode,
+            "Direction A (record shadow + imported built-in ValidationError) must pass check: " + checkRes.stdout);
+
+        Path outDir = tempDir.resolve("dir_a_record_out");
+        CliResult buildRes = runBuildJava25(pkgDir, outDir);
+        assertEquals(ExitCode.SUCCESS, buildRes.exitCode,
+            "Direction A (record shadow) must build for java25: " + buildRes.stdout + "\n" + buildRes.stderr);
+
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{outDir.toUri().toURL()}, getClass().getClassLoader())) {
+            Object res1 = invokeFn(loader, "demo.b.runBuiltin$Fn", new Class<?>[]{});
+            assertEquals("E1|bad;E1|bad;E1:bad;E2/fail/E2:fail", res1);
+
+            Object res2 = invokeFn(loader, "demo.b.runBoth$Fn", new Class<?>[]{});
+            assertEquals("E1:bad vs oops#2 -> E1:bad [E1/bad/E1:bad]", res2);
+        }
+    }
+
+    @Test
+    void directionALocalEnumShadowsValidationErrorWhileCallingImportedBuiltinFunctionsOnJvm25() throws Exception {
+        Path pkgDir = tempDir.resolve("dir_a_enum_exec");
+        Files.createDirectories(pkgDir);
+
+        Files.writeString(pkgDir.resolve("DemoA.yame"), """
+            package demo.enuma;
+
+            public fn make() -> ValidationError effects() {
+                return ValidationError("E9", "broken");
+            }
+
+            public fn acceptBuiltin(e: ValidationError) -> String effects() {
+                return e.code() + ":" + e.message;
+            }
+            """, StandardCharsets.UTF_8);
+
+        Files.writeString(pkgDir.resolve("DemoB.yame"), """
+            package demo.enumb;
+            import demo.enuma.make;
+            import demo.enuma.acceptBuiltin;
+
+            public enum ValidationError {
+                LocalErr(msg: String)
+            }
+
+            public fn runEnumShadow() -> String effects() {
+                val e = make();
+                val localErr = ValidationError.LocalErr("local-msg");
+                val localText = match (localErr) {
+                    case LocalErr(m) => { m }
+                };
+                return e.code + "/" + e.code() + "/" + e.message + "/" + e.message() + "/" + acceptBuiltin(e) + "/" + localText;
+            }
+            """, StandardCharsets.UTF_8);
+
+        CliResult checkRes = runCheck(pkgDir);
+        assertEquals(ExitCode.SUCCESS, checkRes.exitCode,
+            "Direction A (enum shadow + imported built-in ValidationError) must pass check: " + checkRes.stdout);
+
+        Path outDir = tempDir.resolve("dir_a_enum_out");
+        CliResult buildRes = runBuildJava25(pkgDir, outDir);
+        assertEquals(ExitCode.SUCCESS, buildRes.exitCode,
+            "Direction A (enum shadow) must build for java25: " + buildRes.stdout + "\n" + buildRes.stderr);
+
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{outDir.toUri().toURL()}, getClass().getClassLoader())) {
+            Object res = invokeFn(loader, "demo.enumb.runEnumShadow$Fn", new Class<?>[]{});
+            assertEquals("E9/E9/broken/broken/E9:broken/local-msg", res);
+        }
+    }
+
+    @Test
+    void directionARejectsMixingLocalAndBuiltinValidationErrorTypesAndFields() throws Exception {
+        String demoA = """
+            package demo.nega;
+
+            public fn make() -> ValidationError effects() {
+                return ValidationError("E1", "bad");
+            }
+
+            public fn acceptBuiltin(e: ValidationError) -> String effects() {
+                return e.code() + ":" + e.message;
+            }
+            """;
+
+        // 1. Passing local demo.negb.ValidationError to demo.nega.acceptBuiltin(builtin ValidationError)
+        Path case1 = tempDir.resolve("dir_a_neg_pass_local_to_builtin");
+        Files.createDirectories(case1);
+        Files.writeString(case1.resolve("DemoA.yame"), demoA, StandardCharsets.UTF_8);
+        Files.writeString(case1.resolve("DemoB.yame"), """
+            package demo.negb;
+            import demo.nega.acceptBuiltin;
+
+            public record ValidationError(reason: String, severity: Int);
+
+            public fn bad() -> String effects() {
+                val localErr = ValidationError("oops", 2);
+                return acceptBuiltin(localErr);
+            }
+            """, StandardCharsets.UTF_8);
+        CliResult r1 = runCheck(case1);
+        assertEquals(ExitCode.INVALID, r1.exitCode,
+            "Passing local demo.negb.ValidationError to acceptBuiltin must fail: " + r1.stdout);
+
+        // 2. Passing imported built-in ValidationError to local function expecting demo.negb.ValidationError
+        Path case2 = tempDir.resolve("dir_a_neg_pass_builtin_to_local");
+        Files.createDirectories(case2);
+        Files.writeString(case2.resolve("DemoA.yame"), demoA, StandardCharsets.UTF_8);
+        Files.writeString(case2.resolve("DemoB.yame"), """
+            package demo.negb;
+            import demo.nega.make;
+
+            public record ValidationError(reason: String, severity: Int);
+
+            public fn takeLocal(e: ValidationError) -> String effects() {
+                return e.reason;
+            }
+
+            public fn bad() -> String effects() {
+                val e = make();
+                return takeLocal(e);
+            }
+            """, StandardCharsets.UTF_8);
+        CliResult r2 = runCheck(case2);
+        assertEquals(ExitCode.INVALID, r2.exitCode,
+            "Passing built-in ValidationError to local takeLocal(ValidationError) must fail: " + r2.stdout);
+
+        // 3. Accessing .reason (local field) on imported built-in ValidationError
+        Path case3 = tempDir.resolve("dir_a_neg_builtin_local_field");
+        Files.createDirectories(case3);
+        Files.writeString(case3.resolve("DemoA.yame"), demoA, StandardCharsets.UTF_8);
+        Files.writeString(case3.resolve("DemoB.yame"), """
+            package demo.negb;
+            import demo.nega.make;
+
+            public record ValidationError(reason: String, severity: Int);
+
+            public fn bad() -> String effects() {
+                val e = make();
+                return e.reason;
+            }
+            """, StandardCharsets.UTF_8);
+        CliResult r3 = runCheck(case3);
+        assertEquals(ExitCode.INVALID, r3.exitCode,
+            "Accessing .reason on built-in ValidationError must fail: " + r3.stdout);
+        assertTrue(r3.stdout.contains("YAME-TYPE-025"), "Expected YAME-TYPE-025: " + r3.stdout);
+
+        // 4. Accessing .code or .code() on local user record ValidationError
+        Path case4 = tempDir.resolve("dir_a_neg_local_builtin_field");
+        Files.createDirectories(case4);
+        Files.writeString(case4.resolve("DemoA.yame"), demoA, StandardCharsets.UTF_8);
+        Files.writeString(case4.resolve("DemoB.yame"), """
+            package demo.negb;
+            import demo.nega.make;
+
+            public record ValidationError(reason: String, severity: Int);
+
+            public fn bad() -> String effects() {
+                val localErr = ValidationError("oops", 2);
+                return localErr.code;
+            }
+            """, StandardCharsets.UTF_8);
+        CliResult r4 = runCheck(case4);
+        assertEquals(ExitCode.INVALID, r4.exitCode,
+            "Accessing .code on local record ValidationError must fail: " + r4.stdout);
+        assertTrue(r4.stdout.contains("YAME-TYPE-025"), "Expected YAME-TYPE-025: " + r4.stdout);
+
+        Path case5 = tempDir.resolve("dir_a_neg_local_builtin_method");
+        Files.createDirectories(case5);
+        Files.writeString(case5.resolve("DemoA.yame"), demoA, StandardCharsets.UTF_8);
+        Files.writeString(case5.resolve("DemoB.yame"), """
+            package demo.negb;
+            import demo.nega.make;
+
+            public record ValidationError(reason: String, severity: Int);
+
+            public fn bad() -> String effects() {
+                val localErr = ValidationError("oops", 2);
+                return localErr.code();
+            }
+            """, StandardCharsets.UTF_8);
+        CliResult r5 = runCheck(case5);
+        assertEquals(ExitCode.INVALID, r5.exitCode,
+            "Calling .code() on local record ValidationError must fail: " + r5.stdout);
+        assertTrue(r5.stdout.contains("YAME-TYPE-025"), "Expected YAME-TYPE-025: " + r5.stdout);
+    }
+
+    @Test
+    void directionAIfcPreservesTaintSeparationBetweenImportedBuiltinAndShadowedLocalValidationError() throws Exception {
+        // Case 1: demo.a returns clean built-in ValidationError, while demo.b declares local
+        // record ValidationError(flag: Untrusted<Bool>).
+        // Built-in e.code / e.code() stays clean (allowed in FsWrite guard), while localErr.flag stays tainted!
+        Path cleanPkg = tempDir.resolve("dir_a_ifc_clean_builtin");
+        Files.createDirectories(cleanPkg);
+        Files.writeString(cleanPkg.resolve("DemoA.yame"), """
+            package demo.ifca;
+
+            public fn makeClean() -> ValidationError effects() {
+                return ValidationError("OK", "clean");
+            }
+            """, StandardCharsets.UTF_8);
+        Files.writeString(cleanPkg.resolve("DemoB.yame"), """
+            package demo.ifcb;
+            import demo.ifca.makeClean;
+
+            public record ValidationError(flag: Untrusted<Bool>);
+
+            public fn writeIt(s: String) -> String effects(FsWrite) { return s; }
+
+            public fn okCleanBuiltin() -> String effects(FsWrite) {
+                val e = makeClean();
+                if (e == makeClean() && e.code() == "OK") {
+                    return writeIt(e.message);
+                } else {
+                    return "skip";
+                }
+            }
+            """, StandardCharsets.UTF_8);
+        CliResult cleanRes = runCheck(cleanPkg);
+        assertEquals(ExitCode.SUCCESS, cleanRes.exitCode,
+            "Imported clean built-in ValidationError must stay clean even when local ValidationError has Untrusted<Bool>: " + cleanRes.stdout);
+
+        // Case 2: localErr.flag stays tainted
+        Path localTaintPkg = tempDir.resolve("dir_a_ifc_local_taint");
+        Files.createDirectories(localTaintPkg);
+        Files.writeString(localTaintPkg.resolve("DemoA.yame"), Files.readString(cleanPkg.resolve("DemoA.yame")), StandardCharsets.UTF_8);
+        Files.writeString(localTaintPkg.resolve("DemoB.yame"), """
+            package demo.ifcb;
+            import demo.ifca.makeClean;
+
+            public record ValidationError(flag: Untrusted<Bool>);
+
+            public fn writeIt(s: String) -> String effects(FsWrite) { return s; }
+
+            public fn badLocalTaint(localErr: ValidationError) -> String effects(FsWrite) {
+                if (localErr.flag.raw) {
+                    return writeIt("bad");
+                } else {
+                    return "skip";
+                }
+            }
+            """, StandardCharsets.UTF_8);
+        CliResult localTaintRes = runCheck(localTaintPkg);
+        assertEquals(ExitCode.INVALID, localTaintRes.exitCode,
+            "Local shadowed ValidationError(flag: Untrusted<Bool>) must stay tainted: " + localTaintRes.stdout);
+        assertTrue(localTaintRes.stdout.contains("YAME-IFC-PC-001"), "Expected YAME-IFC-PC-001: " + localTaintRes.stdout);
+
+        // Case 3: demo.a returns built-in ValidationError(raw.raw, "ok") called inside demo.b -> taint must not drop!
+        Path builtinTaintPkg = tempDir.resolve("dir_a_ifc_builtin_taint");
+        Files.createDirectories(builtinTaintPkg);
+        Files.writeString(builtinTaintPkg.resolve("DemoA.yame"), """
+            package demo.ifca2;
+
+            public fn makeTainted(raw: Untrusted<String>) -> ValidationError effects() {
+                return ValidationError(raw.raw, "ok");
+            }
+            """, StandardCharsets.UTF_8);
+        Files.writeString(builtinTaintPkg.resolve("DemoB.yame"), """
+            package demo.ifcb2;
+            import demo.ifca2.makeTainted;
+
+            public record ValidationError(reason: String, severity: Int);
+
+            public fn writeIt(s: String) -> String effects(FsWrite) { return s; }
+
+            public fn badBuiltinTaint(raw: Untrusted<String>) -> String effects(FsWrite) {
+                val e = makeTainted(raw);
+                if (e.code() == "ADMIN") {
+                    return writeIt("pwn");
+                } else {
+                    return "safe";
+                }
+            }
+            """, StandardCharsets.UTF_8);
+        CliResult builtinTaintRes = runCheck(builtinTaintPkg);
+        assertEquals(ExitCode.INVALID, builtinTaintRes.exitCode,
+            "Tainted built-in ValidationError returned from demo.a into shadowed demo.b must trigger YAME-IFC-PC-001: " + builtinTaintRes.stdout);
+        assertTrue(builtinTaintRes.stdout.contains("YAME-IFC-PC-001"), "Expected YAME-IFC-PC-001: " + builtinTaintRes.stdout);
+    }
+
+    @Test
+    void directionBBuiltinModuleCallsImportedUserValidationErrorAndLocalBuiltinOnJvm25() throws Exception {
+        Path pkgDir = tempDir.resolve("dir_b_exec");
+        Files.createDirectories(pkgDir);
+
+        Files.writeString(pkgDir.resolve("DemoA.yame"), """
+            package demo.reva;
+
+            public record ValidationError(reason: String);
+
+            public fn makeUser() -> ValidationError effects() {
+                return ValidationError("custom");
+            }
+
+            public fn acceptUser(e: ValidationError) -> String effects() {
+                return e.reason;
+            }
+            """, StandardCharsets.UTF_8);
+
+        Files.writeString(pkgDir.resolve("DemoB.yame"), """
+            package demo.revb;
+            import demo.reva.makeUser;
+            import demo.reva.acceptUser;
+
+            public fn runReverse() -> String effects() {
+                val u = makeUser();
+                val b = ValidationError("B1", "msg");
+                return u.reason + "|" + acceptUser(u) + "|" + b.code + "|" + b.code() + "|" + b.message + "|" + b.message();
+            }
+            """, StandardCharsets.UTF_8);
+
+        CliResult checkRes = runCheck(pkgDir);
+        assertEquals(ExitCode.SUCCESS, checkRes.exitCode,
+            "Direction B must pass check: " + checkRes.stdout);
+
+        Path outDir = tempDir.resolve("dir_b_out");
+        CliResult buildRes = runBuildJava25(pkgDir, outDir);
+        assertEquals(ExitCode.SUCCESS, buildRes.exitCode,
+            "Direction B must build for java25: " + buildRes.stdout + "\n" + buildRes.stderr);
+
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{outDir.toUri().toURL()}, getClass().getClassLoader())) {
+            Object res = invokeFn(loader, "demo.revb.runReverse$Fn", new Class<?>[]{});
+            assertEquals("custom|custom|B1|B1|msg|msg", res);
+        }
+
+        // Negative Direction B: u.code rejected with YAME-TYPE-025, and passing b (built-in) to acceptUser rejected
+        Path negFieldDir = tempDir.resolve("dir_b_neg_field");
+        Files.createDirectories(negFieldDir);
+        Files.writeString(negFieldDir.resolve("DemoA.yame"), Files.readString(pkgDir.resolve("DemoA.yame")), StandardCharsets.UTF_8);
+        Files.writeString(negFieldDir.resolve("DemoB.yame"), """
+            package demo.revb;
+            import demo.reva.makeUser;
+
+            public fn badField() -> String effects() {
+                val u = makeUser();
+                return u.code;
+            }
+            """, StandardCharsets.UTF_8);
+        CliResult negFieldRes = runCheck(negFieldDir);
+        assertEquals(ExitCode.INVALID, negFieldRes.exitCode,
+            "Direction B u.code must fail: " + negFieldRes.stdout);
+        assertTrue(negFieldRes.stdout.contains("YAME-TYPE-025"), "Expected YAME-TYPE-025: " + negFieldRes.stdout);
+
+        Path negPassDir = tempDir.resolve("dir_b_neg_pass");
+        Files.createDirectories(negPassDir);
+        Files.writeString(negPassDir.resolve("DemoA.yame"), Files.readString(pkgDir.resolve("DemoA.yame")), StandardCharsets.UTF_8);
+        Files.writeString(negPassDir.resolve("DemoB.yame"), """
+            package demo.revb;
+            import demo.reva.acceptUser;
+
+            public fn badPass() -> String effects() {
+                val b = ValidationError("B1", "msg");
+                return acceptUser(b);
+            }
+            """, StandardCharsets.UTF_8);
+        CliResult negPassRes = runCheck(negPassDir);
+        assertEquals(ExitCode.INVALID, negPassRes.exitCode,
+            "Direction B passing built-in ValidationError to acceptUser(demo.reva.ValidationError) must fail: " + negPassRes.stdout);
+    }
+
+    // =========================================================================
+    // 6. [P0/P1] Pre-push reviewer regressions: aliases, wrapper match, default pkg, enum variant, standalone TypeNormalizer
+    // =========================================================================
+
+    @Test
+    void typeAliasesToBuiltinValidationErrorValidatedUntrustedCompileAndRunOnJvm25() throws Exception {
+        Path file = tempDir.resolve("builtin_type_aliases.yame");
+        Files.writeString(file, """
+            package demo.alias;
+
+            type VErr = ValidationError;
+            type SafeBool = Validated<Bool>;
+            type RawStr = Untrusted<String>;
+
+            public fn runAliases() -> String effects() {
+                val b: SafeBool = Validated(true);
+                val flag = if (b) { "T" } else { "F" };
+                val bMatched = match (b) {
+                    case Validated(v) => { if (v) { "M1" } else { "M0" } }
+                };
+                val r: RawStr = Untrusted("hi");
+                val rMatched = match (r) {
+                    case Untrusted(s) => { s }
+                };
+                val e: VErr = ValidationError("A1", "aliased");
+                val eMatched = match (e) {
+                    case ValidationError(c, m) => { c + ":" + m }
+                };
+                return flag + "|" + b.value.toString() + "|" + b.value().toString() + "|" + bMatched
+                    + "|" + r.raw + "|" + r.raw() + "|" + rMatched
+                    + "|" + e.code + "|" + e.code() + "|" + e.message + "|" + e.message() + "|" + eMatched;
+            }
+            """, StandardCharsets.UTF_8);
+
+        CliResult checkRes = runCheck(file);
+        assertEquals(ExitCode.SUCCESS, checkRes.exitCode,
+            "Aliases to built-in ValidationError/Validated/Untrusted must pass check: " + checkRes.stdout);
+
+        Path outDir = tempDir.resolve("builtin_type_aliases_out");
+        CliResult buildRes = runBuildJava25(file, outDir);
+        assertEquals(ExitCode.SUCCESS, buildRes.exitCode,
+            "Aliases to built-in wrappers/ValidationError must build for java25: " + buildRes.stdout + "\n" + buildRes.stderr);
+
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{outDir.toUri().toURL()}, getClass().getClassLoader())) {
+            Object res = invokeFn(loader, "demo.alias.runAliases$Fn", new Class<?>[]{});
+            assertEquals("T|true|true|M1|hi|hi|hi|A1|A1|aliased|aliased|A1:aliased", res);
+        }
+    }
+
+    @Test
+    void locallyShadowedValidatedAndUntrustedStillMatchImportedBuiltinWrappersOnJvm25() throws Exception {
+        Path pkgDir = tempDir.resolve("shadow_wrapper_match");
+        Files.createDirectories(pkgDir);
+
+        Files.writeString(pkgDir.resolve("WrapA.yame"), """
+            package demo.wrapa;
+
+            public fn makeVal() -> Validated<String> effects() {
+                return Validated("clean");
+            }
+
+            public fn makeRaw() -> Untrusted<Int> effects() {
+                return Untrusted(42);
+            }
+            """, StandardCharsets.UTF_8);
+
+        Files.writeString(pkgDir.resolve("WrapB.yame"), """
+            package demo.wrapb;
+            import demo.wrapa.makeVal;
+            import demo.wrapa.makeRaw;
+
+            public record Validated(tag: String);
+            public record Untrusted(tag: String);
+
+            public fn runMatch() -> String effects() {
+                val v = makeVal();
+                val u = makeRaw();
+                val vStr = match (v) {
+                    case Validated(s) => { s }
+                };
+                val uStr = match (u) {
+                    case Untrusted(n) => { n.toString() }
+                };
+                val localV = Validated("lv");
+                val localU = Untrusted("lu");
+                return vStr + "|" + uStr + "|" + localV.tag + "|" + localU.tag;
+            }
+            """, StandardCharsets.UTF_8);
+
+        CliResult checkRes = runCheck(pkgDir);
+        assertEquals(ExitCode.SUCCESS, checkRes.exitCode,
+            "Locally shadowed Validated/Untrusted matching imported built-in wrappers must pass check: " + checkRes.stdout);
+
+        Path outDir = tempDir.resolve("shadow_wrapper_match_out");
+        CliResult buildRes = runBuildJava25(pkgDir, outDir);
+        assertEquals(ExitCode.SUCCESS, buildRes.exitCode,
+            "Locally shadowed Validated/Untrusted matching imported built-in wrappers must build: " + buildRes.stdout + "\n" + buildRes.stderr);
+
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{outDir.toUri().toURL()}, getClass().getClassLoader())) {
+            Object res = invokeFn(loader, "demo.wrapb.runMatch$Fn", new Class<?>[]{});
+            assertEquals("clean|42|lv|lu", res);
+        }
+    }
+
+    @Test
+    void defaultPackageUserValidationErrorWorksAcrossNamedPackageBoundaryOnJvm25() throws Exception {
+        String defaultSrc = """
+            package placeholder;
+
+            public record ValidationError(detail: String);
+
+            public fn makeDefaultErr() -> ValidationError effects() {
+                return ValidationError("from-default");
+            }
+
+            public fn makeDefaultOpt() -> Option<ValidationError> effects() {
+                return Some(ValidationError("opt-default"));
+            }
+            """;
+        var defParser = new yame.parser.Parser(new yame.parser.Lexer(defaultSrc, "DefaultErr.yame"), "DefaultErr.yame");
+        var parsedDef = defParser.parse();
+        assertTrue(defParser.getDiagnostics().isEmpty(), "Parser diagnostics: " + defParser.getDiagnostics());
+        var defaultUnit = new yame.ast.CompilationUnit(
+            new yame.ast.ModuleDecl("", parsedDef.span()),
+            parsedDef.imports(), parsedDef.declarations(), parsedDef.span()
+        );
+
+        String callerSrc = """
+            package demo.calldef;
+            import placeholder.makeDefaultErr;
+            import placeholder.makeDefaultOpt;
+
+            public fn runDefaultBoundary() -> String effects() {
+                val d = makeDefaultErr();
+                val fromOpt = match (makeDefaultOpt()) {
+                    case Some(e) => { e.detail },
+                    case None() => { "none" }
+                };
+                val b = ValidationError("B1", "builtin");
+                return d.detail + "|" + fromOpt + "|" + b.code + ":" + b.message();
+            }
+            """;
+        var callerParser = new yame.parser.Parser(new yame.parser.Lexer(callerSrc, "Caller.yame"), "Caller.yame");
+        var parsedCaller = callerParser.parse();
+        assertTrue(callerParser.getDiagnostics().isEmpty(), "Parser diagnostics: " + callerParser.getDiagnostics());
+        var rewiredImports = parsedCaller.imports().stream()
+            .map(imp -> new yame.ast.ImportDecl("", imp.names(), imp.isWildcard(), imp.span()))
+            .toList();
+        var callerUnit = new yame.ast.CompilationUnit(
+            parsedCaller.moduleDecl(), rewiredImports, parsedCaller.declarations(), parsedCaller.span()
+        );
+
+        var units = java.util.List.of(defaultUnit, callerUnit);
+        var tc = new yame.typechecker.TypeChecker();
+        tc.checkAll(units);
+        assertTrue(tc.getDiagnostics().isEmpty(),
+            "Default-package ValidationError imported into named package must pass TypeChecker: " + tc.getDiagnostics());
+
+        Path outDir = tempDir.resolve("default_pkg_valerr_out");
+        Files.createDirectories(outDir);
+        var gen = new yame.codegen.Java25CodeGenerator();
+        gen.setTarget("java25");
+        gen.setOutputDir(outDir);
+        gen.setTypedProgram(tc.getTypedIR().typedProgram());
+        gen.registerUnits(units);
+        gen.generate(defaultUnit);
+        gen.generate(callerUnit);
+
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{outDir.toUri().toURL()}, getClass().getClassLoader())) {
+            Object res = invokeFn(loader, "demo.calldef.runDefaultBoundary$Fn", new Class<?>[]{});
+            assertEquals("from-default|opt-default|B1:builtin", res);
+        }
+    }
+
+    @Test
+    void ifcPreservesBuiltinValidationErrorTaintDespiteInScopeEnumVariantAndDefaultPkgRecord() throws Exception {
+        // (a) In-scope enum defines a variant named ValidationError(tag, extra);
+        // built-in ValidationError("clean", raw.raw) must NOT drop .message taint (direct field, method, and pattern match)
+        Path variantCase = tempDir.resolve("ifc_enum_variant_valerr");
+        Files.createDirectories(variantCase);
+        Files.writeString(variantCase.resolve("Mod.yame"), """
+            package demo.ifcv;
+
+            public enum OtherErr {
+                ValidationError(tag: String, extra: Int)
+            }
+
+            public fn writeIt(s: String) -> String effects(FsWrite) { return s; }
+
+            public fn badField(raw: Untrusted<String>) -> String effects(FsWrite) {
+                val err = ValidationError("clean", raw.raw);
+                if (err.message == "x") {
+                    return writeIt("pwn");
+                } else {
+                    return "ok";
+                }
+            }
+            """, StandardCharsets.UTF_8);
+        CliResult vFieldRes = runCheck(variantCase);
+        assertEquals(ExitCode.INVALID, vFieldRes.exitCode,
+            "In-scope enum variant named ValidationError must not drop built-in ValidationError.message taint: " + vFieldRes.stdout);
+        assertTrue(vFieldRes.stdout.contains("YAME-IFC-PC-001"), "Expected YAME-IFC-PC-001: " + vFieldRes.stdout);
+
+        Path variantPatCase = tempDir.resolve("ifc_enum_variant_valerr_pat");
+        Files.createDirectories(variantPatCase);
+        Files.writeString(variantPatCase.resolve("Mod.yame"), """
+            package demo.ifcvp;
+
+            public enum OtherErr {
+                ValidationError(tag: String, extra: Int)
+            }
+
+            public fn writeIt(s: String) -> String effects(FsWrite) { return s; }
+
+            public fn badPat(raw: Untrusted<String>) -> String effects(FsWrite) {
+                val err = ValidationError("clean", raw.raw);
+                return match (err) {
+                    case ValidationError(c, m) => {
+                        if (m == "x") { writeIt("pwn") } else { c }
+                    }
+                };
+            }
+            """, StandardCharsets.UTF_8);
+        CliResult vPatRes = runCheck(variantPatCase);
+        assertEquals(ExitCode.INVALID, vPatRes.exitCode,
+            "Pattern match on built-in ValidationError must not be hijacked by in-scope enum variant ValidationError: " + vPatRes.stdout);
+        assertTrue(vPatRes.stdout.contains("YAME-IFC-PC-001"), "Expected YAME-IFC-PC-001: " + vPatRes.stdout);
+
+        // (b) Unimported default-package record ValidationError(reason, severity) must not hijack
+        // built-in ValidationError(raw.raw, "clean") in another package
+        String defRecSrc = """
+            package placeholder;
+            public record ValidationError(reason: String, severity: Int);
+            """;
+        var defRecParser = new yame.parser.Parser(new yame.parser.Lexer(defRecSrc, "DefaultRec.yame"), "DefaultRec.yame");
+        var parsedDefRec = defRecParser.parse();
+        assertTrue(defRecParser.getDiagnostics().isEmpty(), "Parser diagnostics: " + defRecParser.getDiagnostics());
+        var defaultRecUnit = new yame.ast.CompilationUnit(
+            new yame.ast.ModuleDecl("", parsedDefRec.span()),
+            parsedDefRec.imports(), parsedDefRec.declarations(), parsedDefRec.span()
+        );
+
+        String otherPkgSrc = """
+            package demo.other;
+
+            public fn writeIt(s: String) -> String effects(FsWrite) { return s; }
+
+            public fn bad(raw: Untrusted<String>) -> String effects(FsWrite) {
+                val err = ValidationError(raw.raw, "clean");
+                if (err.code == "ADMIN") {
+                    return writeIt("pwn");
+                } else {
+                    return "ok";
+                }
+            }
+            """;
+        var otherParser = new yame.parser.Parser(new yame.parser.Lexer(otherPkgSrc, "OtherPkg.yame"), "OtherPkg.yame");
+        var otherUnit = otherParser.parse();
+        assertTrue(otherParser.getDiagnostics().isEmpty(), "Parser diagnostics: " + otherParser.getDiagnostics());
+
+        var tc = new yame.typechecker.TypeChecker();
+        tc.checkAll(java.util.List.of(defaultRecUnit, otherUnit));
+        assertTrue(
+            tc.getDiagnostics().stream().anyMatch(d -> "YAME-IFC-PC-001".equals(d.id())),
+            "Unimported default-package record ValidationError must not drop built-in ValidationError.code taint: " + tc.getDiagnostics()
+        );
+    }
+
+    @Test
+    void standaloneTypeNormalizerAndIfcPcCheckerRespectUserShadowedValidationErrorWithoutTypeTargets() throws Exception {
+        String src = """
+            package demo.standalone;
+
+            public record ValidationError(reason: String, flag: Untrusted<Bool>);
+
+            public fn writeIt() -> Int effects(FsWrite) { return 1; }
+
+            public fn bad(e: ValidationError) -> Int effects(FsWrite) {
+                if (e.flag.raw) {
+                    return writeIt();
+                } else {
+                    return 0;
+                }
+            }
+            """;
+        var lexer = new yame.parser.Lexer(src, "Standalone.yame");
+        var parser = new yame.parser.Parser(lexer, "Standalone.yame");
+        var unit = parser.parse();
+        assertTrue(parser.getDiagnostics().isEmpty(), "Parser diagnostics: " + parser.getDiagnostics());
+
+        var normalizer = yame.typechecker.TypeNormalizer.fromUnits(java.util.List.of(unit));
+        var valErrType = new yame.ast.SimpleTypeExpr("ValidationError", null);
+        var reasonType = normalizer.resolveFieldType(valErrType, "reason");
+        assertTrue(reasonType instanceof yame.ast.SimpleTypeExpr s && "String".equals(s.name()),
+            "Standalone TypeNormalizer.fromUnits must resolve shadowed record field 'reason', got: " + reasonType);
+        assertEquals(null, normalizer.resolveFieldType(valErrType, "code"),
+            "Standalone TypeNormalizer.fromUnits must NOT resolve built-in 'code' on shadowed record ValidationError");
+
+        var ifc = new yame.typechecker.IfcPcChecker();
+        ifc.checkAll(java.util.List.of(unit));
+        assertTrue(
+            ifc.getDiagnostics().stream().anyMatch(d -> "YAME-IFC-PC-001".equals(d.id())),
+            "Standalone IfcPcChecker.checkAll(units) must detect YAME-IFC-PC-001 on shadowed ValidationError.flag: " + ifc.getDiagnostics()
+        );
     }
 }

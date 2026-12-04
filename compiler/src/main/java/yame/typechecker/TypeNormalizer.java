@@ -20,6 +20,7 @@ public final class TypeNormalizer {
     private final Map<String, RecordDecl> qualifiedRecordDecls;
     private final Map<String, DataDecl> qualifiedDataDecls;
     private final Map<String, EnumDecl> qualifiedEnumDecls;
+    private final boolean hasResolvedTypeTargets;
 
     public TypeNormalizer(
         Map<String, TypeAliasDecl> typeAliases,
@@ -29,7 +30,7 @@ public final class TypeNormalizer {
     ) {
         this(typeAliases, recordDecls, dataDecls, enumDecls,
             new IdentityHashMap<>(), new IdentityHashMap<>(),
-            Map.of(), Map.of(), Map.of(), Map.of());
+            Map.of(), Map.of(), Map.of(), Map.of(), false);
     }
 
     public TypeNormalizer(
@@ -44,6 +45,27 @@ public final class TypeNormalizer {
         Map<String, DataDecl> qualifiedDataDecls,
         Map<String, EnumDecl> qualifiedEnumDecls
     ) {
+        this(
+            typeAliases, recordDecls, dataDecls, enumDecls,
+            typeTargets, declModules,
+            qualifiedTypeAliases, qualifiedRecordDecls, qualifiedDataDecls, qualifiedEnumDecls,
+            typeTargets != null && !typeTargets.isEmpty()
+        );
+    }
+
+    public TypeNormalizer(
+        Map<String, TypeAliasDecl> typeAliases,
+        Map<String, RecordDecl> recordDecls,
+        Map<String, DataDecl> dataDecls,
+        Map<String, EnumDecl> enumDecls,
+        IdentityHashMap<TypeExpr, TopLevelDecl> typeTargets,
+        IdentityHashMap<TopLevelDecl, String> declModules,
+        Map<String, TypeAliasDecl> qualifiedTypeAliases,
+        Map<String, RecordDecl> qualifiedRecordDecls,
+        Map<String, DataDecl> qualifiedDataDecls,
+        Map<String, EnumDecl> qualifiedEnumDecls,
+        boolean hasResolvedTypeTargets
+    ) {
         this.typeAliases = typeAliases != null ? Collections.unmodifiableMap(new LinkedHashMap<>(typeAliases)) : Map.of();
         this.recordDecls = recordDecls != null ? Collections.unmodifiableMap(new LinkedHashMap<>(recordDecls)) : Map.of();
         this.dataDecls = dataDecls != null ? Collections.unmodifiableMap(new LinkedHashMap<>(dataDecls)) : Map.of();
@@ -54,6 +76,7 @@ public final class TypeNormalizer {
         this.qualifiedRecordDecls = qualifiedRecordDecls != null ? Collections.unmodifiableMap(new LinkedHashMap<>(qualifiedRecordDecls)) : Map.of();
         this.qualifiedDataDecls = qualifiedDataDecls != null ? Collections.unmodifiableMap(new LinkedHashMap<>(qualifiedDataDecls)) : Map.of();
         this.qualifiedEnumDecls = qualifiedEnumDecls != null ? Collections.unmodifiableMap(new LinkedHashMap<>(qualifiedEnumDecls)) : Map.of();
+        this.hasResolvedTypeTargets = hasResolvedTypeTargets;
     }
 
     private static String qualify(String modulePath, String name) {
@@ -378,6 +401,30 @@ public final class TypeNormalizer {
         } else if (target != null) {
             return null;
         }
+        if (!hasResolvedTypeTargets) {
+            RecordDecl rec = qualifiedRecordDecls.getOrDefault(typeName, recordDecls.get(typeName));
+            if (rec != null) {
+                for (Param p : rec.params()) {
+                    if (p.name().equals(fieldName)) {
+                        return resolve(p.type());
+                    }
+                }
+                return null;
+            }
+            DataDecl data = qualifiedDataDecls.getOrDefault(typeName, dataDecls.get(typeName));
+            if (data != null) {
+                for (FieldDecl f : data.fields()) {
+                    if (f.name().equals(fieldName)) {
+                        return resolve(f.type());
+                    }
+                }
+                return null;
+            }
+            EnumDecl enumDecl = qualifiedEnumDecls.getOrDefault(typeName, enumDecls.get(typeName));
+            if (enumDecl != null) {
+                return null;
+            }
+        }
         if ("AdapterError".equals(typeName)) {
             if ("errorType".equals(fieldName) || "message".equals(fieldName)) {
                 return new SimpleTypeExpr("String", null);
@@ -390,19 +437,21 @@ public final class TypeNormalizer {
             }
             return null;
         }
-        RecordDecl rec = qualifiedRecordDecls.getOrDefault(typeName, recordDecls.get(typeName));
-        if (rec != null) {
-            for (Param p : rec.params()) {
-                if (p.name().equals(fieldName)) {
-                    return resolve(p.type());
+        if (hasResolvedTypeTargets) {
+            RecordDecl rec = qualifiedRecordDecls.getOrDefault(typeName, recordDecls.get(typeName));
+            if (rec != null) {
+                for (Param p : rec.params()) {
+                    if (p.name().equals(fieldName)) {
+                        return resolve(p.type());
+                    }
                 }
             }
-        }
-        DataDecl data = qualifiedDataDecls.getOrDefault(typeName, dataDecls.get(typeName));
-        if (data != null) {
-            for (FieldDecl f : data.fields()) {
-                if (f.name().equals(fieldName)) {
-                    return resolve(f.type());
+            DataDecl data = qualifiedDataDecls.getOrDefault(typeName, dataDecls.get(typeName));
+            if (data != null) {
+                for (FieldDecl f : data.fields()) {
+                    if (f.name().equals(fieldName)) {
+                        return resolve(f.type());
+                    }
                 }
             }
         }

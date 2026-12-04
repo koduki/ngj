@@ -90,12 +90,19 @@ public final class IfcPcChecker {
         return diagnostics;
     }
 
+    private boolean hasResolvedTypeTargets = false;
+
     public void checkAll(List<CompilationUnit> units) {
-        checkAll(units, TypedProgram.fromUnits(units));
+        checkAllInternal(units, TypedProgram.fromUnits(units), false);
     }
 
     public void checkAll(List<CompilationUnit> units, TypedProgram typedProgram) {
-        this.typedProgram = typedProgram != null ? typedProgram : TypedProgram.fromUnits(units);
+        checkAllInternal(units, typedProgram != null ? typedProgram : TypedProgram.fromUnits(units), typedProgram != null);
+    }
+
+    private void checkAllInternal(List<CompilationUnit> units, TypedProgram typedProgram, boolean resolvedTypeTargets) {
+        this.typedProgram = typedProgram;
+        this.hasResolvedTypeTargets = resolvedTypeTargets;
         fnDecls.clear();
         typeDecls.clear();
         protocolDecls.clear();
@@ -1085,11 +1092,16 @@ public final class IfcPcChecker {
                     yield false;
                 }
                 TypeExpr unwrapped = typedProgram.normalizer().unwrapToCarrier(resolvedExpected);
+                boolean isBuiltinValidationErrPat = shortCtor.equals("ValidationError")
+                    && (unwrapped == null
+                        ? resolveEnumDeclByName("ValidationError") == null
+                        : (typedProgram.resolveTypeTarget(unwrapped) == null
+                            && (hasResolvedTypeTargets || resolveEnumDeclByName("ValidationError") == null)));
                 boolean irrefutableProduct = !isUntrustedType(resolvedExpected)
                     && !(valueTree instanceof ValueTree.Leaf<LeafTaint> lf && lf.value().untrusted())
                     && (shortCtor.equals("Pair")
                         || shortCtor.equals("Validated")
-                        || shortCtor.equals("ValidationError")
+                        || isBuiltinValidationErrPat
                         || resolveRecordDecl(shortCtor, unwrapped) != null
                         || resolveDataDecl(shortCtor, unwrapped) != null);
                 boolean cleanTaggedSum = !isUntrustedType(resolvedExpected)
@@ -1272,27 +1284,49 @@ public final class IfcPcChecker {
         return base;
     }
 
+    private boolean isBuiltinCarrierType(TypeExpr carrier) {
+        if (!hasResolvedTypeTargets || carrier == null || typedProgram.resolveTypeTarget(carrier) != null) {
+            return false;
+        }
+        return switch (carrier) {
+            case SimpleTypeExpr s -> "ValidationError".equals(s.name()) || "AdapterError".equals(s.name());
+            case GenericTypeExpr g -> "Untrusted".equals(g.name())
+                || "Validated".equals(g.name())
+                || "Option".equals(g.name())
+                || "Result".equals(g.name());
+            case UnitTypeExpr _, CapabilityTypeExpr _, CaptureSetTypeExpr _,
+                 RefinedTypeExpr _, RangeTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> false;
+        };
+    }
+
     private RecordDecl resolveRecordDecl(String ctorName, TypeExpr carrier) {
         if (carrier != null) {
             TopLevelDecl target = typedProgram.resolveTypeTarget(carrier);
             if (target != null) {
                 return target instanceof RecordDecl tr ? tr : null;
             }
+            if (isBuiltinCarrierType(carrier)) {
+                return null;
+            }
         }
         if (ctorName != null) {
-            RecordDecl qRec = typedProgram.qualifiedRecordDecls().get(ctorName);
-            if (qRec != null) return qRec;
-            TopLevelDecl qDecl = qualifiedAllDecls.get(ctorName);
-            if (qDecl instanceof RecordDecl r) return r;
+            if (ctorName.contains(".")) {
+                RecordDecl qRec = typedProgram.qualifiedRecordDecls().get(ctorName);
+                if (qRec != null) return qRec;
+                TopLevelDecl qDecl = qualifiedAllDecls.get(ctorName);
+                if (qDecl instanceof RecordDecl r) return r;
+            }
             TopLevelDecl decl = typeDecls.get(ctorName);
             if (decl instanceof RecordDecl r) return r;
         }
         String carrierName = carrierTypeName(carrier);
         if (carrierName != null) {
-            RecordDecl qRec = typedProgram.qualifiedRecordDecls().get(carrierName);
-            if (qRec != null) return qRec;
-            TopLevelDecl qDecl = qualifiedAllDecls.get(carrierName);
-            if (qDecl instanceof RecordDecl r) return r;
+            if (carrierName.contains(".")) {
+                RecordDecl qRec = typedProgram.qualifiedRecordDecls().get(carrierName);
+                if (qRec != null) return qRec;
+                TopLevelDecl qDecl = qualifiedAllDecls.get(carrierName);
+                if (qDecl instanceof RecordDecl r) return r;
+            }
             TopLevelDecl decl = typeDecls.get(carrierName);
             if (decl instanceof RecordDecl r) return r;
         }
@@ -1305,21 +1339,28 @@ public final class IfcPcChecker {
             if (target != null) {
                 return target instanceof DataDecl td ? td : null;
             }
+            if (isBuiltinCarrierType(carrier)) {
+                return null;
+            }
         }
         if (ctorName != null) {
-            DataDecl qData = typedProgram.qualifiedDataDecls().get(ctorName);
-            if (qData != null) return qData;
-            TopLevelDecl qDecl = qualifiedAllDecls.get(ctorName);
-            if (qDecl instanceof DataDecl d) return d;
+            if (ctorName.contains(".")) {
+                DataDecl qData = typedProgram.qualifiedDataDecls().get(ctorName);
+                if (qData != null) return qData;
+                TopLevelDecl qDecl = qualifiedAllDecls.get(ctorName);
+                if (qDecl instanceof DataDecl d) return d;
+            }
             TopLevelDecl decl = typeDecls.get(ctorName);
             if (decl instanceof DataDecl d) return d;
         }
         String carrierName = carrierTypeName(carrier);
         if (carrierName != null) {
-            DataDecl qData = typedProgram.qualifiedDataDecls().get(carrierName);
-            if (qData != null) return qData;
-            TopLevelDecl qDecl = qualifiedAllDecls.get(carrierName);
-            if (qDecl instanceof DataDecl d) return d;
+            if (carrierName.contains(".")) {
+                DataDecl qData = typedProgram.qualifiedDataDecls().get(carrierName);
+                if (qData != null) return qData;
+                TopLevelDecl qDecl = qualifiedAllDecls.get(carrierName);
+                if (qDecl instanceof DataDecl d) return d;
+            }
             TopLevelDecl decl = typeDecls.get(carrierName);
             if (decl instanceof DataDecl d) return d;
         }
@@ -1330,10 +1371,12 @@ public final class IfcPcChecker {
 
     private EnumDecl resolveEnumDeclByName(String name) {
         if (name == null || name.isEmpty()) return null;
-        EnumDecl qEnum = typedProgram.qualifiedEnumDecls().get(name);
-        if (qEnum != null) return qEnum;
-        TopLevelDecl qDecl = qualifiedAllDecls.get(name);
-        if (qDecl instanceof EnumDecl e) return e;
+        if (name.contains(".")) {
+            EnumDecl qEnum = typedProgram.qualifiedEnumDecls().get(name);
+            if (qEnum != null) return qEnum;
+            TopLevelDecl qDecl = qualifiedAllDecls.get(name);
+            if (qDecl instanceof EnumDecl e) return e;
+        }
         TopLevelDecl decl = typeDecls.get(name);
         if (decl instanceof EnumDecl e) return e;
         TypeAliasDecl unitAlias = unitAliasDecls.get(name);
@@ -1390,13 +1433,18 @@ public final class IfcPcChecker {
             if (target != null) {
                 return target instanceof EnumDecl te ? te : null;
             }
+            if (isBuiltinCarrierType(carrier)) {
+                return null;
+            }
         }
         String carrierName = carrierTypeName(carrier);
         if (carrierName == null) return null;
-        EnumDecl qEnum = typedProgram.qualifiedEnumDecls().get(carrierName);
-        if (qEnum != null) return qEnum;
-        TopLevelDecl qDecl = qualifiedAllDecls.get(carrierName);
-        if (qDecl instanceof EnumDecl e) return e;
+        if (carrierName.contains(".")) {
+            EnumDecl qEnum = typedProgram.qualifiedEnumDecls().get(carrierName);
+            if (qEnum != null) return qEnum;
+            TopLevelDecl qDecl = qualifiedAllDecls.get(carrierName);
+            if (qDecl instanceof EnumDecl e) return e;
+        }
         TopLevelDecl decl = typeDecls.get(carrierName);
         if (decl instanceof EnumDecl e) return e;
         return null;
@@ -1475,13 +1523,17 @@ public final class IfcPcChecker {
             String found = findVariantFieldName(matchedEnum, ctorName, patternFieldName, index);
             if (found != null) return found;
         }
-        for (var e : allEnumDecls()) {
-            String found = findVariantFieldName(e, ctorName, patternFieldName, index);
-            if (found != null) return found;
+        if (!isBuiltinCarrierType(unwrapped)) {
+            for (var e : allEnumDecls()) {
+                String found = findVariantFieldName(e, ctorName, patternFieldName, index);
+                if (found != null) return found;
+            }
         }
         if ("ValidationError".equals(ctorName)
-            && (unwrapped == null || typedProgram.resolveTypeTarget(unwrapped) == null)
-            && resolveEnumDeclByName("ValidationError") == null) {
+            && (unwrapped == null
+                ? resolveEnumDeclByName("ValidationError") == null
+                : (typedProgram.resolveTypeTarget(unwrapped) == null
+                    && (hasResolvedTypeTargets || resolveEnumDeclByName("ValidationError") == null)))) {
             if (patternFieldName != null && (patternFieldName.equals("code") || patternFieldName.equals("message"))) {
                 return patternFieldName;
             }
@@ -1545,19 +1597,23 @@ public final class IfcPcChecker {
                 }
             }
         }
-        for (var e : allEnumDecls()) {
-            Map<String, TypeExpr> subst = buildEnumSubst(e, unwrapped);
-            for (var v : e.variants()) {
-                if (v.name().equals(ctorName)) {
-                    return v.fields().stream()
-                        .map(f -> typedProgram.resolveAlias(TypeNormalizer.substituteTypeParams(f.type(), subst)))
-                        .toList();
+        if (!isBuiltinCarrierType(unwrapped)) {
+            for (var e : allEnumDecls()) {
+                Map<String, TypeExpr> subst = buildEnumSubst(e, unwrapped);
+                for (var v : e.variants()) {
+                    if (v.name().equals(ctorName)) {
+                        return v.fields().stream()
+                            .map(f -> typedProgram.resolveAlias(TypeNormalizer.substituteTypeParams(f.type(), subst)))
+                            .toList();
+                    }
                 }
             }
         }
         if ("ValidationError".equals(ctorName)
-            && (unwrapped == null || typedProgram.resolveTypeTarget(unwrapped) == null)
-            && resolveEnumDeclByName("ValidationError") == null) {
+            && (unwrapped == null
+                ? resolveEnumDeclByName("ValidationError") == null
+                : (typedProgram.resolveTypeTarget(unwrapped) == null
+                    && (hasResolvedTypeTargets || resolveEnumDeclByName("ValidationError") == null)))) {
             return List.of(new SimpleTypeExpr("String", null), new SimpleTypeExpr("String", null));
         }
         return List.of();
@@ -1603,13 +1659,15 @@ public final class IfcPcChecker {
                     }
                 }
             }
-            for (var e : allEnumDecls()) {
-                Map<String, TypeExpr> subst = buildEnumSubst(e, unwrapped);
-                for (var v : e.variants()) {
-                    if (v.name().equals(ctorName)) {
-                        for (var f : v.fields()) {
-                            if (f.name().equals(fieldName)) {
-                                return typedProgram.resolveAlias(TypeNormalizer.substituteTypeParams(f.type(), subst));
+            if (!isBuiltinCarrierType(unwrapped)) {
+                for (var e : allEnumDecls()) {
+                    Map<String, TypeExpr> subst = buildEnumSubst(e, unwrapped);
+                    for (var v : e.variants()) {
+                        if (v.name().equals(ctorName)) {
+                            for (var f : v.fields()) {
+                                if (f.name().equals(fieldName)) {
+                                    return typedProgram.resolveAlias(TypeNormalizer.substituteTypeParams(f.type(), subst));
+                                }
                             }
                         }
                     }
@@ -1834,9 +1892,10 @@ public final class IfcPcChecker {
                     }
                     if (recvType instanceof SimpleTypeExpr s && "ValidationError".equals(s.name())
                         && typedProgram.resolveTypeTarget(s) == null
-                        && resolveRecordDecl("ValidationError", null) == null
-                        && resolveDataDecl("ValidationError", null) == null
-                        && resolveEnumDeclByName("ValidationError") == null
+                        && (hasResolvedTypeTargets
+                            || (resolveRecordDecl("ValidationError", null) == null
+                                && resolveDataDecl("ValidationError", null) == null
+                                && resolveEnumDeclByName("ValidationError") == null))
                         && ("code".equals(fa.fieldName()) || "message".equals(fa.fieldName()))) {
                         yield new SimpleTypeExpr("String", c.span());
                     }
@@ -2455,7 +2514,14 @@ public final class IfcPcChecker {
                 String shortName = c.typePath().contains(".")
                     ? c.typePath().substring(c.typePath().lastIndexOf('.') + 1)
                     : c.typePath();
-                EnumVariantMatch enumMatch = resolveEnumVariant(c.typePath(), null);
+                TopLevelDecl resolvedCtor = typedProgram.resolveConstructorTarget(c);
+                TypeExpr typedCtor = typedProgram.typeOf(c);
+                boolean isBuiltinValidationErrorCtor = resolvedCtor == null
+                    && "ValidationError".equals(c.typePath())
+                    && (typedCtor != null
+                        ? isBuiltinCarrierType(typedProgram.normalizer().unwrapToCarrier(typedCtor))
+                        : !typeDecls.containsKey("ValidationError"));
+                EnumVariantMatch enumMatch = isBuiltinValidationErrorCtor ? null : resolveEnumVariant(c.typePath(), null);
                 if (enumMatch != null) {
                     Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
                     fields.put(TAG_FIELD, ValueTree.ofLeaf(LeafTaint.CLEAN));
@@ -2498,9 +2564,10 @@ public final class IfcPcChecker {
                 if (c.fields().isEmpty()) {
                     yield ValueTree.ofLeaf(LeafTaint.CLEAN);
                 }
-                TopLevelDecl resolvedCtor = typedProgram.resolveConstructorTarget(c);
-                RecordDecl ctorRec = resolvedCtor instanceof RecordDecl rr ? rr : resolveRecordDecl(shortName, null);
-                DataDecl ctorData = resolvedCtor instanceof DataDecl dd ? dd : resolveDataDecl(shortName, null);
+                RecordDecl ctorRec = isBuiltinValidationErrorCtor ? null
+                    : (resolvedCtor instanceof RecordDecl rr ? rr : resolveRecordDecl(shortName, null));
+                DataDecl ctorData = isBuiltinValidationErrorCtor ? null
+                    : (resolvedCtor instanceof DataDecl dd ? dd : resolveDataDecl(shortName, null));
                 TypeExpr ctorType = new SimpleTypeExpr(shortName, c.span());
                 Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
                 for (var field : c.fields()) {
@@ -2552,6 +2619,22 @@ public final class IfcPcChecker {
                     yield tree != null ? tree : ValueTree.ofLeaf(LeafTaint.CLEAN);
                 }
                 if (rawCallee instanceof IdentExpr id && !varTypes.containsKey(id.name())) {
+                    if (ctorTarget == null && "ValidationError".equals(id.name())
+                        && !fnDecls.containsKey(id.name()) && c.args().size() == 2) {
+                        TypeExpr typedCall = typedProgram.typeOf(c);
+                        boolean isBuiltinValErr = typedCall != null
+                            ? isBuiltinCarrierType(typedProgram.normalizer().unwrapToCarrier(typedCall))
+                            : !typeDecls.containsKey("ValidationError");
+                        if (isBuiltinValErr) {
+                            Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
+                            ValueTree<LeafTaint> codeTree = evalExprTree(c.args().get(0), untrustedVars, varTypes, validatedResultVars, varTrees);
+                            ValueTree<LeafTaint> msgTree = evalExprTree(c.args().get(1), untrustedVars, varTypes, validatedResultVars, varTrees);
+                            fields.put("code", codeTree != null ? codeTree : ValueTree.ofLeaf(LeafTaint.CLEAN));
+                            fields.put("message", msgTree != null ? msgTree : ValueTree.ofLeaf(LeafTaint.CLEAN));
+                            ValueTree<LeafTaint> tree = ValueTree.ofFields(fields);
+                            yield tree != null ? tree : ValueTree.ofLeaf(LeafTaint.CLEAN);
+                        }
+                    }
                     RecordDecl rec = resolveRecordDecl(id.name(), null);
                     if (rec != null && rec.params().size() == c.args().size()) {
                         Map<String, ValueTree<LeafTaint>> fields = new LinkedHashMap<>();
