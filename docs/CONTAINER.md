@@ -1,6 +1,6 @@
-# NGJ コンテナガイド
+# YAME コンテナガイド
 
-NGJ コンパイラをコンテナ環境でビルド・実行するためのガイドです。
+YAME コンパイラをコンテナ環境でビルド・実行するためのガイドです。
 
 ## 前提条件
 
@@ -13,29 +13,29 @@ NGJ コンパイラをコンテナ環境でビルド・実行するためのガ�
 
 ```bash
 # runtime イメージ（推奨、最小サイズ）
-docker build --target runtime -t ngj:latest .
+docker build --target runtime -t yame:latest .
 
 # development イメージ（JDK付き、テスト実行可能）
-docker build --target development -t ngj:dev .
+docker build --target development -t yame:dev .
 ```
 
 ### コンパイラの実行
 
 ```bash
 # ヘルプ表示
-docker run --rm ngj:latest --help
+docker run --rm yame:latest --help
 
 # バージョン確認
-docker run --rm ngj:latest --version
+docker run --rm yame:latest --version
 
 # ソースファイルのチェック
-docker run --rm -v $(pwd)/examples:/src ngj:latest check /src/pricing.ngj
+docker run --rm -v $(pwd)/examples:/src yame:latest check /src/pricing.yame
 
 # JSON形式で出力
-docker run --rm -v $(pwd)/examples:/src ngj:latest check --format=json /src/pricing.ngj
+docker run --rm -v $(pwd)/examples:/src yame:latest check --format=json /src/pricing.yame
 
 # ビルド（クラスファイル生成）
-docker run --rm -v $(pwd)/examples:/src -v $(pwd)/out:/out ngj:latest build -o /out /src/pricing.ngj
+docker run --rm -v $(pwd)/examples:/src -v $(pwd)/out:/out yame:latest build -o /out /src/pricing.yame
 ```
 
 ## イメージ構成
@@ -52,13 +52,13 @@ docker run --rm -v $(pwd)/examples:/src -v $(pwd)/out:/out ngj:latest build -o /
 
 ```bash
 # development イメージをビルド
-docker build --target development -t ngj:dev .
+docker build --target development -t yame:dev .
 
 # テスト実行
-docker run --rm ngj:dev ./gradlew test --no-daemon
+docker run --rm yame:dev ./gradlew test --no-daemon
 
 # インタラクティブシェル
-docker run --rm -it ngj:dev bash
+docker run --rm -it yame:dev bash
 ```
 
 ### ボリュームマウントでの開発
@@ -85,10 +85,10 @@ jobs:
       - uses: actions/checkout@v4
       
       - name: Build container image
-        run: docker build --target runtime -t ngj:${{ github.sha }} .
+        run: docker build --target runtime -t yame:${{ github.sha }} .
       
       - name: Test container
-        run: docker run --rm ngj:${{ github.sha }} --version
+        run: docker run --rm yame:${{ github.sha }} --version
 ```
 
 ### マルチプラットフォームビルド
@@ -98,7 +98,7 @@ jobs:
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   --target runtime \
-  -t ngj:latest \
+  -t yame:latest \
   --push \
   .
 ```
@@ -115,17 +115,17 @@ Gradle の依存関係キャッシュを活用するため、`gradle/` と Gradl
 JVM のヒープサイズを調整：
 
 ```bash
-docker run --rm -e JAVA_OPTS="-Xmx512m" ngj:latest check /src/file.ngj
+docker run --rm -e JAVA_OPTS="-Xmx512m" yame:latest check /src/file.yame
 ```
 
 ### パーミッションエラー
 
-runtime イメージは非 root ユーザー（`ngj`）で実行されます。
+runtime イメージは非 root ユーザー（`yame`）で実行されます。
 ボリュームマウント時にパーミッション問題が発生する場合：
 
 ```bash
 # ユーザーID を指定して実行
-docker run --rm -u $(id -u):$(id -g) -v $(pwd):/src ngj:latest check /src/file.ngj
+docker run --rm -u $(id -u):$(id -g) -v $(pwd):/src yame:latest check /src/file.yame
 ```
 
 ## 技術仕様

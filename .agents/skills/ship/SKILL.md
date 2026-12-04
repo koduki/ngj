@@ -16,7 +16,7 @@ The user invokes **`/ship <feature, bug, or #issue>`** once at the start. Never 
 4. **Tiered Custom Subagents & Quota-Safe Parent Model**: Route sub-tasks through the 6 permanent custom subagents under `.agents/agents/*.md` configured in `.agents/ship.config.json` (`ship-recon`/`flash`, `ship-architect`/`pro`, `oracle-test-author`/`pro`, `ship-implementer` routed via `execution.implementerTiers` as `standard`=`flash` / `complex`=`inherit`, `ship-verifier`/`flash`, `ship-reviewer`/`pro`). Recommend **Orchestrator** (or **Gemini 4 Neon**) as the parent model, and switch the parent model to **Claude Sonnet 5.5** if the Gemini 5-hour quota pool saturates (all `inherit` implementers switch automatically). If a surface has not auto-discovered `.agents/agents/`, register the equivalent subagent via `define_subagent` with the same minimal toolset and tier.
 5. **Main Agent Never Reads Large Code or Raw Logs**: Hold only the map (`AGENTS.md`, `.agents/ship.config.json`, normative spec titles), state checkpoint, contract, changed file list, and compressed JSON outputs.
 6. **Strict Retry Caps (Max 2)** & **Zero Extra API Billing**: Cap verification, Codex fix rounds, and CI repair loops at 2 retries each (within Antigravity Pro + ChatGPT Plus subscriptions). Exceeding any cap escalates cleanly to the human.
-7. **Truthfulness Invariant**: Local JDK 25 host tests (`NGJ_SKIP_JDK_CHECK=true`) do **NOT** prove JDK 28 EA Valhalla `--enable-preview` runtime execution, Docker runtime image checks, or Native Image / Leyden AOT compatibility. Always record unrun JDK 28 EA / container / Gradle gates as `NOT RUN`.
+7. **Truthfulness Invariant**: Local JDK 25 host tests (`YAME_SKIP_JDK_CHECK=true`) do **NOT** prove JDK 28 EA Valhalla `--enable-preview` runtime execution, Docker runtime image checks, or Native Image / Leyden AOT compatibility. Always record unrun JDK 28 EA / container / Gradle gates as `NOT RUN`.
 
 ---
 
@@ -40,7 +40,7 @@ The user invokes **`/ship <feature, bug, or #issue>`** once at the start. Never 
 3. Audit the **12 Autonomy Readiness Dimensions** to find every unresolved decision that would otherwise block post-S2 autonomy:
    1. Scope & Non-Goals (exact compiler phases/docs/fixtures touched and excluded)
    2. Language Syntax & Semantics (canonical v0.3 grammar, typing, exhaustiveness, `return` rules)
-   3. CLI, Diagnostic & Agent API Contracts (commands, exit codes 0–4, `NGJ-*` diagnostic IDs, JSON schema)
+   3. CLI, Diagnostic & Agent API Contracts (commands, exit codes 0–4, `YAME-*` diagnostic IDs, JSON schema)
    4. Valhalla & JVM Bytecode Mapping (value vs identity flags, class-file version, `TARGET-02`, preview requirements)
    5. Authority, Security & Boundaries (effect/capability/ownership rules, secret redaction, and whether any protected file needs explicit S2 `allowedProtectedPaths` unlock)
    6. Build, Container & CI Invariants (JDK 25 build toolchain, JDK 28 EA runtime, `fatJar`, Docker stages)
@@ -49,7 +49,7 @@ The user invokes **`/ship <feature, bug, or #issue>`** once at the start. Never 
    9. Autonomous Codex Review Arbitration Policy
    10. Delivery Target (`merge-only` vs `release-tag` `v*` GitHub Release)
    11. Observability, Fixtures & Conformance Matrix (`docs/VALIDATION.md`, `compiler/src/test/resources/fixtures/`)
-   12. Backward Compatibility, Migration Diagnostics (`NGJ-MIGRATE-*`) & Determinism / Performance budget
+   12. Backward Compatibility, Migration Diagnostics (`YAME-MIGRATE-*`) & Determinism / Performance budget
 4. **Auto-Skip Check**:
    - If `unresolvedCount === 0` (clear, unambiguous task): record `lane: "express"`, run `state.mjs record-grill --rounds 0 --questions 0 --skipped`, and transition directly to `S2_CONTRACT_LOCK`.
    - If `unresolvedCount >= 1`: transition to `S1_AUTO_GRILL`.
@@ -97,7 +97,7 @@ Execution sequence:
    - *(Fallback only if the current surface did not auto-discover `.agents/agents/`: register `oracle-test-author` via `define_subagent` with `enable_write_tools: true` and the exact Clean-Room prompt from `.agents/agents/oracle-test-author.md`.)*
    - Pass ONLY `docs/specs/<slug>/spec.md`, `acceptance.json`, `AGENTS.md`, public interface contracts, and existing test harness entrypoints — **NEVER implementation plans, coding-agent threads, or implementation diffs**.
    - Output file locations per `.agents/ship.config.json`:
-     - Java JUnit 5 E2E/contract oracle: `compiler/src/test/java/ngj/oracle/<Name>OracleTest.java`
+     - Java JUnit 5 E2E/contract oracle: `compiler/src/test/java/yame/oracle/<Name>OracleTest.java`
      - Node E2E/contract oracle: `tests/oracle/<slug>.oracle.test.cjs`
      - Python contract oracle: `tests/oracle/test_<slug>_oracle.py`
 2. **Pre-Implementation Red Check**:
@@ -130,7 +130,7 @@ Execution sequence:
      2. `verification.oracle` (`node scripts/guards/run-oracle-tests.mjs`)
      3. `verification.syntax`
      4. `verification.tests`
-     5. `verification.gradle` (`NGJ_BUILD_JDK_VERSION=25 ./gradlew test`, including `*OracleTest.java`, when JDK 25 is available locally)
+     5. `verification.gradle` (`YAME_BUILD_JDK_VERSION=25 ./gradlew test`, including `*OracleTest.java`, when JDK 25 is available locally)
    - If verification fails: call `state.mjs record-retry impl`. If exceeded (>2) -> `state.mjs escalate` and stop. Otherwise route ONLY the compressed failure items back to the responsible `ship-implementer` worker (`send_message`) and re-verify serially.
 3. **Pre-PR Adversarial Review (Once After `ship-verifier` Passes, Before PR Creation in `S5`)**:
    - Invoke the read-only reviewer (`TypeName: "ship-reviewer"`, `Model: "pro"`, `Workspace: "inherit"`) once against `git diff main...HEAD` to audit for P0/P1 Valhalla bytecode, 8-axis compiler soundness, diagnostic/CLI contract, determinism, and harness boundary regressions before opening the PR.

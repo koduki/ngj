@@ -1,4 +1,4 @@
-# NGJ — Concept & Language Specification
+# YAME — Concept & Language Specification
 
 > Draft v0.3 / 2026-11-17
 > Status: v0.3 specification (core syntax, mandatory `return`, Valhalla value semantics, and `match` exhaustiveness implemented in compiler).
@@ -6,23 +6,23 @@
 
 ## 1. 目的・適用範囲
 
-NGJは、AIエージェントが生成・修正することを第一級の利用形態とする、静的型付け・式指向のJVM言語である。人間がレビューできるソースコードを保ち、コンパイラが型・所有権・副作用・契約の情報を生成側に返す。Javaのライブラリ資産を境界アダプター経由で利用し、サーバー、CLI、バイナリ処理を主な用途とする。
+YAMEは、AIエージェントが生成・修正することを第一級の利用形態とする、静的型付け・式指向のJVM言語である。人間がレビューできるソースコードを保ち、コンパイラが型・所有権・副作用・契約の情報を生成側に返す。Javaのライブラリ資産を境界アダプター経由で利用し、サーバー、CLI、バイナリ処理を主な用途とする。
 
 ### 1.1 設計原則
 
-1. **Value first (Valhalla foundation):** 不変の値と、同一性・状態・寿命を持つリソースを分離する。Project Valhallaのvalue classes（JEP 401）と厳格なフィールド初期化（JEP 539）を言語設計の基盤とし、プリミティブ型とユーザー定義値型を統一する。NGJにおける`Int`/`Long`/`Bool`等はvalue型であり、boxed/primitive の二重性をユーザーに見せない。VMによるフラット化・スカラ化は性能最適化であり、言語の意味論は値の等価性と不変性に基づく。
+1. **Value first (Valhalla foundation):** 不変の値と、同一性・状態・寿命を持つリソースを分離する。Project Valhallaのvalue classes（JEP 401）と厳格なフィールド初期化（JEP 539）を言語設計の基盤とし、プリミティブ型とユーザー定義値型を統一する。YAMEにおける`Int`/`Long`/`Bool`等はvalue型であり、boxed/primitive の二重性をユーザーに見せない。VMによるフラット化・スカラ化は性能最適化であり、言語の意味論は値の等価性と不変性に基づく。
 2. **Colorless structured concurrency:** `scope` / `fork` と仮想スレッド（`StructuredTaskScope` JEP 543、`ScopedValue` JEP 506、non-pinning `synchronized` JEP 491）によって、`async/await`なしの直接的な記述を提供する。
 3. **Checkable authority (Tracked Capabilities & Separation):** Scala 3風のJVMネイティブなCapture Checking・Separation Checking（`read`/`update`/`consume`・`caps(...)`）・Effect・有限状態`protocol`型により、実行可能な操作・局所純粋性・資源寿命を型で制約する。安全性をソース中の自己申告に依存させず、JVMのIntegrity by Default路線（`Unsafe`・JNI・`final`改変・動的エージェントの既定制限）と連動する。
 4. **First-class value refinements:** 値の不変条件と整数範囲制約（`{v: T where expr}`、`Int[lo..hi]`）をPhase 2のコア型構文へ組み込み、部分正当性意味論と決定的なE-graph / QF-LIA検査で安全性を合成する。
 5. **Compiler as an agent interface:** 型付きコード穴・証明穴（`?name`/`?proof_hole`）、部分プログラム検査、人間向け/AI向けの二層構造化診断、意味に基づく文脈・補題取得、Trust-First機械ゲートをコンパイラの公開機能とする。
 6. **Observable and verifiable behavior:** OTel/JFR（JEP 520/536）、契約、反例、I/O再実行、およびSurface A/B/C（検証器受理・仕様拘束・意味的忠実度/`Post2Exe`）を接続する。観測と保証を区別する。
-7. **Static interop and AOT:** NGJ自身は実行時リフレクションや動的クラス生成に依存せず、Java境界・FFM境界とProject Leyden（JEP 483/514/515/516/544）等のAOT要件をビルド時に検査する。
+7. **Static interop and AOT:** YAME自身は実行時リフレクションや動的クラス生成に依存せず、Java境界・FFM境界とProject Leyden（JEP 483/514/515/516/544）等のAOT要件をビルド時に検査する。
 
 AIを言語ランタイムやコンパイラの必須依存にはしない。同じソース・依存・ツールチェーンからのビルドにLLM呼び出しは不要。エージェント専用構文やプロンプトDSL、一般の停止性証明（totality）、任意の依存型・対話型タクティク言語は採用しない。
 
 ### 1.3 Valhalla基盤 — 型システムの根幹
 
-NGJはProject Valhallaのvalue classesを言語設計の**基盤**とする。これはオプションの最適化バックエンドではなく、型システムと標準ライブラリの根幹である。
+YAMEはProject Valhallaのvalue classesを言語設計の**基盤**とする。これはオプションの最適化バックエンドではなく、型システムと標準ライブラリの根幹である。
 
 **設計原則:**
 - **Value型がデフォルト:** すべてのユーザー定義型はvalue型として設計する。同一性（identity）は明示的に必要な場合のみ宣言する
@@ -71,9 +71,9 @@ NGJはProject Valhallaのvalue classesを言語設計の**基盤**とする。�
 
 ### 1.4 コアJVM基盤前提（Loom・Integrity・Leyden・Panama・Lilliput）
 
-Valhalla（JEP 401/539）に加え、NGJは以下のJDK 24〜28仕様およびOpenJDKプロジェクトをランタイム・コンパイラの中核前提とする。
+Valhalla（JEP 401/539）に加え、YAMEは以下のJDK 24〜28仕様およびOpenJDKプロジェクトをランタイム・コンパイラの中核前提とする。
 
-| 領域 | JVM仕様 / Project | 状態（2026年11月） | NGJにおける役割 |
+| 領域 | JVM仕様 / Project | 状態（2026年11月） | YAMEにおける役割 |
 |---|---|---|---|
 | **バイトコード出力** | Class-File API（JEP 484） | JDK 24 Final | 外部バイトコード生成ライブラリなしでの直接`.class`生成 |
 | **構造化並行性・文脈** | Virtual Threads + No-Pinning（JEP 491）<br>`ScopedValue`（JEP 506）<br>`StructuredTaskScope` / `Joiner`（JEP 543） | JEP 491: JDK 24 Final<br>JEP 506: JDK 25 Final<br>JEP 543: JDK 28 Final | `scope`/`fork`の実行基盤、OTel・Capability/Policy・Replay境界の不変継承、Task Faultと`Result.Err`の分離 |
@@ -95,7 +95,7 @@ v0.3の正規構文は[EBNF.md](EBNF.md)、v0.2からの移行規則は[SYNTAX_M
 - 全関数の引数・戻り値・Effect上限は明示する。`val`/`var`の型は局所的に推論できる。
 - `val`は再束縛不可、`var`はローカル再束縛可能。代入は文であり値を返さない。
 - 文（`val`, `var`, 代入, `return`, 式文）は必ずセミコロン`;`で終える。式ブロック（`if`/`match`/`for-yield`）の末尾結果式には付けない。改行は空白として扱う。
-- **関数の戻り値は明示的な`return <expr>;`文を必須とする（`NGJ-RETURN-001`）。** ガード節による早期リターン（`if (cond) { return x; }`）や全分岐での`return`も許可する。`Unit`戻り値の関数では`return`省略、`return;`、`return ();`のいずれも可。一方、`if`/`match`/`for-yield`の式ブロックが値を生成する場合は末尾式で評価する。`Result`の早期失敗伝播は後置`?`または`return Err(...);`で処理する。
+- **関数の戻り値は明示的な`return <expr>;`文を必須とする（`YAME-RETURN-001`）。** ガード節による早期リターン（`if (cond) { return x; }`）や全分岐での`return`も許可する。`Unit`戻り値の関数では`return`省略、`return;`、`return ();`のいずれも可。一方、`if`/`match`/`for-yield`の式ブロックが値を生成する場合は末尾式で評価する。`Result`の早期失敗伝播は後置`?`または`return Err(...);`で処理する。
 - `if`/`while`の条件は括弧、本体は波括弧で囲む。`match`は`match (value) { case Pattern => { ... } }`。
 - `if`の両分岐、`match`の全armは期待型に適合させる（`return`で関数から脱出する分岐を除く）。`else`省略時は`Unit`（または早期`return`）を要求する。
 - record宣言は`record Name(field: Type);`、生成は`Name(value)`。enum variantも必ず`Variant(...)`形式で定義・構築・分解する。
@@ -108,7 +108,7 @@ v0.3の正規構文は[EBNF.md](EBNF.md)、v0.2からの移行規則は[SYNTAX_M
 
 ### 2.2 値型・同一性型・不透明型
 
-NGJの型システムは**value型をデフォルト**とする。同一性（identity）は明示的に必要な場合のみ宣言する。
+YAMEの型システムは**value型をデフォルト**とする。同一性（identity）は明示的に必要な場合のみ宣言する。
 
 #### 2.2.1 Value型（デフォルト）
 
@@ -170,9 +170,9 @@ c1 === c1;  // true（同一インスタンス）
 
 #### 2.3.1 数値型はvalue型
 
-NGJの数値型はすべてvalue型である。Javaのprimitive/boxed二重性は**存在しない**。
+YAMEの数値型はすべてvalue型である。Javaのprimitive/boxed二重性は**存在しない**。
 
-| NGJ型 | 意味 | 等価性 |
+| YAME型 | 意味 | 等価性 |
 |-------|------|--------|
 | `Int` | 符号付き32bit整数 | 値比較 |
 | `Long` | 符号付き64bit整数 | 値比較 |
@@ -198,9 +198,9 @@ val opt: Option<Int> = Some(42);
 
 #### 2.3.2 Null廃止とOption
 
-**NGJコア言語に`null`は存在しない。**
+**YAMEコア言語に`null`は存在しない。**
 
-- `null`リテラルは提供しない（`NGJ-TYPE-020`）
+- `null`リテラルは提供しない（`YAME-TYPE-020`）
 - 参照型の「何もない」状態は`Option<T>`で表現する
 - `throw`構文も提供しない（`Result`を使用）
 
@@ -226,25 +226,25 @@ match (findUser(id)) {
 
 Java APIとの境界でのみnullが出現する可能性がある。
 
-| Java側 | NGJ側での扱い |
+| Java側 | YAME側での扱い |
 |--------|--------------|
 | `@Nullable T` | `Option<T>` |
 | `@NonNull T` | `T`（nullならfault） |
 | nullability不明 | `Option<T>`として防御的に扱うか、アダプターで明示指定 |
 
-Java側から受け取ったnullは即座に`None()`へ変換される。NGJ側から返すnullは存在しない（`Option`の`None()`はJava側で適切な表現に変換）。
+Java側から受け取ったnullは即座に`None()`へ変換される。YAME側から返すnullは存在しない（`Option`の`None()`はJava側で適切な表現に変換）。
 
 #### 2.3.4 失敗表現
 
 `Result<T,E>`と`Option<T>`は標準ライブラリのenum型であり、特別なビルトインではない（`Result`に対する`?`演算子のルールを除く）。定義は2.4節を参照。
 
 - `?`は`Result<T, E>`の`Err(e)`を現在の関数へ伝播する。異なるエラー型には明示的な`mapErr`を必要とする
-- 失敗する値の黙殺はエラー（`NGJ-TYPE-016`）とし、意図的な破棄には明示操作を要する
+- 失敗する値の黙殺はエラー（`YAME-TYPE-016`）とし、意図的な破棄には明示操作を要する
 - 回復可能なドメインエラーは`Result`、協調キャンセルは`Cancelled`、プログラミング上のfaultはタスク失敗として区別する
 
 ### 2.4 Enum — 代数的データ型
 
-NGJの`enum`は**sealed algebraic data type（密封代数的データ型）**であり、ペイロードを持つバリアント（直和型）をサポートする。Rust/Swiftのenum、またはJavaのsealed interface + recordsに相当する。
+YAMEの`enum`は**sealed algebraic data type（密封代数的データ型）**であり、ペイロードを持つバリアント（直和型）をサポートする。Rust/Swiftのenum、またはJavaのsealed interface + recordsに相当する。
 
 #### 2.4.1 基本構文
 
@@ -301,7 +301,7 @@ opt1 == opt2;  // true
 
 #### 2.4.3 パターンマッチング
 
-`match`式はenumの網羅的分岐を提供する。**網羅性検査は言語の中核保証**であり、欠落バリアントは正確な診断（`NGJ-MATCH-001`）で報告される。
+`match`式はenumの網羅的分岐を提供する。**網羅性検査は言語の中核保証**であり、欠落バリアントは正確な診断（`YAME-MATCH-001`）で報告される。
 
 ```scala
 public fn area(shape: Shape) -> Int effects() {
@@ -314,7 +314,7 @@ public fn area(shape: Shape) -> Int effects() {
 ```
 
 **網羅性検査:**
-- 全バリアントを網羅しなければコンパイルエラー（`NGJ-MATCH-001`）
+- 全バリアントを網羅しなければコンパイルエラー（`YAME-MATCH-001`）
 - 欠落バリアント名を診断の`missing`および`expected`フィールドに含める（AIフィックスループに重要）
 - `_`ワイルドカードまたは変数束縛パターンで残り全部をキャッチ可能
 
@@ -324,7 +324,7 @@ public fn brokenArea(shape: Shape) -> Int effects() {
     return match (shape) {
         case Circle(radius) => { 3 * radius * radius },
         case Rectangle(width, height) => { width * height }
-        // Point() が欠落 → NGJ-MATCH-001
+        // Point() が欠落 → YAME-MATCH-001
     };
 }
 ```
@@ -371,7 +371,7 @@ public enum Result<T, E> {
 
 **`?`演算子のルール:**
 
-`?`後置演算子は**`Result<T, E>`に対してのみ**早期エラー伝播を行う（`EBNF.md` 5節および`STDLIB.md`と統一）。`Option<T>`に対して`?`を適用すると`NGJ-PROP-001`エラーとなる。
+`?`後置演算子は**`Result<T, E>`に対してのみ**早期エラー伝播を行う（`EBNF.md` 5節および`STDLIB.md`と統一）。`Option<T>`に対して`?`を適用すると`YAME-PROP-001`エラーとなる。
 
 ```scala
 // expr? の展開（Result<T, E>の場合）
@@ -417,7 +417,7 @@ public enum List<T> {
 Enumはsealed hierarchyのvalue classesとして出力される。
 
 ```scala
-// NGJ
+// YAME
 public enum Shape {
     Circle(radius: Int),
     Rectangle(width: Int, height: Int),
@@ -453,13 +453,13 @@ public final value class Shape.Point implements Shape {
 
 #### 2.4.7 Java相互運用
 
-**NGJ enumをJavaから使用:**
+**YAME enumをJavaから使用:**
 - Javaからはsealed interfaceとして見える
 - pattern matching（Java 21+）で分岐可能
 - value class意味論はJDK 28 + preview必須
 
-**Java sealed型をNGJで使用:**
-- Java sealed interface + recordsはNGJ enumとして扱える
+**Java sealed型をYAMEで使用:**
+- Java sealed interface + recordsはYAME enumとして扱える
 - アダプターでマッピングを定義
 - permits句に含まれないサブタイプがあればエラー
 
@@ -469,7 +469,7 @@ public final value class Shape.Point implements Shape {
 // public record JCircle(int radius) implements JShape {}
 // public record JRectangle(int w, int h) implements JShape {}
 
-// NGJでの使用（アダプター経由・後段）
+// YAMEでの使用（アダプター経由・後段）
 @java_enum_adapter(JShape)
 public enum Shape {
     Circle(radius: Int) = JCircle,
@@ -511,7 +511,7 @@ public fn readPayload(raw: read Bytes<caps(a)>, offset: Long[0L..raw.len()], len
 ```
 
 - **構文**: `{v: T where expr}`、束縛名再利用の略記`T where expr`、および整数範囲略記`Int[lo..hi]` / `Int[lo..<hi]` / `Int[lo..]` / `Long[lo..hi]`。
-- **述語の純粋性と一言語原則**: `expr`はNGJ自身の純粋式（`effects()`、可変`var`参照不可、構造的等価`==`のみ）に限定する。整数演算の意味論は実装と同じ32/64bitオーバーフロー規則に従い、別言語のゴースト型を要求しない。
+- **述語の純粋性と一言語原則**: `expr`はYAME自身の純粋式（`effects()`、可変`var`参照不可、構造的等価`==`のみ）に限定する。整数演算の意味論は実装と同じ32/64bitオーバーフロー規則に従い、別言語のゴースト型を要求しない。
 - **Value Invariant**: `record`フィールドに付与された篩型はコンストラクタ生成時に検査され、Valhallaの厳格初期化（JEP 539 `ACC_STRICT_INIT`）およびJEP 513 Flexible Constructor Bodiesにより、不変条件を破る値インスタンスの構築・反射改変をJVMレベルで不可能にする。
 - **部分正当性意味論**: 篩型`{v: T where p(v)}`は「`p(v)`が停止して`true`を返す」部分正当性として解釈し、一般の再帰関数に対する停止性証明（totality）は要求しない。
 - **二段階決定的検査**:
@@ -523,14 +523,14 @@ public fn readPayload(raw: read Bytes<caps(a)>, offset: Long[0L..raw.len()], len
 
 ### 3.1 Capture Checking と Separation Checking（Scala 3スタイル）
 
-NGJはGCを持つJVM（Valhalla基盤）上の言語であり、Rust式のライフタイム変数`'a`や`&T`/`&mut T`構文の代わりに、**Scala 3風のCapture CheckingおよびSeparation Checking**をJVMネイティブな統合権限・寿命モデルとして採用する（暗黙パラメータ`using`/`?=>`は正規構文の明示性原則に基づき採用しない）。
+YAMEはGCを持つJVM（Valhalla基盤）上の言語であり、Rust式のライフタイム変数`'a`や`&T`/`&mut T`構文の代わりに、**Scala 3風のCapture CheckingおよびSeparation Checking**をJVMネイティブな統合権限・寿命モデルとして採用する（暗黙パラメータ`using`/`?=>`は正規構文の明示性原則に基づき採用しない）。
 
 - **Capture Set（`caps(...)`）**: リソース・`Arena`・外部Capability等の追跡対象値（tracked capabilities）がクロージャやビュー型（`Bytes<caps(a)>`）に捕捉された場合、その型に`caps(...)`として記録される。関数が`effects()`と空のcapture setを持つ場合、その関数は完全に純粋であり外部資源へアクセスできない。
 - **読取共有（`read`）と排他所有（`update`）**:
   - `read T`: 読み取り専用アクセス（`SharedCapability`）。`fork`等の並列タスク間でも安全に共有できる。
-  - `update T`: 排他的変更アクセス（`ExclusiveCapability`）。同時に他の`read`/`update`と別名競合を持てない。同一の排他資源を捕捉する複数の`fork`子タスクはコンパイルエラー（`NGJ-SEP-001`）となる。
-- **フロー依存失効（`consume`）**: `resource`、builder、タスクハンドル、単回承認Capability、`Budget<K>`の消費操作には`consume`修飾子を付与する。`consume`された変数およびそれに到達可能なすべての別名は以降の字句制御フローで静的に失効（revoke）し、stale参照の再利用を拒否する（`NGJ-CAP-002`）。分岐の合流点では全到達経路で有効なものだけを使用できる。
-- **Safe Mode**: NGJの通常コードでは、Capability追跡を迂回し得る無検査キャスト、実行時リフレクション、`@unchecked`相当の属性、グローバル可変状態を言語仕様として禁止する。内部キャッシュ等を持つ信頼済み標準ライブラリ・アダプターのみ、ホスト監査対象の`@trusted_pure`で隔離する。
+  - `update T`: 排他的変更アクセス（`ExclusiveCapability`）。同時に他の`read`/`update`と別名競合を持てない。同一の排他資源を捕捉する複数の`fork`子タスクはコンパイルエラー（`YAME-SEP-001`）となる。
+- **フロー依存失効（`consume`）**: `resource`、builder、タスクハンドル、単回承認Capability、`Budget<K>`の消費操作には`consume`修飾子を付与する。`consume`された変数およびそれに到達可能なすべての別名は以降の字句制御フローで静的に失効（revoke）し、stale参照の再利用を拒否する（`YAME-CAP-002`）。分岐の合流点では全到達経路で有効なものだけを使用できる。
+- **Safe Mode**: YAMEの通常コードでは、Capability追跡を迂回し得る無検査キャスト、実行時リフレクション、`@unchecked`相当の属性、グローバル可変状態を言語仕様として禁止する。内部キャッシュ等を持つ信頼済み標準ライブラリ・アダプターのみ、ホスト監査対象の`@trusted_pure`で隔離する。
 
 ### 3.2 buildと不変コレクション
 
@@ -562,7 +562,7 @@ val values = build (builder: update MutableList<Int>) {
 - mutableなJava/native側の別名を残したまま不変Bytesへ変換してはならない。コピーするか、信頼された独占所有権移譲を必要とする。
 - 外へ返す場合は所有者も安全に移譲するか、`OwnedBytes`へ明示コピーする。寿命消去キャストは禁止。
 
-ネイティブメモリおよびネイティブ関数呼び出しの標準境界は **Project Panama FFM API（JEP 454, JDK 22確定）** とし、**NGJ標準コード・新規アダプターでのJNI利用は原則禁止**する。オフヒープ連携・ネイティブ呼び出しはJEP 472（`--enable-native-access`）で許可されたアダプター境界のみに閉じ、FFMの実行時境界検査・寿命検査は防御層として維持する。静的に証明できない箇所を無検査に変換しない。将来のSIMD処理にはValhalla統合後のVector API（JEP 537相当）を候補とする。
+ネイティブメモリおよびネイティブ関数呼び出しの標準境界は **Project Panama FFM API（JEP 454, JDK 22確定）** とし、**YAME標準コード・新規アダプターでのJNI利用は原則禁止**する。オフヒープ連携・ネイティブ呼び出しはJEP 472（`--enable-native-access`）で許可されたアダプター境界のみに閉じ、FFMの実行時境界検査・寿命検査は防御層として維持する。静的に証明できない箇所を無検査に変換しない。将来のSIMD処理にはValhalla統合後のVector API（JEP 537相当）を候補とする。
 
 ### 3.4 resourceとcleanup
 
@@ -586,7 +586,7 @@ public fn findUser(db: read DbRead<Users>, id: UserId)
 
 信頼されたアダプターは複数の下位操作を、対象が限定されたドメインEffectにまとめられる（例: PaymentWrite）。manifestには下位操作・Capability・監査要件を残し、無制限な権限を隠さない。通常のアプリコードにはこのEffect再分類を許さない。
 
-式のEffectは実行され得る子式と呼び出し先Effectの和集合。分岐は両側の和集合。関数本体の推論結果は宣言上限の部分集合でなければならない。上位関数もclosureのEffect・Capture Setを保持する。`effects()`かつ空capture setの純粋callbackを要求するAPI（`Secret<T>.map`や`List<T>.map`等）へ副作用付き・Capability捕捉付きclosureを渡せない（`NGJ-CAP-003`）。
+式のEffectは実行され得る子式と呼び出し先Effectの和集合。分岐は両側の和集合。関数本体の推論結果は宣言上限の部分集合でなければならない。上位関数もclosureのEffect・Capture Setを保持する。`effects()`かつ空capture setの純粋callbackを要求するAPI（`Secret<T>.map`や`List<T>.map`等）へ副作用付き・Capability捕捉付きclosureを渡せない（`YAME-CAP-003`）。
 
 高階関数のEffect/Capture伝播は、引数の関数型が宣言する`caps(...)`をそのまま捕捉する形で表現し、複雑なEffect Row変数を要求しない。callback本体のEffectも呼び出し元へ伝播し、forやforkへの移動で権限検査を迂回できない。
 
@@ -649,8 +649,8 @@ public protocol PaymentFlow {
 
 - **定義時検査**: コンパイラは`protocol`定義時に①初期状態からの到達性、②`final`状態集合の非空性、③すべての非`final`状態から少なくとも1つの`final`状態へ到達可能であること（デッドエンド不在）を決定的に検査する。
 - **インスタンス同一性と`must_resolve`**: 状態遷移操作は元の状態トークンを`consume`し（別名経由のstale呼び出しを禁止）、インスタンスに束縛されたパス依存型で別資源との取り違えを防ぐ。`must_resolve`資源はすべての正常・`?`早期リターン・エラー退出経路で`final`状態（`Committed`/`Released`/`EscalatedToRecovery(RecoveryToken)`等）への到達を要求する。
-- **プロトコル安全洗練（`refines`）**: `protocol Sub refines Super`に対し、有限状態空間上のトレース包含検査を行い、親プロトコルの必須ステップ（例: 不正検知や人間承認）をバイパスする遷移経路をコンパイル時に拒否する（`NGJ-PROTO-003`）。
-- **人間レビュー用状態図**: `ngjc inspect --protocol=<id> --format=mermaid`により、型検査済みプロトコルから決定的にMermaid `stateDiagram-v2`を出力する。
+- **プロトコル安全洗練（`refines`）**: `protocol Sub refines Super`に対し、有限状態空間上のトレース包含検査を行い、親プロトコルの必須ステップ（例: 不正検知や人間承認）をバイパスする遷移経路をコンパイル時に拒否する（`YAME-PROTO-003`）。
+- **人間レビュー用状態図**: `yamec inspect --protocol=<id> --format=mermaid`により、型検査済みプロトコルから決定的にMermaid `stateDiagram-v2`を出力する。
 
 ```text
 commit(Pending) -> Committed | Rejected(Pending) | Unknown(RecoveryToken)
@@ -667,9 +667,9 @@ release(Pending) -> Released | Unknown(RecoveryToken)
 
 初期対応は即時評価の標準Listと単一generatorに限定する。入力は一度評価し、左から右にbodyを実行する。for-yieldの結果はList、空入力なら空List。for/whileのbodyはUnit。遅延列、guard、複数generator、任意map/flatMapプロトコルは後続仕様に分離する。
 
-forのbodyはcallback境界であり、body直下の`?`および`return`は拒否する（`NGJ-PROP-002`）。body内のwhileにもこの規則が及ぶ。検証結果を収集するなら`List<Result<T,E>>`を明示的に生成する。複数結果をまとめるtraverse等は標準ライブラリの型付き操作として追加する。独立したlambda内の`?`はそのlambdaだけから退出する。
+forのbodyはcallback境界であり、body直下の`?`および`return`は拒否する（`YAME-PROP-002`）。body内のwhileにもこの規則が及ぶ。検証結果を収集するなら`List<Result<T,E>>`を明示的に生成する。複数結果をまとめるtraverse等は標準ライブラリの型付き操作として追加する。独立したlambda内の`?`はそのlambdaだけから退出する。
 
-for callbackとlambdaは初期実装で外側のvarをcaptureできない（`NGJ-CAPTURE-001`）。valのcaptureにもCapture/Separation規則を適用する。body内で宣言したvarは使用可能。外側の状態を更新する繰り返しには、その関数内のwhileを使う。break/continue/非局所returnは初期対応に含めない。
+for callbackとlambdaは初期実装で外側のvarをcaptureできない（`YAME-CAPTURE-001`）。valのcaptureにもCapture/Separation規則を適用する。body内で宣言したvarは使用可能。外側の状態を更新する繰り返しには、その関数内のwhileを使う。break/continue/非局所returnは初期対応に含めない。
 
 ## 6. 情報フロー・機密・出典
 
@@ -680,7 +680,7 @@ for callbackとlambdaは初期実装で外側のvarをcaptureできない（`NGJ
 - `declassify`にはホスト発行の用途・出力先に束縛されたCapabilityと理由を要求する。操作は監査対象。
 - hashや暗号化を一般的な「公開化」とみなさない。出力先に適した変換を信頼されたAPIとして指定する。
 - `Untrusted<T>`からの検証は`Result<Validated<T>,ValidationError>`。JSONをparseしただけで業務検証や権限を取得しない。
-- **選択的制御フロー権限保護（Selective PC-Guard）**: 完全なnoninterferenceやタイミング側信道は保証外とする一方、`Untrusted<T>`に依存する条件分岐（`if`/`match`/`while`）の制御下では、ホストポリシーで`privileged_effects`に指定された書き込み系Effect（`PaymentWrite`, `DbWrite`, `FsWrite`, `Net`, `Declassify`等）の直接呼び出しを拒否する（`NGJ-IFC-PC-001`）。特権操作の前には分岐外で`Validated<T>`への明示的検証を要求する。
+- **選択的制御フロー権限保護（Selective PC-Guard）**: 完全なnoninterferenceやタイミング側信道は保証外とする一方、`Untrusted<T>`に依存する条件分岐（`if`/`match`/`while`）の制御下では、ホストポリシーで`privileged_effects`に指定された書き込み系Effect（`PaymentWrite`, `DbWrite`, `FsWrite`, `Net`, `Declassify`等）の直接呼び出しを拒否する（`YAME-IFC-PC-001`）。特権操作の前には分岐外で`Validated<T>`への明示的検証を要求する。
 - **単一宣言からの境界バリデーション導出**: `@boundary_schema`を付与した`record`/`enum`から、JSON/バイナリ境界でのデコード、篩型の実行時検証、`Secret`マスク付きシリアライズを静的展開で自動生成し、サービス・エージェント境界での型/ラベル欠落を防ぐ。
 - 出典の保証を保持できない変換は`Verified`を落とす。AIが任意データに出典ラベルを付けられない。
 
@@ -707,7 +707,7 @@ public fn checkedLength(n: Int) -> Result<Long, LengthError> effects()
 - **Surface A / B / C 三層検証報告**: 単一の`proved`指標による空虚な検証成功（Vacuous Verification）を防ぐため、検証結果を以下の3面で独立報告する（[AGENT_TOOLING.md](AGENT_TOOLING.md) 5節参照）：
   - **Surface A（検証器受理）**: `proved` / `runtime_checked` / `unproven`（timeout/unknownは`unproven`）。
   - **Surface B（構造的仕様拘束）**: 事前条件の非空虚性（矛盾検査）、凍結`spec`シンボルへの`ensures`拘束、回避構文（`assume`等）不在。
-  - **Surface C（意味的仕様忠実度）**: 事後条件を純粋JVMコードへコンパイルして負例テストを拒否できるか検証する**`Post2Exe`**、および決定的純粋関数に対する二回呼び出し強仕様証明／ミューテーション＋PBTによる**弱仕様証人生成（`ngjc certify-spec`）**。
+  - **Surface C（意味的仕様忠実度）**: 事後条件を純粋JVMコードへコンパイルして負例テストを拒否できるか検証する**`Post2Exe`**、および決定的純粋関数に対する二回呼び出し強仕様証明／ミューテーション＋PBTによる**弱仕様証人生成（`yamec certify-spec`）**。
 - **失敗時扱い**: 失敗し得る外部入力は原則`Result`で検証し、契約違反を通常の入力エラーに使わない。実行時の契約違反はfaultとして扱う。契約の評価がfaultになる場合も契約失敗であり、無条件成功にはしない。
 
 プロパティテストはseed、生成器version、縮小された反例、ツールチェーンIDを記録する。エージェントに渡すのは機密除去後の再現可能なケース。仕様・契約・hidden testsは実装生成対象と分離し、テストを消して成功扱いにしない。
@@ -720,7 +720,7 @@ public fn checkedLength(n: Int) -> Result<Long, LengthError> effects()
 
 `@trace` / `span`は開始、正常終了、ドメインエラー、キャンセル、faultを区別して記録する。Span終了はcleanupに含め、二重終了を禁止する。`event`からJFRイベントを生成する。JFR Method Timing & Tracing（JEP 520, JDK 25確定）と合わせ、計装のための実行時bytecode改変は不要とする。さらにJFR In-Process Data Redaction（JEP 536, JDK 27確定）を前提に、プロセス起動引数・環境変数・システムプロパティ由来の秘密情報もプロセス外へ書き出す前にマスクする。
 
-OTel context、ホストポリシー、Capability/監査相関ID、Replay境界は **ScopedValue（JEP 506, JDK 25確定）** とランタイムadapterで明示的に束縛・継承する。NGJの`scope`/`fork`では`StructuredTaskScope`配下へ自動伝播するが、外部Java executorへはadapterなしに保証しない。Baggageのキー・サイズ・機密性を検査する。O(1)の全体伝播コストは約束しない。
+OTel context、ホストポリシー、Capability/監査相関ID、Replay境界は **ScopedValue（JEP 506, JDK 25確定）** とランタイムadapterで明示的に束縛・継承する。YAMEの`scope`/`fork`では`StructuredTaskScope`配下へ自動伝播するが、外部Java executorへはadapterなしに保証しない。Baggageのキー・サイズ・機密性を検査する。O(1)の全体伝播コストは約束しない。
 
 全診断/eventにはbuild ID、source map、symbol IDを関連付けられる。高cardinality属性、payloadサイズ、sampling、exporter backpressureに上限を設ける。通常のtelemetry障害は業務結果を上書きしない。
 
@@ -742,7 +742,7 @@ Effect境界では`requested`, `denied`, `succeeded`, `failed`, `unknown`を区�
 
 Java呼び出しはversion/hash固定のアダプターを経由する。各メソッドにnullability、例外、Effect、Capability、所有権、thread safety、キャンセル、AOT要件を対応付ける。
 
-| Javaの性質 | NGJでの扱い |
+| Javaの性質 | YAMEでの扱い |
 |---|---|
 | nullableな戻り値 | `Option<T>` |
 | 確認済みnon-null戻り値 | `T`。契約違反のnullは境界fault |
@@ -759,8 +759,8 @@ Java呼び出しはversion/hash固定のアダプターを経由する。各メ�
 
 Class-File APIによる走査は既知のreflection、Unsafe、native、dynamic loading、未解決呼び出しを発見する補助であり、任意の依存JARの安全性証明ではない。推移的依存とruntime profileも検査対象。さらに、ランタイム側の隔離基盤として **OpenJDK Integrity by Default（JEP draft 8305968）** およびJPMSの強カプセル化（Security ManagerはJEP 486により廃止済み）を前提とする。
 
-- NGJの通常コードから実行時reflection、`sun.misc.Unsafe`（JEP 471/498）、JNI（JEP 472）、動的クラスロード、動的エージェント読み込み（JEP 451）は禁止する。
-- NGJの`record`/`enum`はJEP 539の`ACC_STRICT_INIT`対象として出力し、deep reflectionによる`final`フィールド改変と標準`ObjectInputStream`迂回をVM検証器水準で拒否する。
+- YAMEの通常コードから実行時reflection、`sun.misc.Unsafe`（JEP 471/498）、JNI（JEP 472）、動的クラスロード、動的エージェント読み込み（JEP 451）は禁止する。
+- YAMEの`record`/`enum`はJEP 539の`ACC_STRICT_INIT`対象として出力し、deep reflectionによる`final`フィールド改変と標準`ObjectInputStream`迂回をVM検証器水準で拒否する。
 - `restricted`プロファイルのJVM実行時は、`--illegal-final-field-mutation=deny`（JEP 500, JDK 26確定、監査時は`jdk.FinalFieldMutation` JFRイベントを収集）、`--enable-native-access`の未付与強制（JEP 472/454）、不要な`--add-opens`禁止をホスト側で強制する。
 - 選択したAOT profileで許可されるJava内部reflectionやFFMネイティブ呼び出しは、信頼されたadapterとreachability metadata、smoke test、明示的CLIフラグ許可を必要とする。
 - `unsafe java_interop`は監査対象の境界表示であり、許可の発行ではない。restricted sourceでは禁止し、allowlistに固定されたadapter package内だけに限定する。
@@ -814,10 +814,10 @@ Project Leyden AOTを本線としnative-imageを任意ターゲットとして�
 
 #### 10.2.1 ジェネリクスはvalue型を含む（言語保証）
 
-NGJのジェネリクスはvalue型を第一級でサポートする。これは**言語レベルの保証**であり、JVM実装の最適化状況に依存しない。
+YAMEのジェネリクスはvalue型を第一級でサポートする。これは**言語レベルの保証**であり、JVM実装の最適化状況に依存しない。
 
 ```scala
-// すべて有効なNGJコード
+// すべて有効なYAMEコード
 val ints: List<Int> = List.of(1, 2, 3);
 val points: List<Point> = List.of(Point(0, 0), Point(1, 1));
 val results: List<Result<Int, Error>> = List.of(Ok(1));
@@ -826,7 +826,7 @@ val nested: Option<Option<Int>> = Some(Some(42));
 
 **Javaとの違い:**
 - Javaではprimitive型はジェネリクスに使用不可（`List<int>`はエラー）
-- NGJでは`Int`はvalue型であり、`List<Int>`は自然に記述可能
+- YAMEでは`Int`はvalue型であり、`List<Int>`は自然に記述可能
 - boxing/unboxingの概念は言語に存在しない
 
 #### 10.2.2 性能は実装依存（最適化機会）
@@ -867,7 +867,7 @@ val nested: Option<Option<Int>> = Some(Some(42));
 1. **Phase 1:** `fn`/`record`/`enum`（代数的データ型）/`Result`/`Option`、`package`/`import`、型検査、関数`return`必須検査、**Valhalla value意味論**、Typed Holes、構造化診断、型文脈検索、**`match`網羅性検査**。Effect宣言を保存し、未実装の強制機能を黙って受理しない。
 2. **Phase 2:** Effect/Capture-Separation（`caps(...)`・`read`/`update`/`consume`・Safe Mode・`Secret.map`純粋性）、**第一級値篩型・整数範囲型（Tier 1: E-graph/QF-LIA/単調性解析）**、freeze、`Bytes`/`Arena`、Java adapterの信頼境界、restricted build、二層診断（`human`/`agent`）とTrust-First機械ゲート（`spec-drift`/`axiom-drift`/`sibling-check`）。小さい意味論モデルとnegative testsを先に用意する。
 3. **Phase 3:** `scope`/`fork`/`Channel`/`actor`、**有限状態`protocol`型（`refines`・Mermaid出力）・線形分割`Budget<K>`**、契約・property tests、明示的情報フロー + **Selective PC-Guard** + `@boundary_schema`、OTel/JFR、逐次I/O replay。
-4. **Phase 4:** AOTレベル統合（Leyden/native-image互換性行列）、ジェネリック特殊化最適化、限定的SMT証明器（Tier 2）・`spec`/`proof`/`lemma`/`?proof_hole`、**Surface A/B/C検証・`Post2Exe`・`ngjc certify-spec`**、AI生成の比較実験（条件E含む）。
+4. **Phase 4:** AOTレベル統合（Leyden/native-image互換性行列）、ジェネリック特殊化最適化、限定的SMT証明器（Tier 2）・`spec`/`proof`/`lemma`/`?proof_hole`、**Surface A/B/C検証・`Post2Exe`・`yamec certify-spec`**、AI生成の比較実験（条件E含む）。
 
 AOTレベル（JIT/Leyden/native-image）の統一的なUXとProject Leyden対応については[AOT設計方向](AOT.md)を参照。Phase 4以降の実装計画として位置づける。
 
@@ -927,8 +927,8 @@ AOTレベル（JIT/Leyden/native-image）の統一的なUXとProject Leyden対�
 
 - **Enumをsealed ADTに:** ペイロード付きバリアント`Variant(field: Type)`（直和型）をサポート
 - **Result/Optionを通常enum化:** 特別なビルトインから標準ライブラリのenumへ（`Result`に対する`?`ルールは維持）
-- **パターンマッチング強化:** ネスト・分解パターン、網羅性検査（`NGJ-MATCH-001`）
-- **関数の`return`必須化:** 非`Unit`関数は明示的な`return <expr>;`を必須化（`NGJ-RETURN-001`）。ガード節による早期リターンもサポートし、`if`/`match`/`for-yield`の式ブロックは末尾式評価を維持
+- **パターンマッチング強化:** ネスト・分解パターン、網羅性検査（`YAME-MATCH-001`）
+- **関数の`return`必須化:** 非`Unit`関数は明示的な`return <expr>;`を必須化（`YAME-RETURN-001`）。ガード節による早期リターンもサポートし、`if`/`match`/`for-yield`の式ブロックは末尾式評価を維持
 
 ### 13.3 ジェネリクスとJVM表現
 
@@ -938,7 +938,7 @@ AOTレベル（JIT/Leyden/native-image）の統一的なUXとProject Leyden対�
 
 ## 14. v0.3の構文正規化と複雑性削減
 
-構文は[EBNF.md](EBNF.md)に一元化し、旧表記（`module`, `pub`, `data`, `let`, `! { ... }`）を別名として受理せず移行診断（`NGJ-MIGRATE-*`）を出す。関数の戻り値は明示的な`return <expr>;`に統一し、回復可能な失敗伝播は`Result`と`?`に統一する。全関数の境界型・Effectを明示し、推論は局所的に限定する。Scala方式のループ（`for`/`for-yield`/`while`）を標準`List`から導入し、callbackからの非局所退出（`?`および`return`）を禁止する。所有権・並行性・情報フローの保証は各段階の検査が完成してから有効化する。
+構文は[EBNF.md](EBNF.md)に一元化し、旧表記（`module`, `pub`, `data`, `let`, `! { ... }`）を別名として受理せず移行診断（`YAME-MIGRATE-*`）を出す。関数の戻り値は明示的な`return <expr>;`に統一し、回復可能な失敗伝播は`Result`と`?`に統一する。全関数の境界型・Effectを明示し、推論は局所的に限定する。Scala方式のループ（`for`/`for-yield`/`while`）を標準`List`から導入し、callbackからの非局所退出（`?`および`return`）を禁止する。所有権・並行性・情報フローの保証は各段階の検査が完成してから有効化する。
 
 移行規則と適合性テストは[SYNTAX_MIGRATION.md](SYNTAX_MIGRATION.md)で管理する。
 

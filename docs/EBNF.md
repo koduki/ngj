@@ -1,4 +1,4 @@
-# NGJ v0.3 grammar
+# YAME v0.3 grammar
 
 > Normative v0.3 grammar implemented by the compiler.
 > The archived [v0.2 grammar](EBNF_V02.md) documents the pre-migration baseline.
@@ -12,10 +12,10 @@ Every construct has one source spelling. Package/import declarations and stateme
 - Type names are `Int`, `Long`, `Float`, `Double`, `Bool`, `String`, `Unit`, `Result<T,E>`, `Option<T>`, `List<T>`, `Map<K,V>`.
 - Functions (and `extern fn` adapter declarations) require parameter types, result types and `effects(...)`, including private functions. `effects` uses `path` (supporting both `FsRead` and dotted `Fs.Read`).
 - External Java adapter declarations use `@java_adapter("fqcn.method")` on `[ "public" ] extern fn ... -> type effects(...);` with no body (optional `@trusted_pure` when `effects()` is empty).
-- Serialization annotations `@derive(JsonCodec)` and `@boundary_schema` are supported on `record` and `enum` declarations (invalid targets/arguments or non-`String` `Map` keys emit `NGJ-DERIVE-001`; non-serializable fields or cycles emit `NGJ-SCHEMA-001`).
+- Serialization annotations `@derive(JsonCodec)` and `@boundary_schema` are supported on `record` and `enum` declarations (invalid targets/arguments or non-`String` `Map` keys emit `YAME-DERIVE-001`; non-serializable fields or cycles emit `YAME-SCHEMA-001`).
 - Arguments and constructor fields are positional, in declaration order. Named/default/variadic arguments are deferred.
 - Imports name one symbol per declaration. Grouped imports, aliases and wildcards are deferred.
-- Functions with non-`Unit` return types require explicit `return <expr>;` statements along all execution paths (`NGJ-RETURN-001`). Expression blocks (`if`, `match`, `for-yield`) evaluate to their tail expression (or exit the enclosing function early via `return`).
+- Functions with non-`Unit` return types require explicit `return <expr>;` statements along all execution paths (`YAME-RETURN-001`). Expression blocks (`if`, `match`, `for-yield`) evaluate to their tail expression (or exit the enclosing function early via `return`).
 - Assignment is a statement. Only local `var` bindings can be reassigned when the sequential profile is enabled.
 - No overloads, implicit conversions, operator overloading, infix calls, inheritance or implicit parameters.
 - Member access and qualified variants use `.`. Explicit type arguments in expressions use `::<...>`.
@@ -27,7 +27,7 @@ Identifiers use ASCII letters or underscore followed by letters, digits or under
 
 Decimal integer tokens have no sign. An optional uppercase L suffix selects Long. Unary minus is parsed separately. The checker recognizes directly negated boundary literals so Int.MIN_VALUE and Long.MIN_VALUE remain expressible.
 
-Floating-point literals (`FLOAT_LITERAL` and `DOUBLE_LITERAL`) also have no sign. `FLOAT_LITERAL` ends with `f` or `F` (e.g., `3.14f`, `1e-2f`, `2f`). `DOUBLE_LITERAL` contains a fractional part (`.digits`), an exponent (`e`/`E` with optional `+`/`-` and digits), or a `d`/`D` suffix (e.g., `3.14`, `1e-5`, `3.14d`). To disambiguate range bounds such as `1..10` and `1..<10`, the lexer consumes `.` as part of a floating-point literal only when `.` is immediately followed by an ASCII digit. Malformed or overflowing floating-point literals emit `NGJ-LEX-002`.
+Floating-point literals (`FLOAT_LITERAL` and `DOUBLE_LITERAL`) also have no sign. `FLOAT_LITERAL` ends with `f` or `F` (e.g., `3.14f`, `1e-2f`, `2f`). `DOUBLE_LITERAL` contains a fractional part (`.digits`), an exponent (`e`/`E` with optional `+`/`-` and digits), or a `d`/`D` suffix (e.g., `3.14`, `1e-5`, `3.14d`). To disambiguate range bounds such as `1..10` and `1..<10`, the lexer consumes `.` as part of a floating-point literal only when `.` is immediately followed by an ASCII digit. Malformed or overflowing floating-point literals emit `YAME-LEX-002`.
 
 Strings use double quotes and the escapes `\\n`, `\\r`, `\\t`, `\\\\`, `\\"`, and `\\uXXXX`. Decode UTF-16 escape pairs to Unicode scalar values and reject unpaired surrogates. Runtime representation is private to the backend. Raw newlines and string interpolation are deferred.
 
@@ -92,20 +92,20 @@ The core recognizes type application syntactically, then checks the supported ty
 The block notation above has a shared expression prefix. A recursive-descent parser handles it as follows.
 
 1. On `val`/`var`, parse a binding (`binding`).
-2. On `return`, parse a return statement (`returnStmt`), requiring a trailing `;` (`NGJ-PARSE-008`).
+2. On `return`, parse a return statement (`returnStmt`), requiring a trailing `;` (`YAME-PARSE-008`).
 3. On `IDENT` followed by a single equals token, parse assignment (`assignment`).
-4. Otherwise parse one expression. A following semicolon ends a statement. If the expression is a block-structured `if` or `match` not at the end of the block, it may stand as a statement without a trailing semicolon (supporting guard clauses such as `if (x < 0) { return 0; }`). A following closing brace makes the expression the tail of the block. Any other token produces a missing-semicolon diagnostic (`NGJ-PARSE-008`).
+4. Otherwise parse one expression. A following semicolon ends a statement. If the expression is a block-structured `if` or `match` not at the end of the block, it may stand as a statement without a trailing semicolon (supporting guard clauses such as `if (x < 0) { return 0; }`). A following closing brace makes the expression the tail of the block. Any other token produces a missing-semicolon diagnostic (`YAME-PARSE-008`).
 
 Declarations cannot appear inside blocks.
-- **Function bodies (`fn`)**: A function with a non-`Unit` return type must exit via `return <expr>;` along every execution path (for example, ending with `return <expr>;` or returning in all branches of an `if`/`else` or `match`). A bare tail expression at the top level of a non-`Unit` function body (or a path without `return`) produces `NGJ-RETURN-001` (except when the body is a bare typed hole `{ ?hole }`, which remains `INCOMPLETE` with `NGJ-HOLE-001`). A `Unit` function may omit `return`, use `return;`, or use `return ();`.
+- **Function bodies (`fn`)**: A function with a non-`Unit` return type must exit via `return <expr>;` along every execution path (for example, ending with `return <expr>;` or returning in all branches of an `if`/`else` or `match`). A bare tail expression at the top level of a non-`Unit` function body (or a path without `return`) produces `YAME-RETURN-001` (except when the body is a bare typed hole `{ ?hole }`, which remains `INCOMPLETE` with `YAME-HOLE-001`). A `Unit` function may omit `return`, use `return;`, or use `return ();`.
 - **Expression blocks (`if`, `match`, `for-yield`)**: When used as value expressions, branches evaluate to their tail expression (or may exit the enclosing function early via `return <expr>;`).
-- **Expression statements**: Non-`return` expression statements must have `Unit` type (`NGJ-TYPE-016`), preventing silently discarding a value or `Result`.
+- **Expression statements**: Non-`return` expression statements must have `Unit` type (`YAME-TYPE-016`), preventing silently discarding a value or `Result`.
 
 An if with else requires both branch types to agree under the expected type (unless a branch diverges via `return`). An if without else requires a Unit or returning then-branch and produces Unit. Braces are mandatory even for nested else-if. Match checks all variants and compatible arm result types. There are no implicit numeric widenings.
 
 A binding's name is available only after its initializer. Local declarations cannot shadow active local/parameter/import names in the initial profile. Type and term declarations share a namespace within a package, except record constructors, which are the value construction operation of their type.
 
-Member access, calls and postfix question marks form one left-to-right chain with tighter precedence than unary and arithmetic operations. `f()?.field` is parsed as `(f()?).field`; the lexer emits separate question and dot tokens. NGJ has no optional-access operator. `f()??` propagates two nested Results in sequence and is checked one operation at a time.
+Member access, calls and postfix question marks form one left-to-right chain with tighter precedence than unary and arithmetic operations. `f()?.field` is parsed as `(f()?).field`; the lexer emits separate question and dot tokens. YAME has no optional-access operator. `f()??` propagates two nested Results in sequence and is checked one operation at a time.
 
 `a + f()?` means `a + (f()?)`. `?body` is a hole in primary position. `f<T>(x)` is not an explicit generic call; use `f::<T>(x)`.
 
@@ -130,7 +130,7 @@ These forms extend primary expressions. Lambda parameters always have explicit t
 - for-yield with List<T> input and U body returns List<U>, eagerly.
 - for without yield requires a Unit body and returns Unit.
 - while requires Bool condition and Unit body and returns Unit. Condition is reevaluated before every iteration.
-- The for body is a callback boundary. To keep result typing explicit, both postfix `?` and `return` are rejected in that body (`NGJ-PROP-002`), except inside a separately declared nested lambda. Yield Result values explicitly, producing List<Result<...>>, or use a typed traversal library operation.
+- The for body is a callback boundary. To keep result typing explicit, both postfix `?` and `return` are rejected in that body (`YAME-PROP-002`), except inside a separately declared nested lambda. Yield Result values explicitly, producing List<Result<...>>, or use a typed traversal library operation.
 - Nested while blocks in a for body inherit that restriction. A while in a function may propagate or return from that function.
 - Mutable captures in ordinary lambdas and for callbacks are initially rejected. Read-only val captures are allowed, subject to ownership. Local var declared inside the callback is allowed. Accumulating mutable state uses while in the owning function.
 - break/continue, labeled exits and non-local returns are deferred.
@@ -143,7 +143,7 @@ Public shape decisions for those stages:
 - `scope`/`build` share the ordinary block's propagation boundary; `fork` owns a separate boundary.
 - `build` names its builder explicitly rather than introducing an implicit `this`.
 - Effects at top-level function boundaries remain explicit (`effects(...)`), while closure/view/resource lifetimes and higher-order purity/effect propagation use Scala 3-style capture sets (`caps(...)`, `read`/`update`, explicit `consume`). Implicit parameters (`using`/`?=>`) are not adopted.
-- First-class value refinements (`{v: T where expr}`, `T where expr`, `Int[lo..hi]`, `Int[lo..<hi]`) are part of the Phase 2 core type syntax; predicates are restricted to pure NGJ expressions (`effects()`, no `var` access), with explicit `Result`-returning `refine` rather than unchecked runtime casts.
+- First-class value refinements (`{v: T where expr}`, `T where expr`, `Int[lo..hi]`, `Int[lo..<hi]`) are part of the Phase 2 core type syntax; predicates are restricted to pure YAME expressions (`effects()`, no `var` access), with explicit `Result`-returning `refine` rather than unchecked runtime casts.
 - Finite-state `protocol` declarations generalize single-resource typestate and `must_resolve` checks using decidable state-transition checking and trace-inclusion `refines`.
 - Formal specifications (`spec fn`, `spec predicate`, `requires`, `ensures`) are syntactically separated from erasable proof hints (`proof { ... }`, `invariant`, `lemma`, `?proof_hole`), which are stripped during JVM classfile emission.
 - Library types (`Secret`, `Untrusted`, `Verified`, `Budget`) reuse ordinary type application.
@@ -151,7 +151,7 @@ Public shape decisions for those stages:
 
 ## 8. Valhalla foundation and value type semantics
 
-NGJ targets Valhalla-capable JDK (JDK 28 EA + `--enable-preview`) as the foundation. All types declared with `record` and `enum` are **value types** (identity-free) by default. See [SPECIFICATION.md](SPECIFICATION.md) section 1.3 and 2.2.
+YAME targets Valhalla-capable JDK (JDK 28 EA + `--enable-preview`) as the foundation. All types declared with `record` and `enum` are **value types** (identity-free) by default. See [SPECIFICATION.md](SPECIFICATION.md) section 1.3 and 2.2.
 
 ### 8.1 Value types are the default
 
@@ -213,7 +213,7 @@ fn area(shape: Shape) -> Float effects() {
 Records and enum variants compile to Valhalla value classes in a sealed hierarchy:
 
 ```
-// NGJ
+// YAME
 enum Shape { Circle(r: Float), Rectangle(w: Float, h: Float), Point() }
 
 // JVM output (conceptual)

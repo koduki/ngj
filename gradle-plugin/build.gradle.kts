@@ -11,11 +11,11 @@ dependencies {
 
 gradlePlugin {
     plugins {
-        create("ngj") {
-            id = "dev.ngj"
-            implementationClass = "ngj.gradle.NgjPlugin"
-            displayName = "NGJ Gradle Plugin"
-            description = "Gradle plugin for checking and compiling NGJ sources"
+        create("yame") {
+            id = "dev.yame"
+            implementationClass = "yame.gradle.YamePlugin"
+            displayName = "YAME Gradle Plugin"
+            description = "Gradle plugin for checking and compiling YAME sources"
         }
     }
 }
@@ -23,7 +23,7 @@ gradlePlugin {
 publishing {
     publications.withType<MavenPublication>().configureEach {
         if (name == "pluginMaven") {
-            artifactId = "ngj-gradle-plugin"
+            artifactId = "yame-gradle-plugin"
         }
     }
 }

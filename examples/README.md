@@ -1,16 +1,16 @@
 # Design examples
 
-[syntax_v03.ngj](syntax_v03.ngj)をv0.3正規構文の基準例とする。`incomplete`関数には意図的なholeがあり、`ngjc check`では`incomplete`（exit 2）として検査され、release buildでは拒否される。
+[syntax_v03.yame](syntax_v03.yame)をv0.3正規構文の基準例とする。`incomplete`関数には意図的なholeがあり、`yamec check`では`incomplete`（exit 2）として検査され、release buildでは拒否される。
 
 以下の既存例はv0.2のアーキテクチャ設計例として保存する。`app.*` adapterを省略した例であり、実行可能なテストfixtureは`compiler/src/test/resources`にある。旧例の`module`/`pub`/`data`/`let`/`! {}`はv0.3で受理する別名ではない（関数の戻り値には`return <expr>;`が必須）。変更規則は[SYNTAX_MIGRATION.md](../docs/SYNTAX_MIGRATION.md)を参照する。
 
 | ファイル | 示すもの | 特に必要な試験 |
 |---|---|---|
-| [zero_copy_protocol.ngj](zero_copy_protocol.ngj) | 負長/末尾不足/overflowを避ける境界検査、入力寿命付きview | OWN-02/03。戻り値よりArenaが先に閉じないこと |
-| [payment_service.ngj](payment_service.ngj) | 不正検知先行、機密tokenの許可sink、復旧責務 | STATE-01/02。未知結果の再照会と冪等性 |
-| [rest_api.ngj](rest_api.ngj) | HTTP入力検証とJDBC/Secretの信頼境界 | FFI-01/02、IFC-01/02 |
-| [cli_tool.ngj](cli_tool.ngj) | bounded並列処理、所有者存続、Task/Scopeエラーの区別 | CONC-01/02、行境界とworker範囲 |
-| [agent_holes.ngj](agent_holes.ngj) | context取得用の未実装式 | HOLE-01/02。release buildでは必ず拒否 |
+| [zero_copy_protocol.yame](zero_copy_protocol.yame) | 負長/末尾不足/overflowを避ける境界検査、入力寿命付きview | OWN-02/03。戻り値よりArenaが先に閉じないこと |
+| [payment_service.yame](payment_service.yame) | 不正検知先行、機密tokenの許可sink、復旧責務 | STATE-01/02。未知結果の再照会と冪等性 |
+| [rest_api.yame](rest_api.yame) | HTTP入力検証とJDBC/Secretの信頼境界 | FFI-01/02、IFC-01/02 |
+| [cli_tool.yame](cli_tool.yame) | bounded並列処理、所有者存続、Task/Scopeエラーの区別 | CONC-01/02、行境界とworker範囲 |
+| [agent_holes.yame](agent_holes.yame) | context取得用の未実装式 | HOLE-01/02。release buildでは必ず拒否 |
 
 IDは[VALIDATION.md](../docs/VALIDATION.md)を参照。意図的なholeを含むファイルを、通常の成功fixtureに混ぜない。
 

@@ -25,7 +25,7 @@ if not skip_oracle:
         f"Read ONLY `{spec_path}`, `{acceptance_path}`, `AGENTS.md`, and public contract/test entrypoints.\n"
         "DO NOT plan or modify production code (PreToolUse hook blocks non-oracle edits during S3a).\n"
         "Author behavioral E2E / integration / contract oracle tests strictly from the specification:\n"
-        "- Java JUnit 5 E2E/contract: `compiler/src/test/java/ngj/oracle/<Name>OracleTest.java`\n"
+        "- Java JUnit 5 E2E/contract: `compiler/src/test/java/yame/oracle/<Name>OracleTest.java`\n"
         "- Node E2E/contract: `tests/oracle/<slug>.oracle.test.cjs`\n"
         "- Python contract: `tests/oracle/test_<slug>_oracle.py`\n"
         "Tag each test with its acceptance criterion ID (AC-1, AC-2, ...). Run the new oracle tests to verify "
@@ -45,12 +45,12 @@ if not skip_oracle:
     oracle_files = oracle_result["oracle_files"]
     log("Oracle tests locked before implementation:", oracle_result)
 
-phase("2. Plan NGJ Compiler Layers & Disjoint File Ownership")
+phase("2. Plan YAME Compiler Layers & Disjoint File Ownership")
 plan = await agent(
     f"Read ONLY `{spec_path}`, `AGENTS.md`, and relevant file paths (do not dump full files). "
-    "Decompose the approved contract into NGJ compiler implementation layers:\n"
-    "- Wave 1 (parallel, strictly disjoint owned_files): Parser/AST (`ngj.parser`, `ngj.ast`), TypeChecker (`ngj.typechecker`), CodeGen/IR (`ngj.ir`, `ngj.codegen`), Diagnostics (`ngj.diagnostic`), or fixtures/scripts.\n"
-    "- Wave 2 (sequential after Wave 1): Compiler/CLI integration wiring (`ngj.Compiler`, `ngj.cli.Main`).\n"
+    "Decompose the approved contract into YAME compiler implementation layers:\n"
+    "- Wave 1 (parallel, strictly disjoint owned_files): Parser/AST (`yame.parser`, `yame.ast`), TypeChecker (`yame.typechecker`), CodeGen/IR (`yame.ir`, `yame.codegen`), Diagnostics (`yame.diagnostic`), or fixtures/scripts.\n"
+    "- Wave 2 (sequential after Wave 1): Compiler/CLI integration wiring (`yame.Compiler`, `yame.cli.Main`).\n"
     f"NEVER assign locked oracle files ({oracle_files}), contracts, guards, or CI workflows to implementers.",
     schema={
         "type": "object",
@@ -84,7 +84,7 @@ plan = await agent(
         },
         "required": ["wave1", "wave2"],
     },
-    role="NGJ Layer Planner",
+    role="YAME Layer Planner",
     model="pro",
 )
 
@@ -158,12 +158,12 @@ phase("5. Serial Critical-Section Verification (Guards + Locked Oracles + Unit T
 verification_verdict = None
 for attempt in range(MAX_RETRIES + 1):
     verification_verdict = await agent(
-        "Run NGJ's full local verification suite ONCE in serial (do NOT edit any code):\n"
+        "Run YAME's full local verification suite ONCE in serial (do NOT edit any code):\n"
         "1. `node scripts/guards/run-all-guards.mjs`\n"
         "2. `node scripts/guards/run-oracle-tests.mjs`\n"
         "3. `bash -n scripts/*.sh .githooks/pre-commit`\n"
         "4. `node --test tests/*.test.cjs`\n"
-        "5. If JDK 25 toolchain is available locally and Java/Gradle files changed, run `NGJ_BUILD_JDK_VERSION=25 ./gradlew test`.\n"
+        "5. If JDK 25 toolchain is available locally and Java/Gradle files changed, run `YAME_BUILD_JDK_VERSION=25 ./gradlew test`.\n"
         f"Known file ownership map: {ownership_map}\n"
         "Return strict JSON with pass/fail, oracle_passed, concise failed_items, responsible_task_id if failed, and gradle_status.",
         schema={

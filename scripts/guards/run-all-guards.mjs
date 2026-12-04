@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * NGJ non-ignorable deterministic guards (pre-commit, PostToolUse hook, and CI).
+ * YAME non-ignorable deterministic guards (pre-commit, PostToolUse hook, and CI).
  *
  * Design principles:
  * - Zero external dependencies (runs on standard Node 22).
@@ -20,7 +20,7 @@ const SELF_GUARD_FILES = new Set([
 
 // Existing audited Java suppressions (new additions are blocked by default).
 const ALLOWED_JAVA_SUPPRESSIONS = new Map([
-  ["compiler/src/main/java/ngj/typechecker/TypeChecker.java", new Set([
+  ["compiler/src/main/java/yame/typechecker/TypeChecker.java", new Set([
     '@SuppressWarnings("unchecked")',
   ])],
 ]);
@@ -282,7 +282,7 @@ function listTrackedFiles(repoRoot, changedOnly) {
 }
 
 function isTextCodeFile(rel) {
-  return /\.(java|kt|kts|js|cjs|mjs|ts|tsx|py|sh|yml|yaml|json|xml|html|ngj)$/.test(rel) || path.basename(rel) === "Dockerfile";
+  return /\.(java|kt|kts|js|cjs|mjs|ts|tsx|py|sh|yml|yaml|json|xml|html|yame)$/.test(rel) || path.basename(rel) === "Dockerfile";
 }
 
 export function runGuards(repoRoot, options = {}) {
@@ -485,7 +485,7 @@ export function runGuards(repoRoot, options = {}) {
             rel,
             lineNo,
             `External LLM endpoint reference '${llmMatch[0]}' is forbidden inside compiler core`,
-            "Keep the NGJ compiler deterministic and usable without an LLM (README.md / SPECIFICATION.md §1.1).",
+            "Keep the YAME compiler deterministic and usable without an LLM (README.md / SPECIFICATION.md §1.1).",
           );
         }
       }
@@ -543,9 +543,9 @@ export function runGuards(repoRoot, options = {}) {
     // Guard 10: forbid `default ->` catch-alls on broad sealed AST traversal switches
     if (
       rel.endsWith(".java") &&
-      (rel.startsWith("compiler/src/main/java/ngj/typechecker/") ||
-        rel === "compiler/src/main/java/ngj/Compiler.java" ||
-        rel === "compiler/src/main/java/ngj/codegen/Java25CodeGenerator.java")
+      (rel.startsWith("compiler/src/main/java/yame/typechecker/") ||
+        rel === "compiler/src/main/java/yame/Compiler.java" ||
+        rel === "compiler/src/main/java/yame/codegen/Java25CodeGenerator.java")
     ) {
       for (const hit of findNonExhaustiveAstSwitches(content)) {
         addViolation(
@@ -560,9 +560,9 @@ export function runGuards(repoRoot, options = {}) {
 
     // Guard 11: forbid duplicating private type-alias resolvers outside TypeNormalizer
     if (
-      rel.startsWith("compiler/src/main/java/ngj/") &&
+      rel.startsWith("compiler/src/main/java/yame/") &&
       rel.endsWith(".java") &&
-      rel !== "compiler/src/main/java/ngj/typechecker/TypeNormalizer.java"
+      rel !== "compiler/src/main/java/yame/typechecker/TypeNormalizer.java"
     ) {
       lines.forEach((lineText, idx) => {
         if (/\bprivate\s+TypeExpr\s+resolve(?:Type)?Alias\s*\(/.test(lineText)) {
@@ -571,7 +571,7 @@ export function runGuards(repoRoot, options = {}) {
             rel,
             idx + 1,
             "Duplicate private type-alias resolver method found outside TypeNormalizer.java",
-            "Delegate type-alias normalization and parameter substitution to shared ngj.typechecker.TypeNormalizer / TypedProgram instead of copying resolveTypeAlias.",
+            "Delegate type-alias normalization and parameter substitution to shared yame.typechecker.TypeNormalizer / TypedProgram instead of copying resolveTypeAlias.",
           );
         }
       });
@@ -609,7 +609,7 @@ export function runGuards(repoRoot, options = {}) {
   if (fs.existsSync(compilerGradleAbs) && shouldCheck(compilerGradleRel)) {
     const compilerGradleText = fs.readFileSync(compilerGradleAbs, "utf8");
     const requiredChecks = [
-      { re: /mainClass\.set\("ngj\.cli\.Main"\)/, msg: 'compiler/build.gradle.kts must keep mainClass.set("ngj.cli.Main")' },
+      { re: /mainClass\.set\("yame\.cli\.Main"\)/, msg: 'compiler/build.gradle.kts must keep mainClass.set("yame.cli.Main")' },
       { re: /register<Jar>\("fatJar"\)/, msg: 'compiler/build.gradle.kts must keep the fatJar task for CI/container packaging' },
     ];
     for (const check of requiredChecks) {
@@ -632,7 +632,7 @@ export function runGuards(repoRoot, options = {}) {
     const dockerText = fs.readFileSync(dockerfileAbs, "utf8");
     const requiredChecks = [
       { re: /ENTRYPOINT\s*\[[^\]]*"--enable-preview"/, msg: 'Dockerfile runtime ENTRYPOINT must keep "--enable-preview"' },
-      { re: /^USER\s+ngj\b/m, msg: "Dockerfile runtime stage must run as non-root USER ngj" },
+      { re: /^USER\s+yame\b/m, msg: "Dockerfile runtime stage must run as non-root USER yame" },
     ];
     for (const check of requiredChecks) {
       if (!check.re.test(dockerText)) {
@@ -641,7 +641,7 @@ export function runGuards(repoRoot, options = {}) {
           dockerfileRel,
           1,
           check.msg,
-          "Restore --enable-preview ENTRYPOINT and non-root USER ngj in Dockerfile.",
+          "Restore --enable-preview ENTRYPOINT and non-root USER yame in Dockerfile.",
         );
       }
     }
@@ -685,7 +685,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (asJson) {
     console.log(JSON.stringify(report, null, 2));
   } else if (report.passed) {
-    console.log(`OK: NGJ non-ignorable guards passed (${report.checkedFiles} files checked${changedOnly ? ", changed-only" : ""}).`);
+    console.log(`OK: YAME non-ignorable guards passed (${report.checkedFiles} files checked${changedOnly ? ", changed-only" : ""}).`);
   } else {
     console.error(`GUARD FAILED (${report.violationCount} violation(s)):`);
     for (const v of report.violations) {

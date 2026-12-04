@@ -6,9 +6,9 @@
 
 ## 1. 設計思想
 
-NGJは最新のJVMツールチェーンを前提とし、レガシー互換性の制約を負わない。AIエージェント時代に最適化された言語設計を維持しつつ、起動性能・配布形式・実行特性の多様なニーズに対応する。
+YAMEは最新のJVMツールチェーンを前提とし、レガシー互換性の制約を負わない。AIエージェント時代に最適化された言語設計を維持しつつ、起動性能・配布形式・実行特性の多様なニーズに対応する。
 
-**Valhalla + Leyden基盤:** NGJ v0.3はProject Valhalla value classes（JEP 401）とStrict Field Initialization（JEP 539）を言語設計の基盤とする（[SPECIFICATION.md](SPECIFICATION.md) 1.3節参照）。AOT設計はこのValhalla基盤を前提とし、value classの意味論を全AOTレベルで維持する。同時に、2025年9月のOracleによるGraalVMのJavaエコシステム・トレイン切り離しと2026年春のOpenJDK Project Galahad/Metropolis解散を受け、**OpenJDK標準のAOT本線はProject Leydenに収斂**している。
+**Valhalla + Leyden基盤:** YAME v0.3はProject Valhalla value classes（JEP 401）とStrict Field Initialization（JEP 539）を言語設計の基盤とする（[SPECIFICATION.md](SPECIFICATION.md) 1.3節参照）。AOT設計はこのValhalla基盤を前提とし、value classの意味論を全AOTレベルで維持する。同時に、2025年9月のOracleによるGraalVMのJavaエコシステム・トレイン切り離しと2026年春のOpenJDK Project Galahad/Metropolis解散を受け、**OpenJDK標準のAOT本線はProject Leydenに収斂**している。
 
 対象とする最新ツールチェーン：
 
@@ -16,11 +16,11 @@ NGJは最新のJVMツールチェーンを前提とし、レガシー互換性�
 - **Project Leyden AOT（標準AOT本線）**: JDK 24（JEP 483）→ JDK 25 LTS（JEP 514/515）→ JDK 26（JEP 516）→ JDK 28（JEP 544）へ段階導入されたAOTキャッシュ・事前リンク・メソッドプロファイル・AOTコードコンパイル
 - **GraalVM native-image（外部・任意配布ターゲット）**: 単一ネイティブバイナリや極小メモリフットプリントが必須な場合向けの外部ツールチェーン（Community/独立版GraalVM）
 
-NGJの言語・標準ライブラリは、Project LeydenのAOTキャッシュ無効化条件やIntegrity by Default（JEP 471/472/500）、Project Lilliputの22bitクラスポインタ上限（JEP 534）とも整合する**closed-world friendly**な設計を維持する。
+YAMEの言語・標準ライブラリは、Project LeydenのAOTキャッシュ無効化条件やIntegrity by Default（JEP 471/472/500）、Project Lilliputの22bitクラスポインタ上限（JEP 534）とも整合する**closed-world friendly**な設計を維持する。
 
 ## 2. AOTレベル
 
-`ngjc`は単一のUXでシームレスに選択可能なAOTレベルを提供する。ビルド時の単一オプションで出力形式を切り替え、言語の意味論は全レベルで同一とする。
+`yamec`は単一のUXでシームレスに選択可能なAOTレベルを提供する。ビルド時の単一オプションで出力形式を切り替え、言語の意味論は全レベルで同一とする。
 
 | レベル | 提案フラグ | 出力 | 位置づけ・用途 |
 |--------|-----------|------|------|
@@ -41,19 +41,19 @@ AOTレベルの違いによってコンパイルが通る/通らない、テス�
 
 ### 2.2 エージェントループとAOTレベルの分離
 
-`ngjc check`、`ngjc context`、`ngjc inspect`等のエージェント向けコマンドは、AOTレベルに依存せず高速に動作しなければならない。
+`yamec check`、`yamec context`、`yamec inspect`等のエージェント向けコマンドは、AOTレベルに依存せず高速に動作しなければならない。
 
 - 型検査・穴の文脈取得・シンボル検索はAOTキャッシュやネイティブコンパイルを待たない
-- AOTレベルは`ngjc build`と`ngjc run`（将来）の出力にのみ影響する
+- AOTレベルは`yamec build`と`yamec run`（将来）の出力にのみ影響する
 - エージェントの修正・検査ループは常に`jit`相当の速度で動作する
 
 ## 3. 言語レベルの制約
 
-AOTの全レベル（特にProject Leyden AOTキャッシュとIntegrity by Default環境）で制約なく動作することを保証するため、NGJは以下の言語レベル制約を維持する。これらはv0.3仕様の既存原則を明確化したものである。
+AOTの全レベル（特にProject Leyden AOTキャッシュとIntegrity by Default環境）で制約なく動作することを保証するため、YAMEは以下の言語レベル制約を維持する。これらはv0.3仕様の既存原則を明確化したものである。
 
 ### 3.1 Closed-world friendly & Integrity by Default適合
 
-- NGJコードからの実行時リフレクション禁止（仕様1.1, 原則6より）
+- YAMEコードからの実行時リフレクション禁止（仕様1.1, 原則6より）
 - 動的クラスロード・カスタムクラスローダ禁止（Leyden AOTキャッシュ無効化の回避、およびLilliput JEP 534の約400万クラス上限への配慮）
 - 実行時バイトコード生成・動的プロキシ禁止
 - `Class.forName()`、`Method.invoke()`、`sun.misc.Unsafe`、JNIは標準ライブラリに含めない（JEP 471/472/498/500のIntegrity by Default路線に整合）
@@ -78,7 +78,7 @@ adapter JdbcAdapter { ... }
 
 ### 3.3 標準ライブラリの制約
 
-NGJ標準ライブラリは以下を保証する：
+YAME標準ライブラリは以下を保証する：
 
 - リフレクションを使用しない
 - 動的プロキシを使用しない
@@ -125,7 +125,7 @@ AOTレベル × バックエンド × OS/archの組み合わせでCI行列が爆
 
 ### 4.4 ツールチェーン整合（OpenJDK本線 vs 外部GraalVM）
 
-2025年9月にOracleが *"Detaching GraalVM from the Java Ecosystem Train"* を発表し、JDK 24をもってJava SE製品版GraalVM（Graal JIT / Native Image）が切り離され、2026年春にOpenJDKのProject Galahad/Metropolisも解散した。これによりNGJでは以下を区別して管理する：
+2025年9月にOracleが *"Detaching GraalVM from the Java Ecosystem Train"* を発表し、JDK 24をもってJava SE製品版GraalVM（Graal JIT / Native Image）が切り離され、2026年春にOpenJDKのProject Galahad/Metropolisも解散した。これによりYAMEでは以下を区別して管理する：
 
 - **OpenJDK本線（必須サポート）**: JDK 25 LTS〜JDK 28 GAにおけるProject Leyden（AOTキャッシュ/コードコンパイル）とValhalla（JEP 401/539）の整合
 - **外部GraalVM（任意サポート）**: Community Edition等の独立リリースサイクルに追従し、`--aot=native`は外部ツールチェーン存在時のみ有効化
@@ -133,11 +133,11 @@ AOTレベル × バックエンド × OS/archの組み合わせでCI行列が爆
 
 ### 4.5 CLI JSONでのAOTレベル報告
 
-`ngjc build`のJSON出力にAOTレベル情報を含める形式：
+`yamec build`のJSON出力にAOTレベル情報を含める形式：
 
 ```json
 {
-  "schema_version": "ngj.build/1",
+  "schema_version": "yame.build/1",
   "aot_level": "leyden",
   "valhalla_mode": "native",
   "aot_details": {
@@ -152,9 +152,9 @@ AOTレベル × バックエンド × OS/archの組み合わせでCI行列が爆
 
 ### 4.6 Leyden機能の段階的採用
 
-Project Leydenはすでに複数のJEPを段階的にリリースしている。NGJはJDKターゲットに応じて段階採用する：
+Project Leydenはすでに複数のJEPを段階的にリリースしている。YAMEはJDKターゲットに応じて段階採用する：
 
-| JDK | JEP | 機能 | NGJでの利用段階 |
+| JDK | JEP | 機能 | YAMEでの利用段階 |
 |---|---|---|---|
 | JDK 24 | JEP 483 | AOT Class Loading & Linking | 基盤（`valhalla-compat`で利用可） |
 | JDK 25 LTS | JEP 514 / 515 | AOT Command-Line Ergonomics (`-XX:AOTCacheOutput`)・Method Profiling | Phase 2 既定ターゲット |

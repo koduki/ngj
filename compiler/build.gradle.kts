@@ -10,14 +10,14 @@ dependencies {
 }
 
 application {
-    mainClass.set("ngj.cli.Main")
+    mainClass.set("yame.cli.Main")
 }
 
 tasks.jar {
     manifest {
         attributes(
-            "Main-Class" to "ngj.cli.Main",
-            "Implementation-Title" to "NGJ Compiler",
+            "Main-Class" to "yame.cli.Main",
+            "Implementation-Title" to "YAME Compiler",
             "Implementation-Version" to project.version
         )
     }
@@ -28,8 +28,8 @@ tasks.register<Jar>("fatJar") {
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     manifest {
         attributes(
-            "Main-Class" to "ngj.cli.Main",
-            "Implementation-Title" to "NGJ Compiler",
+            "Main-Class" to "yame.cli.Main",
+            "Implementation-Title" to "YAME Compiler",
             "Implementation-Version" to project.version
         )
     }
@@ -41,13 +41,13 @@ tasks.register<Jar>("fatJar") {
 }
 
 val runtimeJar = tasks.register<Jar>("runtimeJar") {
-    archiveBaseName.set("ngj-runtime")
+    archiveBaseName.set("yame-runtime")
     from(sourceSets.main.get().output) {
-        include("ngj/runtime/**")
+        include("yame/runtime/**")
     }
     manifest {
         attributes(
-            "Implementation-Title" to "NGJ Runtime",
+            "Implementation-Title" to "YAME Runtime",
             "Implementation-Version" to project.version
         )
     }
@@ -55,16 +55,16 @@ val runtimeJar = tasks.register<Jar>("runtimeJar") {
 
 publishing {
     publications {
-        create<MavenPublication>("ngjCompiler") {
+        create<MavenPublication>("yameCompiler") {
             groupId = project.group.toString()
-            artifactId = "ngj-compiler"
+            artifactId = "yame-compiler"
             version = project.version.toString()
             from(components["java"])
             artifact(tasks.named("fatJar"))
         }
-        create<MavenPublication>("ngjRuntime") {
+        create<MavenPublication>("yameRuntime") {
             groupId = project.group.toString()
-            artifactId = "ngj-runtime"
+            artifactId = "yame-runtime"
             version = project.version.toString()
             artifact(runtimeJar)
         }

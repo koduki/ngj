@@ -57,7 +57,7 @@ export function getBranchSlug(cwd = process.cwd()) {
 }
 
 export function resolveStatePath(cwd = process.cwd()) {
-  const envPath = process.env.NGJ_SHIP_STATE_FILE || process.env.SHIP_STATE_FILE;
+  const envPath = process.env.YAME_SHIP_STATE_FILE || process.env.SHIP_STATE_FILE;
   if (envPath) {
     return path.resolve(envPath);
   }

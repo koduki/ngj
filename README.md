@@ -1,6 +1,6 @@
-# NGJ (Next-Gen JVM Language)
+# YAME (Next-Gen JVM Language)
 
-**NGJ (`ngj`)** is a statically typed, expression-oriented JVM language designed for AI agents to generate and repair human-reviewable applications. It combines modern JVM foundations with a compiler that exposes types, effects, ownership constraints and actionable diagnostics during generation.
+**YAME (`yame`)** is a statically typed, expression-oriented JVM language designed for AI agents to generate and repair human-reviewable applications. It combines modern JVM foundations with a compiler that exposes types, effects, ownership constraints and actionable diagnostics during generation.
 
 **Status: v0.3 specification implemented.** The compiler, tests and fixtures use v0.3 canonical syntax (`package`/`public`/`record`/`val`/`var`/`return`, `effects()`, mandatory `return` in functions, expression-block tail expressions, mandatory semicolons). The syntax migration is documented in [SYNTAX_MIGRATION.md](docs/SYNTAX_MIGRATION.md).
 
@@ -23,7 +23,7 @@
 - [Agent tooling protocol](docs/AGENT_TOOLING.md): proposed CLI, JSON diagnostics and context API.
 - [AOT design direction](docs/AOT.md): post-MVP strategy for Leyden AOT and native-image support.
 - [Validation plan](docs/VALIDATION.md): conformance cases, performance checks and controlled AI-generation experiments.
-- [Research basis](docs/RESEARCH.md): primary sources and the limits of transferring their findings to NGJ.
+- [Research basis](docs/RESEARCH.md): primary sources and the limits of transferring their findings to YAME.
 - [Examples and adapter contracts](examples/README.md): illustrative REST, payment, binary parser, CLI and typed-hole examples.
 
 The compiler is intended to remain deterministic and usable without an LLM. Agent frameworks, model calls and token-level constrained decoding are optional clients of its APIs.

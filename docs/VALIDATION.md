@@ -35,7 +35,7 @@ compilerとテストはリポジトリに存在する。以下は受入条件で
 | VALUE-01 | data/record/enumがvalue classとして出力 | identity classへの誤出力 | 1 |
 | VALUE-02 | `==`がvalue型で値比較 | 参照比較への誤り | 1 |
 | VALUE-03 | Int/Long/Boolがvalue型として動作 | boxing/unboxingの露出 | 1 |
-| NULL-01 | NGJコードで`null`リテラル使用不可 | nullの受理 | 1 |
+| NULL-01 | YAMEコードで`null`リテラル使用不可 | nullの受理 | 1 |
 | NULL-02 | Java境界nullがOption変換 | nullの透過 | 2 |
 | STDLIB-01 | Int/Long/BoolがVALUE_TYPE、構造的等価性 | 参照比較への誤り | 1 |
 | STDLIB-02 | Option<T>がペイロードなしNone()を持つ通常enum | None()引数受理、特別扱い | 1 |
@@ -52,12 +52,12 @@ compilerとテストはリポジトリに存在する。以下は受入条件で
 | ENUM-04 | Result/Optionが通常enumとして動作 | 特別扱いによる不整合 | 1 |
 | GENERIC-01 | `List<Int>`が型検査通過 | value型ジェネリクス拒否 | 1 |
 | TARGET-01 | backend間で意味論一致（`valhalla` / `valhalla-compat` / `java25`、構造的等価性とsealed enum維持） | 未対応preview/ABIを黙ってfallbackしない | 1/4 |
-| TARGET-02 | Valhalla未対応時の明示エラー（`--target=valhalla`および`ngjc check`でexit 3） | 黙ってidentity fallback | 1 |
-| INTEROP-01 | `@java_adapter("fqcn.method")`付き`extern fn`の署名解決、`null -> Option.None()`、例外 -> `Result.Err(AdapterError)`変換 | `@java_adapter`欠落/不正（`NGJ-INTEROP-001`）、クラス/メソッド未発見・型不一致（`NGJ-INTEROP-003`）、非`Option`の`null`返却時の境界fault | 2 |
-| INTEROP-02 | `@trusted_pure`と`--trusted-allowlist`によるpure `extern fn`（`effects()`）の許可 | allowlist外または`@trusted_pure`なしのpure `extern fn`を拒否（`NGJ-INTEROP-002`） | 2 |
-| INTEROP-EFFECT-01 | `extern fn`の`effects(...)`伝播と`Untrusted<T>`制御分岐外の特権Effect呼び出し | 呼び出し元`effects(...)`超過（`NGJ-EFFECT-001`）、`Untrusted<T>`分岐内の特権Effect呼び出し（`NGJ-IFC-PC-001`） | 2 |
+| TARGET-02 | Valhalla未対応時の明示エラー（`--target=valhalla`および`yamec check`でexit 3） | 黙ってidentity fallback | 1 |
+| INTEROP-01 | `@java_adapter("fqcn.method")`付き`extern fn`の署名解決、`null -> Option.None()`、例外 -> `Result.Err(AdapterError)`変換 | `@java_adapter`欠落/不正（`YAME-INTEROP-001`）、クラス/メソッド未発見・型不一致（`YAME-INTEROP-003`）、非`Option`の`null`返却時の境界fault | 2 |
+| INTEROP-02 | `@trusted_pure`と`--trusted-allowlist`によるpure `extern fn`（`effects()`）の許可 | allowlist外または`@trusted_pure`なしのpure `extern fn`を拒否（`YAME-INTEROP-002`） | 2 |
+| INTEROP-EFFECT-01 | `extern fn`の`effects(...)`伝播と`Untrusted<T>`制御分岐外の特権Effect呼び出し | 呼び出し元`effects(...)`超過（`YAME-EFFECT-001`）、`Untrusted<T>`分岐内の特権Effect呼び出し（`YAME-IFC-PC-001`） | 2 |
 | MODULE-01 | `package.Symbol`による複数ファイル/クロスモジュール解決・コード生成と`public`可視性検査 | 同名シンボルのフラット名衝突、非`public`シンボルのクロスモジュール参照 | 1 |
-| CLI-01 | `ngjc check`/`build`の再帰的`.ngj`ディレクトリ走査、`--out=<dir>`、`--classpath=<cp>` | 決定性欠如、不正パス/出力先エラー（exit 3） | 1 |
+| CLI-01 | `yamec check`/`build`の再帰的`.yame`ディレクトリ走査、`--out=<dir>`、`--classpath=<cp>` | 決定性欠如、不正パス/出力先エラー（exit 3） | 1 |
 | DIAG-01 | `agent`モードで導出スタック・式断片・マスク済反例を返却 | `human`モードとの診断ID不一致、機密文字列の露出 | 2 |
 | GATE-01 | `spec-drift`/`axiom-drift`/`sibling-check`通過パッチのみ受理 | 契約弱化・無許可公理追加・兄弟破壊パッチの受理 | 2 |
 | CAP-02 | `Secret.map`へ`effects()`クロージャのみ受理 | 外部Capability捕捉クロージャの受理 | 2 |
@@ -68,13 +68,13 @@ compilerとテストはリポジトリに存在する。以下は受入条件で
 | IFC-03 | `Validated`昇格後の特権Effect実行 | `Untrusted`分岐直下での`PaymentWrite`等の受理 | 3 |
 | CERT-01 | 非空虚性・凍結`spec`拘束・`Post2Exe`負例拒否 | 矛盾事前条件、空`ensures`、テスト漏れ仕様の強仕様扱い | 4 |
 | PROOF-01 | 消去可能`proof`/`lemma`検証と`?proof_hole`局所化 | `MathInt`の実行部混入、`?proof_hole`残存での`proof-required`合格 | 4 |
-| STEP2-FLOAT-01 | `Float`/`Double`リテラル（`1..10`範囲分離）、IEEE 754 `NaN`比較、明示変換、1/2スロットJVM命令 | 不正リテラル（`NGJ-LEX-002`）、暗黙ワイドニング、未知メソッド（`NGJ-TYPE-025`） | 2 |
-| STEP2-STR-01 | `String`メソッド（`Locale.ROOT`・リテラル`split`）・静的パーサ・`+`連結・`.toString()` | `null`受入、`Secret.toString()`許可、未知メソッド（`NGJ-TYPE-025`） | 2 |
-| STEP2-MAP-01 | 不変`Map<K, V>`（`Map.empty`/`of`・構造的`==`・順序保持） | `null`キー/値受入、ミューテーション、未知メソッド（`NGJ-TYPE-025`） | 2 |
-| STEP2-JSON-01 | `@derive(JsonCodec)` / `@boundary_schema`（`enum` `$tag`、`Secret(****)`マスク、Java `record`アクセサ） | 不正対象/非`String`キー（`NGJ-DERIVE-001`）、循環/非直列化フィールド（`NGJ-SCHEMA-001`） | 2 |
-| STEP2-GRADLE-01 | `dev.ngj` Gradleプラグイン（`ngjCheck`/`compileNgj`、`target`既定`valhalla`）と`mavenLocal()`公開 | Javaプロジェクトへの`compileNgj`/`ngj-runtime`配線欠落 | 2 |
+| STEP2-FLOAT-01 | `Float`/`Double`リテラル（`1..10`範囲分離）、IEEE 754 `NaN`比較、明示変換、1/2スロットJVM命令 | 不正リテラル（`YAME-LEX-002`）、暗黙ワイドニング、未知メソッド（`YAME-TYPE-025`） | 2 |
+| STEP2-STR-01 | `String`メソッド（`Locale.ROOT`・リテラル`split`）・静的パーサ・`+`連結・`.toString()` | `null`受入、`Secret.toString()`許可、未知メソッド（`YAME-TYPE-025`） | 2 |
+| STEP2-MAP-01 | 不変`Map<K, V>`（`Map.empty`/`of`・構造的`==`・順序保持） | `null`キー/値受入、ミューテーション、未知メソッド（`YAME-TYPE-025`） | 2 |
+| STEP2-JSON-01 | `@derive(JsonCodec)` / `@boundary_schema`（`enum` `$tag`、`Secret(****)`マスク、Java `record`アクセサ） | 不正対象/非`String`キー（`YAME-DERIVE-001`）、循環/非直列化フィールド（`YAME-SCHEMA-001`） | 2 |
+| STEP2-GRADLE-01 | `dev.yame` Gradleプラグイン（`yameCheck`/`compileYame`、`target`既定`valhalla`）と`mavenLocal()`公開 | Javaプロジェクトへの`compileYame`/`yame-runtime`配線欠落 | 2 |
 
-> **Truthfulness Invariant:** ホストJDK 25単体テスト（`NGJ_SKIP_JDK_CHECK=true`）ではJDK 28 EA Valhalla `--enable-preview`実行およびDockerランタイム検証は実施されない（ローカルでは `NOT RUN`、CIで検証）。
+> **Truthfulness Invariant:** ホストJDK 25単体テスト（`YAME_SKIP_JDK_CHECK=true`）ではJDK 28 EA Valhalla `--enable-preview`実行およびDockerランタイム検証は実施されない（ローカルでは `NOT RUN`、CIで検証）。
 
 fault/cancel/cleanup試験はfailure injectionで全退出経路を通す。プロセスクラッシュ時の業務復旧はadapter integration testで別に検証し、言語の静的保証と混ぜない。
 
@@ -96,7 +96,7 @@ fault/cancel/cleanup試験はfailure injectionで全退出経路を通す。プ�
 
 生成対象は実装のみ。policy・adapter allowlist・hidden tests・評価用契約はread-onlyの外部基準に置く。モデルがコンパイルを通すためにEffectを増やしたり検証を消した場合は成功としない。データ/課題の漏洩と学習済み例の再現を避けるため、公開例とは別のholdoutを使う。
 
-Python/Rust/Kotlinとの言語間比較は後段。ライブラリ成熟度と学習データ量が交絡するため、まずNGJ内のablationで機能の効果を評価する。論文の改善率をNGJの目標値や達成値として流用しない。
+Python/Rust/Kotlinとの言語間比較は後段。ライブラリ成熟度と学習データ量が交絡するため、まずYAME内のablationで機能の効果を評価する。論文の改善率をYAMEの目標値や達成値として流用しない。
 
 ## 3. 性能と互換性
 
@@ -119,4 +119,4 @@ Java25 JVMを基準としてValhalla/Native Imageを比較し、言語の意味�
 
 ## 5. この仕様改訂自体の検証
 
-改訂時にはMarkdownの相対リンク、JSONサンプルのparse、code fence、用語/サンプル整合性を確認する。これはNGJのコンパイルや意味論の証明ではない。既存compilerの適合性テストへ、この文書の未対応fixtureを順次追加する。
+改訂時にはMarkdownの相対リンク、JSONサンプルのparse、code fence、用語/サンプル整合性を確認する。これはYAMEのコンパイルや意味論の証明ではない。既存compilerの適合性テストへ、この文書の未対応fixtureを順次追加する。

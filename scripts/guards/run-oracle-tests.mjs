@@ -2,7 +2,7 @@
 /**
  * Discovers and runs spec-derived clean-room oracle test suites under `tests/oracle/`
  * (Node `*.oracle.test.cjs` and Python `test_*_oracle.py`) and discovers Java oracle
- * tests under `compiler/src/test/java/ngj/oracle/` (`*OracleTest.java`).
+ * tests under `compiler/src/test/java/yame/oracle/` (`*OracleTest.java`).
  *
  * Options:
  *   --require-non-empty : fail if zero oracle test files exist (used after S3a).
@@ -28,7 +28,7 @@ export function discoverOracleTests(repoRoot) {
     }
   }
 
-  const javaOracleDir = path.join(repoRoot, "compiler", "src", "test", "java", "ngj", "oracle");
+  const javaOracleDir = path.join(repoRoot, "compiler", "src", "test", "java", "yame", "oracle");
   if (fs.existsSync(javaOracleDir)) {
     for (const entry of fs.readdirSync(javaOracleDir, { withFileTypes: true })) {
       if (entry.isFile() && entry.name.endsWith("OracleTest.java")) {
@@ -56,7 +56,7 @@ export function runOracleSuites(repoRoot, options = {}) {
       passed: false,
       discovered,
       runs,
-      error: "No oracle test files found under tests/oracle/ or compiler/src/test/java/ngj/oracle/ despite --require-non-empty.",
+      error: "No oracle test files found under tests/oracle/ or compiler/src/test/java/yame/oracle/ despite --require-non-empty.",
     };
   }
 
@@ -93,7 +93,7 @@ export function runOracleSuites(repoRoot, options = {}) {
     discovered,
     javaNote:
       discovered.javaFiles.length > 0
-        ? "Java oracle tests execute via Gradle: NGJ_BUILD_JDK_VERSION=25 ./gradlew :compiler:test --tests 'ngj.oracle.*'."
+        ? "Java oracle tests execute via Gradle: YAME_BUILD_JDK_VERSION=25 ./gradlew :compiler:test --tests 'yame.oracle.*'."
         : null,
     runs,
   };

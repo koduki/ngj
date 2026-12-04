@@ -1,9 +1,9 @@
-# NGJ Standard Library — Value Type Foundation
+# YAME Standard Library — Value Type Foundation
 
 > Status: v0.3 specification  
 > Refs: [SPECIFICATION.md](SPECIFICATION.md) 2.3–2.4, Issue #7
 
-This document defines the NGJ standard library types that are redesigned around value types (Valhalla foundation). All types are **value types by default** with no object identity.
+This document defines the YAME standard library types that are redesigned around value types (Valhalla foundation). All types are **value types by default** with no object identity.
 
 ## 1. Design Principles
 
@@ -24,7 +24,7 @@ This document defines the NGJ standard library types that are redesigned around 
 
 When calling Java APIs or receiving values from Java:
 
-| Java Side | NGJ Side |
+| Java Side | YAME Side |
 |-----------|----------|
 | `@Nullable T` | `Option<T>` |
 | `@NonNull T` | `T` (null causes boundary fault) |
@@ -265,7 +265,7 @@ fn process(input: String) -> Result<Output, ProcessError> effects() {
 }
 ```
 
-**Important**: `?` is **not** supported on `Option<T>` in v0.3 (`NGJ-PROP-001`). Use `match` or `toResult` explicitly.
+**Important**: `?` is **not** supported on `Option<T>` in v0.3 (`YAME-PROP-001`). Use `match` or `toResult` explicitly.
 
 ### 4.2 Standard Operations
 
@@ -344,7 +344,7 @@ val withZero: List<Int> = Cons(0, nums)   // [0, 1, 2, 3]
 
 ### 5.2 Standard Operations
 
-`List<T>` operations are backed by `ngj.runtime.ListRuntime` (null-rejecting, returning unmodifiable lists without mutating inputs).
+`List<T>` operations are backed by `yame.runtime.ListRuntime` (null-rejecting, returning unmodifiable lists without mutating inputs).
 
 ```scala
 // Receiver methods (pure; all return new values without mutating xs)
@@ -407,7 +407,7 @@ When receiving values from Java that may be null:
 
 ```scala
 // Java method: @Nullable User findUser(String id)
-// NGJ adapter generates:
+// YAME adapter generates:
 fn findUser(id: String) -> Option<User> effects(DbRead) {
     val javaResult = JavaAdapter.findUser(id);  // May be null
     return JavaBoundary.nullToOption(javaResult); // Null -> None(), non-null -> Some(value)
@@ -416,18 +416,18 @@ fn findUser(id: String) -> Option<User> effects(DbRead) {
 
 ### 7.2 Boxing at Boundary
 
-When passing NGJ value types to Java generics:
+When passing YAME value types to Java generics:
 
 ```
 // Java method: void process(List<Integer> numbers)
-// NGJ call:
+// YAME call:
 val nums: List<Int> = listOf(1, 2, 3)
 JavaAdapter.process(nums)  // Int values boxed to Integer at boundary
 ```
 
 ### 7.3 Boundary Conversion Rules
 
-| NGJ Type | Java Generic | Boundary Action |
+| YAME Type | Java Generic | Boundary Action |
 |----------|--------------|-----------------|
 | `Int` | `Integer` | Auto-box |
 | `Long` | `Long` | Auto-box |
@@ -468,7 +468,7 @@ JavaAdapter.process(nums)  // Int values boxed to Integer at boundary
 
 ## 10. String Type
 
-`String` is an immutable UTF-8 text value type backed by `ngj.runtime.StringRuntime` (locale-independent `Locale.ROOT`, null-rejecting, literal delimiter splitting).
+`String` is an immutable UTF-8 text value type backed by `yame.runtime.StringRuntime` (locale-independent `Locale.ROOT`, null-rejecting, literal delimiter splitting).
 
 ### 10.1 Concatenation & Formatting
 
@@ -502,11 +502,11 @@ String.parseLong(s: String) -> Option<Long>
 String.parseDouble(s: String) -> Option<Double>
 ```
 
-Unknown methods on `String` (or `Map` / primitive receivers) emit `NGJ-TYPE-025`.
+Unknown methods on `String` (or `Map` / primitive receivers) emit `YAME-TYPE-025`.
 
 ## 11. Map<K, V> Type
 
-`Map<K, V>` is an **immutable** value-semantics map backed by `ngj.runtime.MapRuntime` (unmodifiable `LinkedHashMap` preserving deterministic insertion order, rejecting `null` keys and values, and supporting structural `==`).
+`Map<K, V>` is an **immutable** value-semantics map backed by `yame.runtime.MapRuntime` (unmodifiable `LinkedHashMap` preserving deterministic insertion order, rejecting `null` keys and values, and supporting structural `==`).
 
 ### 11.1 Construction & Operations
 
@@ -528,7 +528,7 @@ m.isEmpty() -> Bool
 
 ## 12. Reflectionless JSON Codec (`@derive(JsonCodec)`)
 
-`@derive(JsonCodec)` generates reflectionless JSON serialization and deserialization on `record` and `enum` declarations (extending `ngj.runtime.BoundaryCodec`).
+`@derive(JsonCodec)` generates reflectionless JSON serialization and deserialization on `record` and `enum` declarations (extending `yame.runtime.BoundaryCodec`).
 
 ```scala
 @derive(JsonCodec)
@@ -543,5 +543,5 @@ User.fromJson(json: String) -> Result<User, String>
 - **`Option<T>` fields**: `null` or omitted JSON fields decode to `None()`.
 - **`Secret<T>` masking**: `Secret<T>` fields serialize as `"Secret(****)"` (never leaking plaintext).
 - **Java `record`-style accessors**: `record`, `data`, and `enum` variant classes also emit `public T fieldName()` accessor methods for Java interop.
-- **Diagnostics**: Invalid `@derive` targets/arguments or `Map<K, V>` with non-`String` keys emit `NGJ-DERIVE-001`; non-serializable fields or cycles emit `NGJ-SCHEMA-001`.
+- **Diagnostics**: Invalid `@derive` targets/arguments or `Map<K, V>` with non-`String` keys emit `YAME-DERIVE-001`; non-serializable fields or cycles emit `YAME-SCHEMA-001`.
 

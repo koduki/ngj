@@ -26,7 +26,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run non-ignorable NGJ guards
+      - name: Run non-ignorable YAME guards
         run: node scripts/guards/run-all-guards.mjs
 
       - name: Run clean-room oracle test suites
@@ -97,7 +97,7 @@ jobs:
           gh run view "${RUN_ID}" --repo "${GH_REPO}" --log-failed > raw-failed.log 2>&1 || true
           node scripts/guards/ci-log-compressor.mjs raw-failed.log > triage.md
           {
-            echo "<!-- ngj-ci-triage run:${RUN_ID} -->"
+            echo "<!-- yame-ci-triage run:${RUN_ID} -->"
             cat triage.md
             echo ""
             echo "_Generated from failed run [\`${RUN_ID}\`](https://github.com/${GH_REPO}/actions/runs/${RUN_ID}). In Antigravity, \`/ship\` reads this compressed summary automatically (max 2 self-heal retries)._"

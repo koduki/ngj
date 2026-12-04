@@ -3,14 +3,14 @@ plugins {
 }
 
 allprojects {
-    group = "dev.ngj"
+    group = "dev.yame"
     version = "0.1.0-SNAPSHOT"
 }
 
 /**
  * Valhalla JDK Configuration
  * 
- * NGJ targets JDK 28 Early-Access with JEP 401 (Value Objects) preview feature.
+ * YAME targets JDK 28 Early-Access with JEP 401 (Value Objects) preview feature.
  * Pinned build: JDK 28 EA Build 24 (2026-11-12)
  * Download: https://jdk.java.net/28/
  * 
@@ -36,8 +36,8 @@ val VALHALLA_JDK_DATE = "2026-11-12"
 
 // BUILD_JDK_VERSION for compiling, VALHALLA_JDK_VERSION for runtime
 // JDK 22+ required for java.lang.classfile API
-// CI uses JDK 25 (toolchain), local builds can override with NGJ_BUILD_JDK_VERSION
-val BUILD_JDK_VERSION = System.getenv("NGJ_BUILD_JDK_VERSION")?.toIntOrNull() ?: 25
+// CI uses JDK 25 (toolchain), local builds can override with YAME_BUILD_JDK_VERSION
+val BUILD_JDK_VERSION = System.getenv("YAME_BUILD_JDK_VERSION")?.toIntOrNull() ?: 25
 
 subprojects {
     apply(plugin = "java")
@@ -83,10 +83,10 @@ subprojects {
             // Enable preview features for tests
             jvmArgs("--enable-preview")
             // Skip JDK version check for tests (CI uses JDK 28)
-            environment("NGJ_SKIP_JDK_CHECK", "true")
+            environment("YAME_SKIP_JDK_CHECK", "true")
             // Set class file version for generated code to match test runtime
             // JDK 25 = class file version 69
-            environment("NGJ_RUNTIME_CLASS_VERSION", (BUILD_JDK_VERSION + 44).toString())
+            environment("YAME_RUNTIME_CLASS_VERSION", (BUILD_JDK_VERSION + 44).toString())
         }
         // Detailed test output for AI loop diagnostics
         testLogging {

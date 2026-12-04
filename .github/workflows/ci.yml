@@ -9,7 +9,7 @@ on:
 # =============================================================================
 # Valhalla JDK Configuration
 # =============================================================================
-# NGJ targets JDK 28 Early-Access with JEP 401 (Value Objects) preview feature.
+# YAME targets JDK 28 Early-Access with JEP 401 (Value Objects) preview feature.
 # Pinned build: JDK 28 EA Build 24 (2026-11-12)
 # Download: https://jdk.java.net/28/
 #
@@ -72,12 +72,12 @@ jobs:
     - name: Build with toolchain
       run: ./gradlew build
       env:
-        NGJ_BUILD_JDK_VERSION: "25"
+        YAME_BUILD_JDK_VERSION: "25"
     
     - name: Run tests
       run: ./gradlew test
       env:
-        NGJ_BUILD_JDK_VERSION: "25"
+        YAME_BUILD_JDK_VERSION: "25"
     
     - name: Upload test results
       uses: actions/upload-artifact@v4
@@ -121,7 +121,7 @@ jobs:
     - name: Build compiler JAR
       run: ./gradlew fatJar
       env:
-        NGJ_BUILD_JDK_VERSION: "25"
+        YAME_BUILD_JDK_VERSION: "25"
     
     - name: Run fixture tests with Valhalla JDK
       run: |
@@ -130,7 +130,7 @@ jobs:
     - name: Verify Valhalla value class output
       run: |
         echo "Testing value class generation..."
-        /opt/jdk-28/bin/java --enable-preview -jar compiler/build/libs/compiler-*-all.jar check fixtures/positive/simple_function.ngj || true
+        /opt/jdk-28/bin/java --enable-preview -jar compiler/build/libs/compiler-*-all.jar check fixtures/positive/simple_function.yame || true
 
   container-build:
     runs-on: ubuntu-latest
@@ -148,12 +148,12 @@ jobs:
         context: .
         target: runtime
         push: false
-        tags: ngj:${{ github.sha }}
+        tags: yame:${{ github.sha }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
     
     - name: Test container with preview features
       run: |
-        docker build --target runtime -t ngj:test .
-        docker run --rm ngj:test --version
-        docker run --rm ngj:test --help
+        docker build --target runtime -t yame:test .
+        docker run --rm yame:test --version
+        docker run --rm yame:test --help

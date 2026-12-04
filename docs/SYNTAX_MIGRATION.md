@@ -12,7 +12,7 @@ v0.3 consolidates the language into the canonical forms in [EBNF.md](EBNF.md). T
 | data declaration with braces or draft positional fields | record Name(field: Type); |
 | Name { field: value } | Name(value) |
 | enum constant / E::Variant(...) | E.Variant(...) with parentheses even when empty |
-| implicit function tail return / return without `;` | mandatory `return <expr>;` in non-`Unit` functions (`NGJ-RETURN-001`); tail expression in `if`/`match`/`for-yield` blocks |
+| implicit function tail return / return without `;` | mandatory `return <expr>;` in non-`Unit` functions (`YAME-RETURN-001`); tail expression in `if`/`match`/`for-yield` blocks |
 | for x in xs | for (x <- xs) { ... }; |
 | implicit or omitted statement separator | mandatory semicolon after statements (`val`, `var`, assignment, `return`, expression statement) |
 | grouped imports | one qualified symbol import per declaration |
@@ -39,10 +39,10 @@ An unavailable feature produces `unsupported_feature`. All function signatures s
 | `build`/`scope` in `fn` | That `fn`, after cleanup |
 | Explicit lambda body | That lambda; its result must be `Result` with matching `E` for `?` |
 | `fork` body | Child-task function; parent receives the child `Result` through `join` |
-| `for`/`for-yield` body, including nested ordinary blocks/`while` | Rejected (`NGJ-PROP-002`) until a separately specified typed traversal exists |
+| `for`/`for-yield` body, including nested ordinary blocks/`while` | Rejected (`YAME-PROP-002`) until a separately specified typed traversal exists |
 | Explicit lambda nested inside a `for` body | That lambda |
 
-For body callbacks capture read-only `val` values under ownership checks. Outer `var` capture is rejected in the initial sequential profile (`NGJ-CAPTURE-001`). For bodies may create local `var`. `while` in a function can update that function's `var`.
+For body callbacks capture read-only `val` values under ownership checks. Outer `var` capture is rejected in the initial sequential profile (`YAME-CAPTURE-001`). For bodies may create local `var`. `while` in a function can update that function's `var`.
 
 A `for-yield` body that calls a `Result`-returning function without `?` returns `List<Result<T,E>>`. It does not automatically produce `Result<List<T>,E>`.
 
@@ -87,35 +87,35 @@ while (index < limit) { index = index + 1; };
 | Case | Expected result |
 |---|---|
 | `val n = 1; return n;` at end of `Int` function | valid |
-| `Int` function with bare tail `42` (missing `return`) | invalid, `NGJ-RETURN-001` diagnostic |
-| `Int` function ending in `1;` | invalid, lost-result diagnostic (`NGJ-TYPE-016` / `NGJ-RETURN-001`) |
-| `return 42` without semicolon | missing-semicolon diagnostic (`NGJ-PARSE-008`) |
+| `Int` function with bare tail `42` (missing `return`) | invalid, `YAME-RETURN-001` diagnostic |
+| `Int` function ending in `1;` | invalid, lost-result diagnostic (`YAME-TYPE-016` / `YAME-RETURN-001`) |
+| `return 42` without semicolon | missing-semicolon diagnostic (`YAME-PARSE-008`) |
 | early return in guard clause (`if (x < 0) { return 0; } return x;`) | valid |
-| adjacent bindings separated only by newline | missing-semicolon diagnostic (`NGJ-PARSE-008`) |
-| `if` with mismatched branch types | type error (`NGJ-TYPE-003`) |
-| `if` without `else` and non-`Unit` body | type error (`NGJ-TYPE-004`) |
-| incomplete `enum` `match` | exhaustiveness error (`NGJ-MATCH-001`) |
+| adjacent bindings separated only by newline | missing-semicolon diagnostic (`YAME-PARSE-008`) |
+| `if` with mismatched branch types | type error (`YAME-TYPE-003`) |
+| `if` without `else` and non-`Unit` body | type error (`YAME-TYPE-004`) |
+| incomplete `enum` `match` | exhaustiveness error (`YAME-MATCH-001`) |
 | `None()` and `case None()` | valid `Option` construction/pattern |
 | bare `None` in expression | rejected constructor-without-call |
 | bare `x` pattern | binding, never guessed to be a constant |
 | `f()?.field` | same AST meaning as `(f()?).field` |
 | `a + f()?` | `a + (f()?)` |
-| `?body` | incomplete, hole position/type preserved (`NGJ-HOLE-001`) |
-| postfixed `?` on `Option` | type error (`NGJ-PROP-001`) |
+| `?body` | incomplete, hole position/type preserved (`YAME-HOLE-001`) |
+| postfixed `?` on `Option` | type error (`YAME-PROP-001`) |
 | malformed/unclosed angle arguments | bounded diagnostic recovery |
 | `f::<T>(x)` | syntactically recognized, unsupported if profile lacks generic calls |
 | `List` generator, with/without `yield` | `List<U>`/`Unit` respectively |
-| `for` body containing `?` or `return` | propagation-boundary diagnostic (`NGJ-PROP-002`) |
-| callback capturing outer `var` | capture diagnostic (`NGJ-CAPTURE-001`) |
+| `for` body containing `?` or `return` | propagation-boundary diagnostic (`YAME-PROP-002`) |
+| callback capturing outer `var` | capture diagnostic (`YAME-CAPTURE-001`) |
 | `while` updating local `var` | valid in sequential profile |
-| obsolete `module`/`pub`/`data`/`let`/`! {}` spellings | migration diagnostic (`NGJ-MIGRATE-*`) |
-| wildcard/grouped import, named/default args | unsupported syntax (`NGJ-PARSE-001`) |
+| obsolete `module`/`pub`/`data`/`let`/`! {}` spellings | migration diagnostic (`YAME-MIGRATE-*`) |
+| wildcard/grouped import, named/default args | unsupported syntax (`YAME-PARSE-001`) |
 
 ## Work items
 
 - [x] Update Lexer/TokenType and Parser, preserving UTF-8 source spans.
 - [x] Consolidate AST construction/calls and implement deterministic block and `return` parsing.
-- [x] Enforce mandatory `return` on non-`Unit` functions (`NGJ-RETURN-001`) and typed `Result` propagation.
+- [x] Enforce mandatory `return` on non-`Unit` functions (`YAME-RETURN-001`) and typed `Result` propagation.
 - [x] Align constructors, pattern matching, `Unit` and expected-type diagnostics.
 - [x] Migrate actual source fixtures and inline test programs.
 - [x] Update CLI context signatures, examples and coverage after conformance runs.

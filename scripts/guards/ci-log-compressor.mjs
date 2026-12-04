@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * LogSage-inspired CI failure log preprocessor for NGJ (ASE 2025 pattern).
+ * LogSage-inspired CI failure log preprocessor for YAME (ASE 2025 pattern).
  *
  * Strips timestamps, ANSI escapes, and download/progress noise from raw CI logs,
  * classifies the failure category, and emits a bounded structured JSON or Markdown

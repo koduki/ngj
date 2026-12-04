@@ -1,4 +1,4 @@
-# NGJ MVP EBNF Grammar
+# YAME MVP EBNF Grammar
 
 > Archived v0.2 design grammar. Current compiler source/fixtures remain the implementation reference; this document is not a proof of their conformance.
 > This grammar covers the minimal subset required for the MVP milestone.

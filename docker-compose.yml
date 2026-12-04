@@ -1,10 +1,10 @@
 services:
   # Runtime compiler service
-  ngjc:
+  yamec:
     build:
       context: .
       target: runtime
-    image: ngj:latest
+    image: yame:latest
     volumes:
       - ./examples:/src:ro
       - ./out:/out
@@ -15,7 +15,7 @@ services:
     build:
       context: .
       target: development
-    image: ngj:dev
+    image: yame:dev
     volumes:
       - .:/workspace
     working_dir: /workspace
