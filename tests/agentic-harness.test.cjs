@@ -958,7 +958,7 @@ test('Guards 10 & 11 block non-exhaustive AST switches with default and duplicat
   }
 });
 
-test('karakuri.lock.json locks Core and agent-overlays at v0.2.0 and flags tampering via karakuri-core-integrity', async () => {
+test('karakuri.lock.json locks Core and agent-overlays at v0.2.1 and flags tampering via karakuri-core-integrity', async () => {
   const crypto = require('node:crypto');
   const { runGuards } = await import('../scripts/guards/run-all-guards.mjs');
 
@@ -966,8 +966,8 @@ test('karakuri.lock.json locks Core and agent-overlays at v0.2.0 and flags tampe
   assert.equal(fs.existsSync(lockAbs), true, '.agents/karakuri.lock.json must exist');
   const lockData = JSON.parse(fs.readFileSync(lockAbs, 'utf8'));
   assert.equal(lockData.harness, 'koduki/karakuri-harness');
-  assert.equal(lockData.version, '0.2.0');
-  assert.equal(lockData.sourceRef, 'v0.2.0');
+  assert.equal(lockData.version, '0.2.1');
+  assert.equal(lockData.sourceRef, 'v0.2.1');
 
   for (const agentFile of [
     '.agents/agents/oracle-test-author.md',
