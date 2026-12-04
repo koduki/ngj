@@ -228,6 +228,10 @@ public final class TypeNormalizer {
                         yield resolved;
                     }
                 }
+                TopLevelDecl target = typeTargets.get(g);
+                if (target instanceof ProtocolDecl) {
+                    yield g;
+                }
                 List<TypeExpr> args = g.typeArgs().stream().map(a -> resolve(a, seen, moduleContext)).toList();
                 boolean changed = false;
                 for (int i = 0; i < args.size(); i++) {
@@ -240,7 +244,6 @@ public final class TypeNormalizer {
                     yield g;
                 }
                 GenericTypeExpr resolved = new GenericTypeExpr(g.name(), args, g.span());
-                TopLevelDecl target = typeTargets.get(g);
                 if (target != null) {
                     typeTargets.put(resolved, target);
                 }

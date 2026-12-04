@@ -593,3 +593,51 @@ err.message()  // -> String
 | `ValidationError` (built-in) | `yame.runtime.ValidationError` | Immutable Java `record`; rejects `null` or blank `code` (`IllegalArgumentException`); normalizes `null` `message` to `""` |
 
 - Java callers invoking compiled `$Fn.invoke(...)` methods with `Untrusted<T>` parameters pass `yame.runtime.UntrustedValue.of(value)` (boxing primitives automatically as `Integer`, `Long`, `Boolean`, etc.).
+
+## 14. Finite-State Protocols (`yame.runtime.ProtocolToken`)
+
+Finite-state `protocol` types (`Proto<State>` and unparameterized `Proto`) compile to full Java 25 and Valhalla bytecode (`--target=java25`, `--target=valhalla-compat`, `--target=valhalla`) backed by `yame.runtime.ProtocolToken`. No `.class` file is emitted for a `protocol` declaration itself.
+
+### 14.1 Factories, Transitions & State Inspection
+
+```scala
+// Static factories (0-arg; return Proto<InitialState>)
+val flow: OrderFlow<Created> = OrderFlow.start(); // also .init(), .open(), .new()
+
+// Read-only state inspection (0-arg, pure, non-consuming)
+val current: String = flow.state();
+
+// Static and instance transitions (consume receiver/handle and advance state)
+val paid: OrderFlow<Paid> = OrderFlow.pay(consume flow);    // or pkg.OrderFlow.pay(consume flow)
+val done: OrderFlow<Fulfilled> = paid.fulfill();
+```
+
+- **Static factories**: `Proto.start()`, `Proto.init()`, `Proto.open()`, and `Proto.new()` take 0 arguments (`YAME-TYPE-014` on non-zero arguments) and return `Proto<InitialState>`.
+- **Transitions**:
+  - Static form `Proto.action(consume flow)` / `pkg.Proto.action(consume flow)` takes 1 argument matching the protocol type (`YAME-TYPE-014` on wrong arity, `YAME-TYPE-002` on protocol/state mismatch).
+  - Instance form `flow.action()` takes 0 arguments (`YAME-TYPE-014` on non-zero arguments).
+  - Protocols using `refines` inherit transitions from their parent protocol chain.
+- **State inspection (`flow.state() -> String`)**: Built-in 0-arg, pure, non-consuming method. If a protocol declares a user `transition state(...)`, the user transition shadows `.state()`. Field access `flow.state` emits `YAME-TYPE-025`; non-zero arguments emit `YAME-TYPE-014`; calling `.state()` on a consumed token emits `YAME-PROTO-004`; discarding an anonymous `@must_resolve` token (e.g., `Proto.start().state()`) emits `YAME-PROTO-002`.
+- **Cross-module state imports**: `import pkg.Proto;` automatically imports `Proto`'s declared state names (`initial`, `states`, `final`) so `Proto<State>` type annotations compile across modules.
+- **Diagnostics**:
+  - `YAME-TYPE-025`: Unknown static/instance method or field access on a protocol type/token.
+  - `YAME-TYPE-014`: Invalid type-argument count (`Proto<A, B>`) or method argument count on factory, transition, or `.state(...)`.
+  - `YAME-TYPE-002`: Protocol or state type mismatch (including distinct protocols sharing a simple name in different packages).
+  - `YAME-TYPE-004`: Undeclared protocol state type argument (`Proto<NoSuchState>`).
+  - `YAME-PROTO-001`..`004`: Automaton well-formedness (`001`), `@must_resolve` completion (`002`), `refines` trace inclusion (`003`), and invalid transition / use-after-consume / instance-merge (`004`).
+  - `YAME-SCHEMA-001`: Protocol tokens are forbidden in `@derive(JsonCodec)` and `@boundary_schema` schemas.
+
+### 14.2 Runtime Carrier & Java Interop (`yame.runtime.ProtocolToken`)
+
+| YAME Type | JVM Runtime Class | Invariants & Operations |
+|-----------|-------------------|-------------------------|
+| `Proto<State>` / `Proto` | `yame.runtime.ProtocolToken` | Immutable Java `record ProtocolToken(String protocolName, String state, long instanceId)`; rejects `null`/blank `protocolName` or `state` and `instanceId < 0L` (`IllegalArgumentException`) |
+
+- **Factory & transition API**:
+  - `ProtocolToken.start(String protocolName, String initialState)` — allocates a new token with a thread-safe monotonic `instanceId` starting at `1L`.
+  - `ProtocolToken.of(String protocolName, String state, long instanceId)` — constructs a token with an explicit non-negative `instanceId`.
+  - `token.transition(String expectedProtocol, String expectedFromState, String toState)` — rejects `null`/blank arguments (`IllegalArgumentException`), rejects mismatched `protocolName` or `state` (`IllegalStateException`), and returns `new ProtocolToken(protocolName, toState, instanceId)`.
+  - Canonical record accessors `protocolName()`, `state()`, `instanceId()` and structural `equals`/`hashCode`/`toString`.
+- **Java interop**: Java callers invoking compiled `$Fn.invoke(...)` methods with `Proto<State>` or `Proto` parameters pass `yame.runtime.ProtocolToken` directly (e.g., `ProtocolToken.start("OrderFlow", "Created")` or `ProtocolToken.of("OrderFlow", "Created", 1L)`).
+- **Composite & Valhalla parity**: `ProtocolToken` values may be nested inside `record`, `enum` variants, `Option`, `Result`, tuples, `List`, lambdas, and `scope`/`fork`, preserving `--target=valhalla` (`major 72`, `minor 65535`, `ACC_IDENTITY == 0` on enclosing value types) and `--target=java25` / `valhalla-compat` (`major 69`, `minor 0`).
+

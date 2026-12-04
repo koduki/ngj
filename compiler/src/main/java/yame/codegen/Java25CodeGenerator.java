@@ -50,6 +50,7 @@ public final class Java25CodeGenerator {
     private static final ClassDesc CD_VALIDATED_VALUE = ClassDesc.of("yame.runtime.ValidatedValue");
     private static final ClassDesc CD_VALIDATION_ERROR = ClassDesc.of("yame.runtime.ValidationError");
     private static final ClassDesc CD_ADAPTER_ERROR = ClassDesc.of("yame.runtime.AdapterError");
+    private static final ClassDesc CD_PROTOCOL_TOKEN = ClassDesc.of("yame.runtime.ProtocolToken");
     private static final String BUILTIN_VALIDATION_ERROR_TYPE = "yame.runtime.ValidationError";
     
     private static int getTargetClassVersion() {
@@ -78,11 +79,14 @@ public final class Java25CodeGenerator {
     private final Map<String, EnumDecl> enums = new HashMap<>();
     private final Map<String, FnDecl> functions = new HashMap<>();
     private final Map<String, TypeAliasDecl> typeAliases = new HashMap<>();
+    private final Map<String, ProtocolDecl> protocols = new HashMap<>();
     private final Map<String, RecordDecl> qualifiedRecords = new LinkedHashMap<>();
     private final Map<String, DataDecl> qualifiedDatas = new LinkedHashMap<>();
     private final Map<String, EnumDecl> qualifiedEnums = new LinkedHashMap<>();
     private final Map<String, FnDecl> qualifiedFunctions = new LinkedHashMap<>();
     private final Map<String, TypeAliasDecl> qualifiedTypeAliases = new LinkedHashMap<>();
+    private final Map<String, ProtocolDecl> qualifiedProtocols = new LinkedHashMap<>();
+    private final IdentityHashMap<ProtocolDecl, CompilationUnit> protocolUnits = new IdentityHashMap<>();
     private TypeNormalizer typeNormalizer = TypeNormalizer.ofAliases(Map.of());
     private final List<PendingLambda> pendingLambdas = new ArrayList<>();
     private final List<PendingFork> pendingForks = new ArrayList<>();
@@ -144,11 +148,14 @@ public final class Java25CodeGenerator {
         enums.clear();
         functions.clear();
         typeAliases.clear();
+        protocols.clear();
         qualifiedRecords.clear();
         qualifiedDatas.clear();
         qualifiedEnums.clear();
         qualifiedFunctions.clear();
         qualifiedTypeAliases.clear();
+        qualifiedProtocols.clear();
+        protocolUnits.clear();
         if (units != null) {
             for (CompilationUnit unit : units) {
                 registerUnitDecls(unit);
@@ -269,7 +276,12 @@ public final class Java25CodeGenerator {
                     typeAliases.putIfAbsent(ta.name(), ta);
                     qualifiedTypeAliases.put(qualify(mod, ta.name()), ta);
                 }
-                case ProtocolDecl _, SpecFnDecl _, LemmaDecl _ -> {
+                case ProtocolDecl p -> {
+                    protocols.putIfAbsent(p.name(), p);
+                    qualifiedProtocols.put(qualify(mod, p.name()), p);
+                    protocolUnits.put(p, unit);
+                }
+                case SpecFnDecl _, LemmaDecl _ -> {
                     // PROOF-01: Erased from runtime bytecode
                 }
             }
@@ -437,6 +449,319 @@ public final class Java25CodeGenerator {
         return typedProgram.fnDecls().get(name);
     }
 
+    private ProtocolDecl findProtocol(String name) {
+        return findProtocolInUnit(name, currentUnit);
+    }
+
+    private ProtocolDecl findProtocolInUnit(String name, CompilationUnit unit) {
+        if (name == null || name.isEmpty()) return null;
+        if (name.contains(".")) {
+            ProtocolDecl p = qualifiedProtocols.get(name);
+            if (p != null) return p;
+            return typedProgram.qualifiedProtocolDecls().get(name);
+        }
+        String unitMod = unit != null && unit.modulePath() != null ? unit.modulePath() : currentModule;
+        if (unit != null) {
+            for (TopLevelDecl decl : unit.declarations()) {
+                if (decl instanceof ProtocolDecl p && p.name().equals(name)) {
+                    return p;
+                }
+                if ((decl instanceof RecordDecl r && r.name().equals(name))
+                    || (decl instanceof DataDecl d && d.name().equals(name))
+                    || (decl instanceof EnumDecl e && e.name().equals(name))) {
+                    return null;
+                }
+            }
+            for (ImportDecl imp : unit.imports()) {
+                String impMod = imp.modulePath() != null ? imp.modulePath() : "";
+                if (imp.isWildcard() || imp.names().contains(name)) {
+                    String qName = qualify(impMod, name);
+                    ProtocolDecl p = qualifiedProtocols.get(qName);
+                    if (p != null) return p;
+                    p = typedProgram.qualifiedProtocolDecls().get(qName);
+                    if (p != null) return p;
+                    if (typedProgram.qualifiedRecordDecls().containsKey(qName)
+                        || typedProgram.qualifiedDataDecls().containsKey(qName)
+                        || typedProgram.qualifiedEnumDecls().containsKey(qName)) {
+                        return null;
+                    }
+                }
+            }
+        }
+        String qCur = qualify(unitMod, name);
+        ProtocolDecl p = qualifiedProtocols.get(qCur);
+        if (p != null) return p;
+        p = typedProgram.qualifiedProtocolDecls().get(qCur);
+        if (p != null) return p;
+        if (unit != null && findUserTypeInCurrentScope(name) != null) {
+            return null;
+        }
+        p = qualifiedProtocols.get(name);
+        if (p != null) return p;
+        p = typedProgram.qualifiedProtocolDecls().get(name);
+        if (p != null) return p;
+        p = protocols.get(name);
+        if (p != null) return p;
+        return typedProgram.protocolDecls().get(name);
+    }
+
+    private static boolean isShadowedByLocal(CodeGenContext ctx, Expr expr) {
+        if (ctx == null || expr == null) return false;
+        Expr root = expr;
+        while (root instanceof FieldAccessExpr fa) {
+            root = fa.object();
+        }
+        return root instanceof IdentExpr id && ctx.locals.containsKey(id.name());
+    }
+
+    private ProtocolDecl resolveProtocolDeclForExpr(CodeGenContext ctx, Expr expr) {
+        if (expr == null) return null;
+        Expr cur = expr;
+        while (cur instanceof ParenExpr p) cur = p.inner();
+        if (cur instanceof ConsumeExpr c) {
+            return resolveProtocolDeclForExpr(ctx, c.target());
+        }
+        TypeExpr typed = typedProgram.typeOf(cur);
+        if (typed != null) {
+            TopLevelDecl directTarget = typedProgram.resolveTypeTarget(typed);
+            if (directTarget instanceof ProtocolDecl p) return p;
+            if (directTarget != null && !(directTarget instanceof TypeAliasDecl)) return null;
+            TypeExpr unwrapped = typeNormalizer.unwrapToCarrier(typed);
+            TopLevelDecl unwrappedTarget = typedProgram.resolveTypeTarget(unwrapped);
+            if (unwrappedTarget instanceof ProtocolDecl p) return p;
+            if (unwrappedTarget != null) return null;
+            if (unwrapped instanceof GenericTypeExpr g) {
+                ProtocolDecl p = findProtocol(g.name());
+                if (p != null) return p;
+            } else if (unwrapped instanceof SimpleTypeExpr s) {
+                ProtocolDecl p = findProtocol(s.name());
+                if (p != null) return p;
+            }
+        }
+        TypeExpr resolved = resolveExpressionTypeExpr(ctx, cur);
+        if (resolved != null) {
+            TopLevelDecl target = typedProgram.resolveTypeTarget(resolved);
+            if (target instanceof ProtocolDecl p) return p;
+            if (target != null && !(target instanceof TypeAliasDecl)) return null;
+            TypeExpr unwrapped = typeNormalizer.unwrapToCarrier(resolved);
+            TopLevelDecl unwrappedTarget = typedProgram.resolveTypeTarget(unwrapped);
+            if (unwrappedTarget instanceof ProtocolDecl p) return p;
+            if (unwrappedTarget != null) return null;
+            if (unwrapped instanceof GenericTypeExpr g) {
+                ProtocolDecl p = findProtocol(g.name());
+                if (p != null) return p;
+            } else if (unwrapped instanceof SimpleTypeExpr s) {
+                ProtocolDecl p = findProtocol(s.name());
+                if (p != null) return p;
+            }
+        }
+        String inferred = inferTypeName(ctx, cur);
+        if (inferred != null && !inferred.isEmpty() && !"Object".equals(inferred)
+            && !"Unit".equals(inferred) && !"_".equals(inferred)) {
+            return findProtocol(inferred);
+        }
+        return null;
+    }
+
+    private String resolveProtocolFromState(CodeGenContext ctx, Expr expr) {
+        if (expr == null) return null;
+        Expr cur = expr;
+        while (true) {
+            if (cur instanceof ParenExpr p) {
+                cur = p.inner();
+            } else if (cur instanceof ConsumeExpr c) {
+                cur = c.target();
+            } else {
+                break;
+            }
+        }
+        TypeExpr t = typedProgram.typeOf(cur);
+        if (t != null) {
+            String state = extractProtocolStateArg(t);
+            if (state != null) return state;
+        }
+        TypeExpr resolved = resolveExpressionTypeExpr(ctx, cur);
+        if (resolved != null) {
+            return extractProtocolStateArg(resolved);
+        }
+        return null;
+    }
+
+    private String extractProtocolStateArg(TypeExpr type) {
+        if (type == null) return null;
+        TypeExpr unwrapped = typeNormalizer.unwrapToCarrier(type);
+        if (unwrapped instanceof GenericTypeExpr g && g.typeArgs().size() == 1) {
+            TypeExpr arg = g.typeArgs().get(0);
+            if (arg instanceof SimpleTypeExpr s && !"_".equals(s.name())) {
+                return s.name();
+            }
+        }
+        return null;
+    }
+
+    private List<ProtocolDecl.Transition> collectProtocolTransitions(ProtocolDecl proto, String action) {
+        if (proto == null || action == null) return List.of();
+        Set<String> allowedStates = new LinkedHashSet<>(proto.states());
+        Set<String> finalStates = new LinkedHashSet<>(proto.finalStates());
+        List<ProtocolDecl.Transition> result = new ArrayList<>();
+        Set<String> seenPairs = new HashSet<>();
+        for (ProtocolDecl.Transition tr : proto.transitions()) {
+            if (tr.name().equals(action) && seenPairs.add(tr.fromState() + "\0" + tr.name())) {
+                result.add(tr);
+            }
+        }
+        Set<ProtocolDecl> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        visited.add(proto);
+        CompilationUnit curUnit = protocolUnits.get(proto);
+        ProtocolDecl cur = (proto.parentProtocol() != null && !proto.parentProtocol().isEmpty())
+            ? findProtocolInUnit(proto.parentProtocol(), curUnit != null ? curUnit : currentUnit)
+            : null;
+        while (cur != null && visited.add(cur)) {
+            for (ProtocolDecl.Transition tr : cur.transitions()) {
+                if (tr.name().equals(action)
+                    && allowedStates.contains(tr.fromState())
+                    && allowedStates.contains(tr.toState())
+                    && !finalStates.contains(tr.fromState())
+                    && seenPairs.add(tr.fromState() + "\0" + tr.name())) {
+                    result.add(tr);
+                }
+            }
+            if (cur.parentProtocol() == null || cur.parentProtocol().isEmpty()) {
+                break;
+            }
+            CompilationUnit ownerUnit = protocolUnits.get(cur);
+            cur = findProtocolInUnit(cur.parentProtocol(), ownerUnit != null ? ownerUnit : currentUnit);
+        }
+        return result;
+    }
+
+    private static String resolveTransitionToState(List<ProtocolDecl.Transition> candidates, String knownFromState) {
+        if (knownFromState != null) {
+            for (ProtocolDecl.Transition tr : candidates) {
+                if (tr.fromState().equals(knownFromState)) {
+                    return tr.toState();
+                }
+            }
+        }
+        if (candidates.size() == 1) {
+            return candidates.get(0).toState();
+        }
+        return null;
+    }
+
+    private void emitProtocolStart(CodeGenContext ctx, ProtocolDecl proto) {
+        ctx.code.ldc(proto.name());
+        ctx.code.ldc(proto.initialState() != null ? proto.initialState() : "");
+        ctx.code.invokestatic(
+            CD_PROTOCOL_TOKEN,
+            "start",
+            MethodTypeDesc.of(CD_PROTOCOL_TOKEN, ConstantDescs.CD_String, ConstantDescs.CD_String)
+        );
+    }
+
+    private void emitProtocolTransition(
+        CodeGenContext ctx,
+        ProtocolDecl proto,
+        List<ProtocolDecl.Transition> candidates,
+        String knownFromState
+    ) {
+        if (knownFromState != null) {
+            for (ProtocolDecl.Transition tr : candidates) {
+                if (tr.fromState().equals(knownFromState)) {
+                    ctx.code.ldc(proto.name());
+                    ctx.code.ldc(tr.fromState());
+                    ctx.code.ldc(tr.toState());
+                    ctx.code.invokevirtual(
+                        CD_PROTOCOL_TOKEN,
+                        "transition",
+                        MethodTypeDesc.of(
+                            CD_PROTOCOL_TOKEN,
+                            ConstantDescs.CD_String,
+                            ConstantDescs.CD_String,
+                            ConstantDescs.CD_String
+                        )
+                    );
+                    return;
+                }
+            }
+        }
+        if (candidates.size() == 1) {
+            ProtocolDecl.Transition single = candidates.get(0);
+            ctx.code.ldc(proto.name());
+            ctx.code.ldc(single.fromState());
+            ctx.code.ldc(single.toState());
+            ctx.code.invokevirtual(
+                CD_PROTOCOL_TOKEN,
+                "transition",
+                MethodTypeDesc.of(
+                    CD_PROTOCOL_TOKEN,
+                    ConstantDescs.CD_String,
+                    ConstantDescs.CD_String,
+                    ConstantDescs.CD_String
+                )
+            );
+            return;
+        }
+        int tokenSlot = ctx.allocateLocal("$proto_tok$" + ctx.nextSlot, "Object");
+        ctx.code.astore(tokenSlot);
+        ctx.code.aload(tokenSlot);
+        ctx.code.invokevirtual(
+            CD_PROTOCOL_TOKEN,
+            "state",
+            MethodTypeDesc.of(ConstantDescs.CD_String)
+        );
+        int stateSlot = ctx.allocateLocal("$proto_state$" + ctx.nextSlot, "String");
+        ctx.code.astore(stateSlot);
+        Label endLabel = ctx.code.newLabel();
+        for (int i = 0; i < candidates.size(); i++) {
+            ProtocolDecl.Transition cand = candidates.get(i);
+            boolean isLast = (i == candidates.size() - 1);
+            if (!isLast) {
+                Label nextLabel = ctx.code.newLabel();
+                ctx.code.ldc(cand.fromState());
+                ctx.code.aload(stateSlot);
+                ctx.code.invokevirtual(
+                    ConstantDescs.CD_String,
+                    "equals",
+                    MethodTypeDesc.of(ConstantDescs.CD_boolean, ConstantDescs.CD_Object)
+                );
+                ctx.code.ifeq(nextLabel);
+                ctx.code.aload(tokenSlot);
+                ctx.code.ldc(proto.name());
+                ctx.code.ldc(cand.fromState());
+                ctx.code.ldc(cand.toState());
+                ctx.code.invokevirtual(
+                    CD_PROTOCOL_TOKEN,
+                    "transition",
+                    MethodTypeDesc.of(
+                        CD_PROTOCOL_TOKEN,
+                        ConstantDescs.CD_String,
+                        ConstantDescs.CD_String,
+                        ConstantDescs.CD_String
+                    )
+                );
+                ctx.code.goto_(endLabel);
+                ctx.code.labelBinding(nextLabel);
+            } else {
+                ctx.code.aload(tokenSlot);
+                ctx.code.ldc(proto.name());
+                ctx.code.ldc(cand.fromState());
+                ctx.code.ldc(cand.toState());
+                ctx.code.invokevirtual(
+                    CD_PROTOCOL_TOKEN,
+                    "transition",
+                    MethodTypeDesc.of(
+                        CD_PROTOCOL_TOKEN,
+                        ConstantDescs.CD_String,
+                        ConstantDescs.CD_String,
+                        ConstantDescs.CD_String
+                    )
+                );
+            }
+        }
+        ctx.code.labelBinding(endLabel);
+    }
+
     private TopLevelDecl findUserTypeInCurrentScope(String shortName) {
         if (shortName == null) return null;
         if (currentUnit != null) {
@@ -575,11 +900,14 @@ public final class Java25CodeGenerator {
             enums.clear();
             functions.clear();
             typeAliases.clear();
+            protocols.clear();
             qualifiedRecords.clear();
             qualifiedDatas.clear();
             qualifiedEnums.clear();
             qualifiedFunctions.clear();
             qualifiedTypeAliases.clear();
+            qualifiedProtocols.clear();
+            protocolUnits.clear();
             registerUnitDecls(unit);
         }
         typeNormalizer = buildTypeNormalizer(unit);
@@ -1193,6 +1521,8 @@ public final class Java25CodeGenerator {
             return classDescForDecl(d, d.name());
         } else if (directTarget instanceof EnumDecl e) {
             return classDescForDecl(e, e.name());
+        } else if (directTarget instanceof ProtocolDecl) {
+            return CD_PROTOCOL_TOKEN;
         }
 
         TypeExpr resolved = typeNormalizer.unwrapToCarrier(type);
@@ -1203,6 +1533,8 @@ public final class Java25CodeGenerator {
             return classDescForDecl(d, d.name());
         } else if (resolvedTarget instanceof EnumDecl e) {
             return classDescForDecl(e, e.name());
+        } else if (resolvedTarget instanceof ProtocolDecl) {
+            return CD_PROTOCOL_TOKEN;
         }
 
         return switch (resolved) {
@@ -1238,6 +1570,8 @@ public final class Java25CodeGenerator {
                     if (d != null) yield classDescForDecl(d, d.name());
                     EnumDecl e = findEnum(simple.name());
                     if (e != null) yield classDescForDecl(e, e.name());
+                    ProtocolDecl p = findProtocol(simple.name());
+                    if (p != null) yield CD_PROTOCOL_TOKEN;
                     String shortName = simple.name().contains(".")
                         ? simple.name().substring(simple.name().lastIndexOf('.') + 1)
                         : simple.name();
@@ -1270,7 +1604,11 @@ public final class Java25CodeGenerator {
                 case "Validated" -> CD_VALIDATED_VALUE;
                 case "Pair" -> ClassDesc.of("yame.runtime.Pair");
                 case "Task" -> ClassDesc.of("yame.runtime.ScopeRuntime$TaskHandle");
-                default -> ConstantDescs.CD_Object;
+                default -> {
+                    ProtocolDecl p = findProtocol(generic.name());
+                    if (p != null) yield CD_PROTOCOL_TOKEN;
+                    yield ConstantDescs.CD_Object;
+                }
             };
             case UnitTypeExpr _ -> ConstantDescs.CD_void;
             case CapabilityTypeExpr cap -> typeToClassDesc(cap.inner());
@@ -1425,6 +1763,12 @@ public final class Java25CodeGenerator {
                 } else if (call.callee() instanceof FieldAccessExpr access) {
                     String targetPath = extractQualifiedPath(access.object());
                     if (targetPath != null) {
+                        if (!isShadowedByLocal(ctx, access.object())) {
+                            ProtocolDecl staticProto = findProtocol(targetPath);
+                            if (staticProto != null) {
+                                yield qualifiedDeclName(staticProto);
+                            }
+                        }
                         if (targetPath.equals("Result") && findEnumInCurrentModule("Result") == null
                             && (access.fieldName().equals("Ok") || access.fieldName().equals("Err"))) {
                             yield "Result";
@@ -1471,6 +1815,15 @@ public final class Java25CodeGenerator {
                         if (e != null) {
                             yield qualifiedDeclName(e);
                         }
+                    }
+                    ProtocolDecl instProto = resolveProtocolDeclForExpr(ctx, access.object());
+                    if (instProto != null) {
+                        String mName = access.fieldName();
+                        List<ProtocolDecl.Transition> candidates = collectProtocolTransitions(instProto, mName);
+                        if (mName.equals("state") && call.args().isEmpty() && candidates.isEmpty()) {
+                            yield "String";
+                        }
+                        yield qualifiedDeclName(instProto);
                     }
                     String recvType = inferTypeName(ctx, access.object());
                     String mName = access.fieldName();
@@ -1728,6 +2081,57 @@ public final class Java25CodeGenerator {
                     }
                 } else if (call.callee() instanceof FieldAccessExpr access) {
                     String targetPath = extractQualifiedPath(access.object());
+                    ProtocolDecl staticProto = targetPath != null && !isShadowedByLocal(ctx, access.object())
+                        ? findProtocol(targetPath)
+                        : null;
+                    if (staticProto != null) {
+                        String mName = access.fieldName();
+                        List<ProtocolDecl.Transition> candidates = collectProtocolTransitions(staticProto, mName);
+                        boolean isFactoryName = mName.equals("start") || mName.equals("init")
+                            || mName.equals("open") || mName.equals("new");
+                        if (call.args().isEmpty() && (isFactoryName || candidates.isEmpty())) {
+                            if (staticProto.initialState() != null && !staticProto.initialState().isEmpty()) {
+                                yield new GenericTypeExpr(
+                                    qualifiedDeclName(staticProto),
+                                    List.of(new SimpleTypeExpr(staticProto.initialState(), call.span())),
+                                    call.span()
+                                );
+                            }
+                            yield new SimpleTypeExpr(qualifiedDeclName(staticProto), call.span());
+                        }
+                        if (call.args().size() == 1 && !candidates.isEmpty()) {
+                            String knownFromState = resolveProtocolFromState(ctx, call.args().get(0));
+                            String nextState = resolveTransitionToState(candidates, knownFromState);
+                            if (nextState != null) {
+                                yield new GenericTypeExpr(
+                                    qualifiedDeclName(staticProto),
+                                    List.of(new SimpleTypeExpr(nextState, call.span())),
+                                    call.span()
+                                );
+                            }
+                            yield new SimpleTypeExpr(qualifiedDeclName(staticProto), call.span());
+                        }
+                    }
+                    ProtocolDecl instProto = resolveProtocolDeclForExpr(ctx, access.object());
+                    if (instProto != null) {
+                        String mName = access.fieldName();
+                        List<ProtocolDecl.Transition> candidates = collectProtocolTransitions(instProto, mName);
+                        if (mName.equals("state") && call.args().isEmpty() && candidates.isEmpty()) {
+                            yield new SimpleTypeExpr("String", call.span());
+                        }
+                        if (!candidates.isEmpty()) {
+                            String knownFromState = resolveProtocolFromState(ctx, access.object());
+                            String nextState = resolveTransitionToState(candidates, knownFromState);
+                            if (nextState != null) {
+                                yield new GenericTypeExpr(
+                                    qualifiedDeclName(instProto),
+                                    List.of(new SimpleTypeExpr(nextState, call.span())),
+                                    call.span()
+                                );
+                            }
+                            yield new SimpleTypeExpr(qualifiedDeclName(instProto), call.span());
+                        }
+                    }
                     if (("Untrusted".equals(targetPath) || "Validated".equals(targetPath))
                         && "of".equals(access.fieldName())
                         && findUserTypeInCurrentScope(targetPath) == null
@@ -2954,6 +3358,8 @@ public final class Java25CodeGenerator {
                 if (d != null) yield classDescForDecl(d, d.name());
                 EnumDecl e = findEnum(typeName);
                 if (e != null) yield classDescForDecl(e, e.name());
+                ProtocolDecl p = findProtocol(typeName);
+                if (p != null) yield CD_PROTOCOL_TOKEN;
                 yield ConstantDescs.CD_Object;
             }
         };
@@ -3878,6 +4284,26 @@ public final class Java25CodeGenerator {
             String targetName = extractQualifiedPath(access.object());
             if (targetName != null) {
                 var memberName = access.fieldName();
+                if (!isShadowedByLocal(ctx, access.object())) {
+                    ProtocolDecl staticProto = findProtocol(targetName);
+                    if (staticProto != null) {
+                        List<ProtocolDecl.Transition> candidates = collectProtocolTransitions(staticProto, memberName);
+                        boolean isFactoryName = memberName.equals("start") || memberName.equals("init")
+                            || memberName.equals("open") || memberName.equals("new");
+                        if (call.args().isEmpty() && (isFactoryName || candidates.isEmpty())) {
+                            emitProtocolStart(ctx, staticProto);
+                            return;
+                        }
+                        if (call.args().size() == 1 && !candidates.isEmpty()) {
+                            Expr tokenArg = call.args().get(0);
+                            generateExpr(ctx, tokenArg);
+                            ctx.code.checkcast(CD_PROTOCOL_TOKEN);
+                            String knownFromState = resolveProtocolFromState(ctx, tokenArg);
+                            emitProtocolTransition(ctx, staticProto, candidates, knownFromState);
+                            return;
+                        }
+                    }
+                }
                 if (targetName.equals("Result") && findEnumInCurrentModule("Result") == null
                     && memberName.equals("Ok") && call.args().size() == 1) {
                     ctx.code.new_(ClassDesc.of("java.util.AbstractMap$SimpleImmutableEntry"));
@@ -4192,6 +4618,27 @@ public final class Java25CodeGenerator {
 
             // Instance method calls (e.g. b.remaining(), b.spend(x), b.split(x), String/Map/List/numeric methods, obj.toJson())
             var memberName = access.fieldName();
+            ProtocolDecl instProto = resolveProtocolDeclForExpr(ctx, access.object());
+            if (instProto != null) {
+                List<ProtocolDecl.Transition> candidates = collectProtocolTransitions(instProto, memberName);
+                if (memberName.equals("state") && call.args().isEmpty() && candidates.isEmpty()) {
+                    generateExpr(ctx, access.object());
+                    ctx.code.checkcast(CD_PROTOCOL_TOKEN);
+                    ctx.code.invokevirtual(
+                        CD_PROTOCOL_TOKEN,
+                        "state",
+                        MethodTypeDesc.of(ConstantDescs.CD_String)
+                    );
+                    return;
+                }
+                if (!candidates.isEmpty()) {
+                    generateExpr(ctx, access.object());
+                    ctx.code.checkcast(CD_PROTOCOL_TOKEN);
+                    String knownFromState = resolveProtocolFromState(ctx, access.object());
+                    emitProtocolTransition(ctx, instProto, candidates, knownFromState);
+                    return;
+                }
+            }
             var objType = inferTypeName(ctx, access.object());
             if ("Untrusted".equals(objType) && "raw".equals(memberName) && call.args().isEmpty()
                 && isBuiltinWrapperObject(ctx, access.object(), "Untrusted")) {
@@ -4867,6 +5314,11 @@ public final class Java25CodeGenerator {
                 EnumDecl e = findEnum(targetTypeName);
                 if (e != null) {
                     ctx.code.checkcast(classDescForDecl(e, e.name()));
+                    break;
+                }
+                ProtocolDecl p = findProtocol(targetTypeName);
+                if (p != null) {
+                    ctx.code.checkcast(CD_PROTOCOL_TOKEN);
                 }
             }
         }
@@ -7289,12 +7741,14 @@ public final class Java25CodeGenerator {
     
     private String getTypeName(TypeExpr type) {
         TopLevelDecl directTarget = typedProgram.resolveTypeTarget(type);
-        if (directTarget instanceof RecordDecl || directTarget instanceof DataDecl || directTarget instanceof EnumDecl) {
+        if (directTarget instanceof RecordDecl || directTarget instanceof DataDecl
+            || directTarget instanceof EnumDecl || directTarget instanceof ProtocolDecl) {
             return qualifiedDeclName(directTarget);
         }
         TypeExpr resolved = typeNormalizer.resolve(type);
         TopLevelDecl resolvedTarget = typedProgram.resolveTypeTarget(resolved);
-        if (resolvedTarget instanceof RecordDecl || resolvedTarget instanceof DataDecl || resolvedTarget instanceof EnumDecl) {
+        if (resolvedTarget instanceof RecordDecl || resolvedTarget instanceof DataDecl
+            || resolvedTarget instanceof EnumDecl || resolvedTarget instanceof ProtocolDecl) {
             return qualifiedDeclName(resolvedTarget);
         }
         return switch (resolved) {
@@ -7308,9 +7762,19 @@ public final class Java25CodeGenerator {
                     }
                     yield BUILTIN_VALIDATION_ERROR_TYPE;
                 }
+                ProtocolDecl p = findProtocol(simple.name());
+                if (p != null) {
+                    yield qualifiedDeclName(p);
+                }
                 yield simple.name();
             }
-            case GenericTypeExpr generic -> generic.name();
+            case GenericTypeExpr generic -> {
+                ProtocolDecl p = findProtocol(generic.name());
+                if (p != null) {
+                    yield qualifiedDeclName(p);
+                }
+                yield generic.name();
+            }
             case UnitTypeExpr _ -> "Unit";
             case CapabilityTypeExpr cap -> getTypeName(cap.inner());
             case CaptureSetTypeExpr _ -> "Object";

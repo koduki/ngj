@@ -79,6 +79,19 @@ public final class NameResolver {
                                     unitSymbols.putIfAbsent(enumDecl.name() + "." + variant.name(), vSym);
                                     unitSymbols.putIfAbsent(variantId, vSym);
                                 }
+                            } else if (reg.decl() instanceof ProtocolDecl proto) {
+                                if (proto.initialState() != null && !proto.initialState().isEmpty()) {
+                                    unitSymbols.putIfAbsent(proto.initialState(),
+                                        new Symbol(fullId + "." + proto.initialState(), Symbol.Kind.TYPE, proto.isPublic()));
+                                }
+                                for (var st : proto.states()) {
+                                    unitSymbols.putIfAbsent(st,
+                                        new Symbol(fullId + "." + st, Symbol.Kind.TYPE, proto.isPublic()));
+                                }
+                                for (var fst : proto.finalStates()) {
+                                    unitSymbols.putIfAbsent(fst,
+                                        new Symbol(fullId + "." + fst, Symbol.Kind.TYPE, proto.isPublic()));
+                                }
                             }
                         }
                     } else {
@@ -364,7 +377,7 @@ public final class NameResolver {
         if (type == null) return;
         switch (type) {
             case SimpleTypeExpr simple -> {
-                if (!lookupSymbol(simple.name())) {
+                if (!lookupSymbol(simple.name()) && !isAccessibleQualifiedProtocol(simple.name())) {
                     diagnostics.add(Diagnostic.error(
                         "YAME-NAME-001",
                         "Unknown type: " + simple.name(),
@@ -373,14 +386,14 @@ public final class NameResolver {
                 }
             }
             case GenericTypeExpr generic -> {
-                if (!lookupSymbol(generic.name())) {
+                if (!lookupSymbol(generic.name()) && !isAccessibleQualifiedProtocol(generic.name())) {
                     diagnostics.add(Diagnostic.error(
                         "YAME-NAME-001",
                         "Unknown type: " + generic.name(),
                         generic.span()
                     ));
                 }
-                if (!generic.name().equals("Budget")) {
+                if (!generic.name().equals("Budget") && !resolvesToProtocol(generic.name())) {
                     for (var arg : generic.typeArgs()) {
                         resolveType(arg);
                     }
@@ -527,7 +540,12 @@ public final class NameResolver {
                     resolveExpr(arg);
                 }
             }
-            case FieldAccessExpr access -> resolveExpr(access.object());
+            case FieldAccessExpr access -> {
+                String qPath = extractQualifiedPath(access);
+                if (qPath == null || (!unitSymbols.containsKey(qPath) && !isAccessibleQualifiedProtocol(qPath))) {
+                    resolveExpr(access.object());
+                }
+            }
             case ConstructorExpr ctor -> {
                 if (!unitSymbols.containsKey(ctor.typePath())) {
                     diagnostics.add(Diagnostic.error(
@@ -658,6 +676,35 @@ public final class NameResolver {
         }
         // Check current unit scope
         return unitSymbols.containsKey(name);
+    }
+
+    private boolean isAccessibleQualifiedProtocol(String name) {
+        if (name == null || !name.contains(".")) {
+            return false;
+        }
+        RegisteredSymbol reg = qualifiedSymbols.get(name);
+        return reg != null
+            && reg.decl() instanceof ProtocolDecl
+            && (reg.symbol().isPublic() || Objects.equals(reg.modulePath(), currentModule));
+    }
+
+    private boolean resolvesToProtocol(String name) {
+        if (name == null) {
+            return false;
+        }
+        for (var scope : scopes) {
+            if (scope.containsKey(name)) {
+                return false;
+            }
+        }
+        Symbol sym = unitSymbols.get(name);
+        if (sym != null) {
+            RegisteredSymbol reg = qualifiedSymbols.get(sym.id());
+            if (reg != null && reg.decl() instanceof ProtocolDecl) {
+                return true;
+            }
+        }
+        return isAccessibleQualifiedProtocol(name);
     }
 
     private static String extractQualifiedPath(Expr expr) {

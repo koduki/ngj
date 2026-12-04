@@ -1,0 +1,54 @@
+{
+  "slug": "protocol-codegen",
+  "oracleFile": "compiler/src/test/java/yame/oracle/ProtocolCodegenOracleTest.java",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "requirement": "PROTO-RUNTIME-01",
+      "description": "yame.runtime.ProtocolToken record enforces non-blank protocolName/state and non-negative instanceId, monotonic thread-safe start(), transition() protocol/state checks; compiled YAME (--target=java25) executes start/init/open/new, Proto.action(consume flow), flow.action(), non-consuming flow.state(), and ==/!= value equality.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-2",
+      "requirement": "PROTO-BRANCH-01",
+      "description": "Compiled YAME (--target=java25) executes branching @must_resolve protocol workflows across if/else, early return, ? propagation, chained Proto.start().step(), and overloaded transition names across distinct states.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-3",
+      "requirement": "PROTO-COMPOSITE-01",
+      "description": "Compiled YAME (--target=java25) executes ProtocolToken nested inside record, enum variants (equals + match), Option, Result, tuples with destructuring, lambdas, List, and Java-constructed ProtocolToken.start(...) passed into $Fn.invoke(ProtocolToken).",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-4",
+      "requirement": "PROTO-MOD-REFINE-01",
+      "description": "Compiled YAME (--target=java25) executes cross-module protocols (import a.Conn, Conn<Open>, a.Conn.open(), a.Conn.close(consume c), colliding protocol names in disjoint packages) and protocol Sub refines Super (declared and inherited transitions).",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-5",
+      "requirement": "PROTO-DIAG-NEG-01",
+      "description": "Enforce YAME-TYPE-025 (unknown protocol method/field), YAME-TYPE-014 (arity/type-arg count), YAME-TYPE-002 (state/protocol mismatch), YAME-TYPE-004 (undeclared state), YAME-PROTO-004 (invalid transition / use-after-consume incl. flow.state()), YAME-PROTO-002 (@must_resolve abandonment incl. discarded Proto.start().state()), YAME-PROTO-003, YAME-SCHEMA-001, YAME-EFFECT-001, and YAME-IFC-PC-001.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-6",
+      "requirement": "VALHALLA-TARGET-01",
+      "description": "Emit valid major-72 preview classfiles (minor 65535, ACC_IDENTITY==0 on record/enum/variants holding ProtocolToken, minor 0 on *$Fn, zero .class for ProtocolDecl) under --target=valhalla and executable V69 under --target=valhalla-compat; JDK 28 EA --enable-preview runtime execution verified in CI (NOT RUN locally).",
+      "automated": false,
+      "passed": false,
+      "status": "NOT RUN"
+    }
+  ]
+}
