@@ -1,0 +1,62 @@
+{
+  "slug": "untrusted-validated-codegen",
+  "oracleFile": "compiler/src/test/java/yame/oracle/UntrustedValidatedCodegenOracleTest.java",
+  "criteria": [
+    {
+      "id": "AC-1",
+      "requirement": "RUNTIME-ROUNDTRIP-01",
+      "description": "Compile (--target=java25) and execute in-process round-trips for Untrusted(x)/Untrusted.of(x), .raw/.raw(), Validated(x)/Validated.of(x), .value/.value()/.get(), and built-in ValidationError(code, msg) (.code/.code()/.message/.message()) across String, Int, Long, Bool, and record, plus yame.runtime null/blank rejection.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-2",
+      "requirement": "IFC-E2E-01",
+      "description": "Compile and execute end-to-end validator function returning Result<Validated<T>, ValidationError> consumed by FsWrite caller via ? propagation and match unwrapping on both Ok and Err paths.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-3",
+      "requirement": "IF-UNWRAP-01",
+      "description": "Compile and execute if (verified) on Validated<Bool> across both true and false runtime branches without JVM VerifyError.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-4",
+      "requirement": "MATCH-NESTED-01",
+      "description": "Compile and execute match patterns case Ok(Validated(v)), case Err(ValidationError(c, m)), case Some(Validated(v)), case Validated(v), and case Untrusted(v) with primitive and reference inner types.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-5",
+      "requirement": "SHADOW-COMPAT-01",
+      "description": "Module-local enum/record ValidationError and user-defined fn validate(...) cleanly shadow built-ins and compile/execute without regression.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-6",
+      "requirement": "IFC-TYPE-NEG-01",
+      "description": "Enforce YAME-IFC-PC-001 on branching over .raw/.raw(), Validated(untrusted), and Validated<Untrusted<Bool>>; enforce YAME-SCHEMA-001 in @derive(JsonCodec); enforce YAME-TYPE-025 on unknown members and YAME-TYPE-014 on invalid arity.",
+      "automated": true,
+      "passed": true,
+      "status": "PASSED"
+    },
+    {
+      "id": "AC-7",
+      "requirement": "VALHALLA-TARGET-01",
+      "description": "Emit valid major-72 preview classfiles under --target=valhalla for Untrusted/Validated/ValidationError code; JDK 28 EA --enable-preview runtime execution verified in CI (NOT RUN locally).",
+      "automated": false,
+      "passed": false,
+      "status": "NOT RUN"
+    }
+  ]
+}

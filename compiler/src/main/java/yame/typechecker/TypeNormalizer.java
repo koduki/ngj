@@ -148,7 +148,7 @@ public final class TypeNormalizer {
     private static final Set<String> BUILTIN_TYPE_NAMES = Set.of(
         "Int", "Long", "Bool", "String", "Unit", "Byte", "Float", "Double",
         "Option", "Result", "List", "Map", "Pair", "Secret", "Untrusted",
-        "Validated", "Budget", "Arena", "AdapterError", "MathInt"
+        "Validated", "Budget", "Arena", "AdapterError", "ValidationError", "MathInt"
     );
 
     private TypeAliasDecl findTypeAlias(TypeExpr typeNode, String name, String moduleContext) {
@@ -343,7 +343,17 @@ public final class TypeNormalizer {
                 yield null;
             }
             case SimpleTypeExpr s -> resolveNamedDeclField(s, s.name(), fieldName);
-            case GenericTypeExpr g -> resolveNamedDeclField(g, g.name(), fieldName);
+            case GenericTypeExpr g -> {
+                if (typeTargets.get(g) == null && g.typeArgs().size() == 1) {
+                    if ("Untrusted".equals(g.name()) && "raw".equals(fieldName)) {
+                        yield resolve(g.typeArgs().get(0));
+                    }
+                    if ("Validated".equals(g.name()) && "value".equals(fieldName)) {
+                        yield resolve(g.typeArgs().get(0));
+                    }
+                }
+                yield resolveNamedDeclField(g, g.name(), fieldName);
+            }
             case UnitTypeExpr _, CapabilityTypeExpr _, CaptureSetTypeExpr _,
                  RefinedTypeExpr _, RangeTypeExpr _, FunctionTypeExpr _ -> null;
         };
@@ -370,6 +380,12 @@ public final class TypeNormalizer {
         }
         if ("AdapterError".equals(typeName)) {
             if ("errorType".equals(fieldName) || "message".equals(fieldName)) {
+                return new SimpleTypeExpr("String", null);
+            }
+            return null;
+        }
+        if ("ValidationError".equals(typeName)) {
+            if ("code".equals(fieldName) || "message".equals(fieldName)) {
                 return new SimpleTypeExpr("String", null);
             }
             return null;

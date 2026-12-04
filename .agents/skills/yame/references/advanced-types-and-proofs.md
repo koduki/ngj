@@ -186,10 +186,18 @@ public fn allocateShare(consume b: Budget<ApiQuota>, share: Long[0L..b.remaining
 ### Selective PC-Guard (`YAME-IFC-PC-001`)
 Branching (`if`, `match`, `while`) on an `Untrusted<T>` condition forbids executing **privileged effects** inside that branch.
 - Default `privileged_effects`: `PaymentWrite`, `DbWrite`, `FsWrite`, `Net`, `Declassify`.
-- **Fix**: Validate/sanitize `Untrusted<T>` into `Result<Validated<T>, ValidationError>` first, unwrap with `?` or `match`, then branch on `Validated<T>`:
+- **Taint preservation**:
+  - Reading `raw.raw` / `raw.raw()` or destructuring `case Untrusted(v)` preserves `UNTRUSTED` taint on the extracted value.
+  - Constructing `Validated(untrusted)` / `Validated.of(untrusted)` directly from an untrusted expression, or nesting `Validated<Untrusted<T>>`, stays tainted and triggers `YAME-IFC-PC-001` if a privileged effect branches on it.
+  - Record/data parameters containing `Untrusted<T>` fields retain field-level taint while keeping safe sibling fields clean.
+- **Fix**: Validate/sanitize `Untrusted<T>` inside a validation function returning `Result<Validated<T>, ValidationError>`, unwrap with `?` or `match` (with a returning `case Err(...)`), then branch on `Validated<T>` or read `.value`/`.value()`/`.get()`:
   ```scala
   public fn validateFlag(raw: Untrusted<Bool>) -> Result<Validated<Bool>, ValidationError> effects() {
-      return Ok(Validated(true)); // perform actual validation logic
+      if (raw.raw()) {
+          return Ok(Validated(true));
+      } else {
+          return Err(ValidationError("E_FLAG", "flag must be true"));
+      }
   }
 
   public fn safeDispatch(raw: Untrusted<Bool>) -> Result<Int, ValidationError> effects(PaymentWrite) {
@@ -201,6 +209,24 @@ Branching (`if`, `match`, `while`) on an `Untrusted<T>` condition forbids execut
       }
   }
   ```
+
+### `Untrusted<T>`, `Validated<T>`, and `ValidationError` Runtime & Codegen Surface
+- **Constructors** (`YAME-TYPE-014` on wrong type-arg or constructor arity; `YAME-TYPE-002` on non-`String` `ValidationError` arguments):
+  - `Untrusted(x)` / `Untrusted.of(x)` → `Untrusted<T>`
+  - `Validated(x)` / `Validated.of(x)` → `Validated<T>`
+  - Built-in `ValidationError(code, message)` → `ValidationError` (a module-local or imported `enum ValidationError` / `record ValidationError` shadows the built-in type; user-defined `fn validate(...)` likewise shadows built-in `validate(...)`).
+- **Accessors** (both field and 0-arg method forms; unknown fields/methods emit `YAME-TYPE-025`):
+  - `Untrusted<T>`: `.raw`, `.raw()` → `T` (preserves `UNTRUSTED` taint)
+  - `Validated<T>`: `.value`, `.value()`, `.get()` → `T`
+  - Built-in `ValidationError`: `.code`, `.code()`, `.message`, `.message()` → `String`
+- **Control flow & pattern matching** (lowered to Java 25 and Valhalla bytecode):
+  - `if (verified)` on `Validated<Bool>` unwraps cleanly to primitive `boolean`.
+  - `match` supports `case Validated(v)`, `case Untrusted(v)`, `case ValidationError(c, m)`, and recursive nested patterns `case Ok(Validated(v))`, `case Err(ValidationError(c, m))`, `case Some(Validated(v))` (across reference and primitive inner types).
+- **Schema restriction (`YAME-SCHEMA-001`)**: `@derive(JsonCodec)` and `@boundary_schema` forbid `Untrusted<T>` and `Validated<T>` fields.
+- **Java interop & runtime null-safety (`yame.runtime.*`)**:
+  - Java callers pass `yame.runtime.UntrustedValue.of(value)` into compiled `$Fn.invoke(...)` for `Untrusted<T>` parameters.
+  - `yame.runtime.UntrustedValue` and `yame.runtime.ValidatedValue` reject `null` at runtime (`NullPointerException`).
+  - `yame.runtime.ValidationError` rejects `null` or blank `code` (`IllegalArgumentException`) and normalizes `null` `message` to `""`.
 
 ### `Secret<T>` Rules
 - Calling receiver methods directly on `Secret<T>` (including `.toString()`) is rejected (`YAME-TYPE-025`).

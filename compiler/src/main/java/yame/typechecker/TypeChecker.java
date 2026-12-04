@@ -272,13 +272,15 @@ public final class TypeChecker {
         // STDLIB-04: List and Map are value type generic collections
         typeEnv.put("List", new TypeInfo(TypeInfo.Kind.GENERIC_VALUE, List.of("T")));
         typeEnv.put("Map", new TypeInfo(TypeInfo.Kind.GENERIC_VALUE, List.of("K", "V")));
+        typeEnv.put("Untrusted", new TypeInfo(TypeInfo.Kind.GENERIC_VALUE, List.of("T")));
+        typeEnv.put("Validated", new TypeInfo(TypeInfo.Kind.GENERIC_VALUE, List.of("T")));
 
         // Phase 2-4 built-in types, capabilities, effects, and errors
         for (String name : List.of(
-            "Secret", "Untrusted", "Validated", "Arena", "OwnedBytes", "Bytes",
+            "Secret", "Arena", "OwnedBytes", "Bytes",
             "Slice", "Task", "MutableList", "Budget", "Pair",
             "DbRead", "DbWrite", "FsRead", "FsWrite", "Net", "PaymentWrite", "Declassify",
-            "RefinementError", "ValidationError", "TaskError", "ScopeError", "MathInt"
+            "RefinementError", "TaskError", "ScopeError", "MathInt"
         )) {
             typeEnv.put(name, new TypeInfo(TypeInfo.Kind.VALUE_TYPE, List.of()));
         }
@@ -289,6 +291,13 @@ public final class TypeChecker {
             new FieldInfo("message", new SimpleTypeExpr("String", null))
         );
         typeEnv.put("AdapterError", new TypeInfo(TypeInfo.Kind.DATA, adapterErrorFields));
+
+        // Built-in ValidationError immutable value record (code: String, message: String)
+        var validationErrorFields = List.of(
+            new FieldInfo("code", new SimpleTypeExpr("String", null)),
+            new FieldInfo("message", new SimpleTypeExpr("String", null))
+        );
+        typeEnv.put("ValidationError", new TypeInfo(TypeInfo.Kind.DATA, validationErrorFields));
 
         // Standard error types
         var overflowVariants = List.of(
@@ -1435,9 +1444,30 @@ public final class TypeChecker {
                             List.of(new GenericTypeExpr("Validated", List.of(inner), call.span()),
                                 new SimpleTypeExpr("ValidationError", call.span())),
                             call.span());
-                    } else if (name.equals("Validated")) {
-                        var argType = !call.args().isEmpty() ? checkExpr(call.args().get(0)) : null;
-                        yield new GenericTypeExpr("Validated",
+                    } else if ((name.equals("Untrusted") || name.equals("Validated"))
+                        && lookupLocal(name) == null && !fnEnv.containsKey(name) && resolveDeclByTypePath(name) == null) {
+                        if (call.args().size() != 1) {
+                            diagnostics.add(Diagnostic.error(
+                                "YAME-TYPE-014",
+                                name + " requires exactly 1 argument, got " + call.args().size(),
+                                call.span()
+                            ));
+                            for (var arg : call.args()) {
+                                checkExpr(arg);
+                            }
+                            yield new GenericTypeExpr(name,
+                                List.of(new SimpleTypeExpr("_", call.span())),
+                                call.span());
+                        }
+                        TypeExpr expectedInner = null;
+                        if (currentExpectedType != null) {
+                            TypeExpr expCarrier = currentNormalizer().unwrapToCarrier(currentExpectedType);
+                            if (expCarrier instanceof GenericTypeExpr eg && eg.name().equals(name) && !eg.typeArgs().isEmpty()) {
+                                expectedInner = eg.typeArgs().get(0);
+                            }
+                        }
+                        var argType = checkExprWithExpected(call.args().get(0), expectedInner);
+                        yield new GenericTypeExpr(name,
                             List.of(argType != null ? argType : new SimpleTypeExpr("_", call.span())),
                             call.span());
                     } else if (name.equals("declassify")) {
@@ -1482,6 +1512,9 @@ public final class TypeChecker {
                                 name + " requires " + fields.size() + " arguments",
                                 call.span()
                             ));
+                            for (var arg : call.args()) {
+                                checkExpr(arg);
+                            }
                         } else {
                             for (int i = 0; i < call.args().size(); i++) {
                                 var expectedFieldType = fields.get(i).type();
@@ -1514,6 +1547,17 @@ public final class TypeChecker {
                                     }
                                 }
                             }
+                        }
+                        if (lookupLocal(name) == null && typeEnv.containsKey(name) && typeEnv.get(name).kind() == TypeInfo.Kind.ENUM) {
+                            diagnostics.add(Diagnostic.error(
+                                "YAME-TYPE-004",
+                                "Cannot construct enum type '" + name + "' directly; use one of its variants",
+                                call.span()
+                            ));
+                            for (var arg : call.args()) {
+                                checkExpr(arg);
+                            }
+                            yield null;
                         }
                     }
                 } else if (call.callee() instanceof FieldAccessExpr access) {
@@ -1613,11 +1657,7 @@ public final class TypeChecker {
             case FieldAccessExpr access -> {
                 var objType = checkExpr(access.object());
                 if (objType != null) {
-                    var normalizer = new TypeNormalizer(
-                        aliasEnv, recordEnv, dataEnv, enumEnv,
-                        typeTargets, declModules,
-                        qualifiedAliasEnv, qualifiedRecordEnv, qualifiedDataEnv, qualifiedEnumEnv
-                    );
+                    var normalizer = currentNormalizer();
                     TypeExpr resolvedField = normalizer.resolveFieldType(objType, access.fieldName());
                     if (resolvedField != null) {
                         yield resolvedField;
@@ -1631,12 +1671,34 @@ public final class TypeChecker {
                         ));
                         yield null;
                     }
+                    TopLevelDecl resolvedTarget = resolveTypeTargetForCompare(carrier);
+                    if (resolvedTarget instanceof RecordDecl || resolvedTarget instanceof DataDecl || resolvedTarget instanceof EnumDecl) {
+                        diagnostics.add(Diagnostic.error(
+                            "YAME-TYPE-025",
+                            "Unknown field '" + access.fieldName() + "' on type " + declName(resolvedTarget),
+                            access.span()
+                        ));
+                        yield null;
+                    }
+                    if (carrier instanceof GenericTypeExpr g
+                        && resolvedTarget == null
+                        && (g.name().equals("Untrusted") || g.name().equals("Validated"))) {
+                        diagnostics.add(Diagnostic.error(
+                            "YAME-TYPE-025",
+                            "Unknown field '" + access.fieldName() + "' on type " + g.name(),
+                            access.span()
+                        ));
+                        yield null;
+                    }
                     var typeName = getTypeName(objType);
                     var typeInfo = typeEnv.get(typeName);
-                    if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.DATA) {
-                        for (var field : typeInfo.fields()) {
-                            if (field.name().equals(access.fieldName())) {
-                                yield normalizer.resolve(field.type());
+                    if (resolvedTarget == null && typeInfo != null
+                        && (typeInfo.kind() == TypeInfo.Kind.DATA || typeInfo.kind() == TypeInfo.Kind.ENUM)) {
+                        if (typeInfo.kind() == TypeInfo.Kind.DATA) {
+                            for (var field : typeInfo.fields()) {
+                                if (field.name().equals(access.fieldName())) {
+                                    yield normalizer.resolve(field.type());
+                                }
                             }
                         }
                         diagnostics.add(Diagnostic.error(
@@ -2209,9 +2271,10 @@ public final class TypeChecker {
         var savedExpected = currentExpectedType;
         var condType = checkExprWithExpected(ifExpr.condition(), new SimpleTypeExpr("Bool", ifExpr.condition().span()));
         var normalizedCond = condType != null
-            ? TypeNormalizer.ofAliases(aliasEnv).unwrapToCarrier(condType)
+            ? currentNormalizer().unwrapToCarrier(condType)
             : null;
-        if (normalizedCond instanceof GenericTypeExpr g && g.name().equals("Validated") && !g.typeArgs().isEmpty()) {
+        if (normalizedCond instanceof GenericTypeExpr g && typeTargets.get(g) == null
+            && g.name().equals("Validated") && !g.typeArgs().isEmpty()) {
             condType = g.typeArgs().get(0);
         }
         if (condType != null && !getTypeName(condType).equals("Bool")) {
@@ -2493,8 +2556,8 @@ public final class TypeChecker {
                     }
                 }
 
-                // 4. Built-in generic enums (Option<T>, Result<T, E>)
-                if (resolvedFields.isEmpty() && carrier instanceof GenericTypeExpr gen) {
+                // 4. Built-in generic enums & wrappers (Option<T>, Result<T, E>, Validated<T>, Untrusted<T>)
+                if (resolvedFields.isEmpty() && carrier instanceof GenericTypeExpr gen && typeTargets.get(gen) == null) {
                     if (gen.name().equals("Option") && shortName.equals("Some") && !gen.typeArgs().isEmpty()) {
                         Map<String, TypeExpr> subst = Map.of("T", gen.typeArgs().get(0));
                         resolvedFields.add(new FieldInfo("value",
@@ -2509,12 +2572,17 @@ public final class TypeChecker {
                             resolvedFields.add(new FieldInfo("error",
                                 normalizer.resolve(TypeNormalizer.substituteTypeParams(new SimpleTypeExpr("E", gen.span()), subst))));
                         }
+                    } else if (gen.name().equals("Validated") && shortName.equals("Validated") && !gen.typeArgs().isEmpty()) {
+                        resolvedFields.add(new FieldInfo("value", normalizer.resolve(gen.typeArgs().get(0))));
+                    } else if (gen.name().equals("Untrusted") && shortName.equals("Untrusted") && !gen.typeArgs().isEmpty()) {
+                        resolvedFields.add(new FieldInfo("raw", normalizer.resolve(gen.typeArgs().get(0))));
                     }
                 }
 
-                // 5. Built-in non-generic enums/data registered in typeEnv (e.g., RangeError, IndexError)
-                if (resolvedFields.isEmpty() && !typeName.isEmpty()) {
-                    var typeInfo = typeEnv.get(typeName);
+                // 5. Built-in non-generic enums/data registered in typeEnv (e.g., RangeError, IndexError, ValidationError)
+                String builtinLookupName = !typeName.isEmpty() ? typeName : shortName;
+                if (resolvedFields.isEmpty() && !builtinLookupName.isEmpty()) {
+                    var typeInfo = typeEnv.get(builtinLookupName);
                     if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.ENUM) {
                         for (var variant : typeInfo.variants()) {
                             if (variant.name().equals(shortName)) {
@@ -2524,7 +2592,7 @@ public final class TypeChecker {
                                 break;
                             }
                         }
-                    } else if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.DATA) {
+                    } else if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.DATA && shortName.equals(builtinLookupName)) {
                         for (var fi : typeInfo.fields()) {
                             resolvedFields.add(new FieldInfo(fi.name(), normalizer.resolve(fi.type())));
                         }
@@ -2674,10 +2742,18 @@ public final class TypeChecker {
                     TopLevelDecl decl = resolveDeclByTypePath(simple.name());
                     if (decl != null) {
                         typeTargets.put(simple, decl);
+                    } else if (!inScopeTypeParams.contains(simple.name())
+                        && (simple.name().equals("Untrusted") || simple.name().equals("Validated"))) {
+                        diagnostics.add(Diagnostic.error(
+                            "YAME-TYPE-014",
+                            simple.name() + " requires exactly 1 type argument <T>, got 0",
+                            simple.span()
+                        ));
                     }
                 }
             }
             case GenericTypeExpr generic -> {
+                TopLevelDecl decl = null;
                 if (!typeEnv.containsKey(generic.name()) && !inScopeTypeParams.contains(generic.name())) {
                     diagnostics.add(Diagnostic.error(
                         "YAME-TYPE-004",
@@ -2685,7 +2761,7 @@ public final class TypeChecker {
                         generic.span()
                     ));
                 } else {
-                    TopLevelDecl decl = resolveDeclByTypePath(generic.name());
+                    decl = resolveDeclByTypePath(generic.name());
                     if (decl != null) {
                         typeTargets.put(generic, decl);
                     }
@@ -2695,6 +2771,14 @@ public final class TypeChecker {
                         diagnostics.add(Diagnostic.error(
                             "YAME-TYPE-014",
                             "Map requires exactly 2 type arguments <K, V>, got " + generic.typeArgs().size(),
+                            generic.span()
+                        ));
+                    } else if (decl == null && !inScopeTypeParams.contains(generic.name())
+                        && (generic.name().equals("Untrusted") || generic.name().equals("Validated"))
+                        && generic.typeArgs().size() != 1) {
+                        diagnostics.add(Diagnostic.error(
+                            "YAME-TYPE-014",
+                            generic.name() + " requires exactly 1 type argument <T>, got " + generic.typeArgs().size(),
                             generic.span()
                         ));
                     }
@@ -2766,6 +2850,31 @@ public final class TypeChecker {
             if (secType instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()) {
                 return g.typeArgs().get(0);
             }
+        }
+        if ((staticTarget.equals("Untrusted") || staticTarget.equals("Validated"))
+            && resolveDeclByTypePath(staticTarget) == null) {
+            if (method.equals("of")) {
+                if (call.args().size() != 1) {
+                    diagnostics.add(Diagnostic.error(
+                        "YAME-TYPE-014",
+                        staticTarget + ".of requires exactly 1 argument, got " + call.args().size(),
+                        call.span()
+                    ));
+                    return new GenericTypeExpr(staticTarget,
+                        List.of(new SimpleTypeExpr("_", call.span())),
+                        call.span());
+                }
+                TypeExpr argType = argTypes.get(0);
+                return new GenericTypeExpr(staticTarget,
+                    List.of(argType != null ? argType : new SimpleTypeExpr("_", call.span())),
+                    call.span());
+            }
+            diagnostics.add(Diagnostic.error(
+                "YAME-TYPE-025",
+                "Unknown static method '" + method + "' on " + staticTarget,
+                call.span()
+            ));
+            return null;
         }
         if (staticTarget.equals("List")) {
             return checkListStaticMethod(method, call, argTypes, normalizer);
@@ -2874,19 +2983,96 @@ public final class TypeChecker {
                 return null;
             }
         }
+        if (objType != null && objTypeName.equals("ValidationError")
+            && resolveTypeTargetForCompare(resolvedObjType) == null
+            && resolveDeclByTypePath("ValidationError") == null) {
+            if (method.equals("code") || method.equals("message")) {
+                checkFixedArgMethod("YAME-TYPE-014", "ValidationError." + method, call, argTypes, List.of());
+                return new SimpleTypeExpr("String", call.span());
+            }
+            diagnostics.add(Diagnostic.error(
+                "YAME-TYPE-025",
+                "Unknown method '" + method + "' on type ValidationError",
+                fa.span()
+            ));
+            return null;
+        }
+        if (objType != null && objTypeName.equals("Untrusted")
+            && resolveTypeTargetForCompare(resolvedObjType) == null
+            && resolveDeclByTypePath("Untrusted") == null) {
+            if (method.equals("raw")) {
+                checkFixedArgMethod("YAME-TYPE-014", "Untrusted.raw", call, argTypes, List.of());
+                if (resolvedObjType instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()) {
+                    return normalizer.resolve(g.typeArgs().get(0));
+                }
+                return new SimpleTypeExpr("_", call.span());
+            }
+            diagnostics.add(Diagnostic.error(
+                "YAME-TYPE-025",
+                "Unknown method '" + method + "' on type Untrusted",
+                fa.span()
+            ));
+            return null;
+        }
+        if (objType != null && objTypeName.equals("Validated")
+            && resolveTypeTargetForCompare(resolvedObjType) == null
+            && resolveDeclByTypePath("Validated") == null) {
+            if (method.equals("value") || method.equals("get")) {
+                checkFixedArgMethod("YAME-TYPE-014", "Validated." + method, call, argTypes, List.of());
+                if (resolvedObjType instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()) {
+                    return normalizer.resolve(g.typeArgs().get(0));
+                }
+                return new SimpleTypeExpr("_", call.span());
+            }
+            diagnostics.add(Diagnostic.error(
+                "YAME-TYPE-025",
+                "Unknown method '" + method + "' on type Validated",
+                fa.span()
+            ));
+            return null;
+        }
+        TopLevelDecl resolvedObjTarget = resolveTypeTargetForCompare(resolvedObjType);
         if (objType != null && !objTypeName.isEmpty()) {
-            var typeInfo = typeEnv.get(objTypeName);
-            if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.DATA) {
-                for (var field : typeInfo.fields()) {
+            if (resolvedObjTarget instanceof RecordDecl rec) {
+                for (var p : rec.params()) {
+                    if (p.name().equals(method)) {
+                        TypeExpr resolvedField = normalizer.resolve(p.type());
+                        exprTypes.put(fa, resolvedField != null ? resolvedField : p.type());
+                        TypeExpr unwrappedField = normalizer.unwrapToCarrier(p.type());
+                        if (unwrappedField instanceof FunctionTypeExpr fnType) {
+                            validateFunctionCallArgs(rec.name() + "." + method, fnType, call, argTypes);
+                            return normalizer.resolve(fnType.returnType());
+                        }
+                        return null;
+                    }
+                }
+            } else if (resolvedObjTarget instanceof DataDecl data) {
+                for (var field : data.fields()) {
                     if (field.name().equals(method)) {
                         TypeExpr resolvedField = normalizer.resolve(field.type());
                         exprTypes.put(fa, resolvedField != null ? resolvedField : field.type());
                         TypeExpr unwrappedField = normalizer.unwrapToCarrier(field.type());
                         if (unwrappedField instanceof FunctionTypeExpr fnType) {
-                            validateFunctionCallArgs(objTypeName + "." + method, fnType, call, argTypes);
+                            validateFunctionCallArgs(data.name() + "." + method, fnType, call, argTypes);
                             return normalizer.resolve(fnType.returnType());
                         }
                         return null;
+                    }
+                }
+            } else if (resolvedObjTarget == null) {
+                var typeInfo = typeEnv.get(objTypeName);
+                if (typeInfo != null && typeInfo.kind() == TypeInfo.Kind.DATA) {
+                    for (var field : typeInfo.fields()) {
+                        if (field.name().equals(method)) {
+                            TypeExpr resolvedField = normalizer.resolve(field.type());
+                            exprTypes.put(fa, resolvedField != null ? resolvedField : field.type());
+                            TypeExpr unwrappedField = normalizer.unwrapToCarrier(field.type());
+                            if (unwrappedField instanceof FunctionTypeExpr fnType) {
+                                validateFunctionCallArgs(objTypeName + "." + method, fnType, call, argTypes);
+                                return normalizer.resolve(fnType.returnType());
+                            }
+                            return null;
+                        }
                     }
                 }
             }
@@ -2941,10 +3127,7 @@ public final class TypeChecker {
             return null;
         }
         if (objType != null && !objTypeName.isEmpty()) {
-            TopLevelDecl targetDecl = resolveTypeTargetForCompare(resolvedObjType);
-            if (targetDecl == null) {
-                targetDecl = resolveDeclByTypePath(objTypeName);
-            }
+            TopLevelDecl targetDecl = resolvedObjTarget != null ? resolvedObjTarget : resolveDeclByTypePath(objTypeName);
             if (hasJsonCodecOrBoundarySchema(targetDecl) && method.equals("toJson")) {
                 checkFixedArgMethod("YAME-TYPE-014", objTypeName + ".toJson", call, argTypes, List.of());
                 return new SimpleTypeExpr("String", call.span());
@@ -2977,6 +3160,14 @@ public final class TypeChecker {
             return new GenericTypeExpr("Pair", List.of(resolvedObjType, resolvedObjType), call.span());
         }
         if (objType != null && !objTypeName.isEmpty()) {
+            if (resolvedObjTarget instanceof RecordDecl || resolvedObjTarget instanceof DataDecl || resolvedObjTarget instanceof EnumDecl) {
+                diagnostics.add(Diagnostic.error(
+                    "YAME-TYPE-025",
+                    "Unknown method '" + method + "' on type " + declName(resolvedObjTarget),
+                    fa.span()
+                ));
+                return null;
+            }
             var typeInfo = typeEnv.get(objTypeName);
             if (typeInfo != null && (typeInfo.kind() == TypeInfo.Kind.DATA || typeInfo.kind() == TypeInfo.Kind.ENUM)) {
                 diagnostics.add(Diagnostic.error(
