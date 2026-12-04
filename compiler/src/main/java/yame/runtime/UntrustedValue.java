@@ -8,6 +8,10 @@ import java.util.function.Predicate;
  * Wrapper marking values arriving from untrusted boundaries until explicitly validated.
  */
 public record UntrustedValue<T>(T raw) {
+    public UntrustedValue {
+        Objects.requireNonNull(raw, "raw must not be null");
+    }
+
     public static <T> UntrustedValue<T> of(T raw) {
         return new UntrustedValue<>(raw);
     }
