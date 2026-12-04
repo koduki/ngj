@@ -9,6 +9,7 @@
 - Conformance matrix & validation plan: `docs/VALIDATION.md`, `docs/MVP_COVERAGE.md`
 - Compiler implementation & tests: `compiler/src/main/java/yame/` (`parser`, `ast`, `typechecker`, `ir`, `codegen`, `cli`, `diagnostic`), `compiler/src/test/java/yame/`, `compiler/src/test/resources/fixtures/`
 - End-to-end autonomous workflow (`/ship`): `.agents/skills/ship/SKILL.md` (Core locked by `.agents/karakuri.lock.json` from `koduki/karakuri-harness`; configured by `.agents/ship.config.json`)
+- Reusable YAME development skill (`yame`): `.agents/skills/yame/SKILL.md` (with `references/` for v0.3 syntax/stdlib, Java interop/Gradle, Phase 2–4 types/protocols/proofs, and `yamec` CLI/diagnostics)
 - Tiered custom subagents (`.agents/agents/*.md`, composed from Core + `.agents/agent-overlays/*.md`): `ship-recon` (`flash`), `ship-architect` (`pro`), `oracle-test-author` (`pro`), `ship-implementer` (`standard`: `flash` / `complex`: `inherit`), `ship-verifier` (`flash`), `ship-reviewer` (`pro`)
 - Non-ignorable deterministic guards & staged boundary lock: `scripts/guards/run-all-guards.mjs` (`repo-guards.mjs` plugin), `.agents/skills/ship/scripts/check-staged-boundaries.mjs` (wired in `.githooks/pre-commit`)
 
