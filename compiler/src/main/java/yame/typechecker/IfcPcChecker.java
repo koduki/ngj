@@ -2100,7 +2100,9 @@ public final class IfcPcChecker {
         if (q != null) return q;
         TopLevelDecl qAll = qualifiedAllDecls.get(name);
         if (qAll != null) {
-            return qAll instanceof ProtocolDecl qp ? qp : null;
+            if (qAll instanceof ProtocolDecl qp) return qp;
+            if (qAll instanceof TypeAliasDecl ta) return resolveProtocolFromAlias(ta);
+            return null;
         }
         if (name.contains(".")) {
             return null;
@@ -2109,18 +2111,46 @@ public final class IfcPcChecker {
             String mod = unit.modulePath() != null ? unit.modulePath() : "";
             TopLevelDecl sameMod = qualifiedAllDecls.get(qualify(mod, name));
             if (sameMod != null) {
-                return sameMod instanceof ProtocolDecl p ? p : null;
+                if (sameMod instanceof ProtocolDecl p) return p;
+                if (sameMod instanceof TypeAliasDecl ta) return resolveProtocolFromAlias(ta);
+                return null;
             }
             for (ImportDecl imp : unit.imports()) {
                 if (imp.isWildcard() || imp.names().contains(name)) {
                     TopLevelDecl impDecl = qualifiedAllDecls.get(qualify(imp.modulePath(), name));
                     if (impDecl != null) {
-                        return impDecl instanceof ProtocolDecl impProto ? impProto : null;
+                        if (impDecl instanceof ProtocolDecl impProto) return impProto;
+                        if (impDecl instanceof TypeAliasDecl ta) return resolveProtocolFromAlias(ta);
+                        return null;
                     }
                 }
             }
         }
-        return protocolDecls.get(name);
+        ProtocolDecl fallback = protocolDecls.get(name);
+        if (fallback != null) return fallback;
+        TypeAliasDecl fallbackAlias = typedProgram.typeAliases().get(name);
+        return fallbackAlias != null ? resolveProtocolFromAlias(fallbackAlias) : null;
+    }
+
+    private ProtocolDecl resolveProtocolFromAlias(TypeAliasDecl alias) {
+        if (alias == null || alias.targetType() == null) return null;
+        TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(alias.targetType());
+        if (carrier == null) return null;
+        TopLevelDecl target = typedProgram.resolveTypeTarget(carrier);
+        if (target instanceof ProtocolDecl tp) {
+            return tp;
+        }
+        if (target != null) {
+            return null;
+        }
+        String targetName = switch (carrier) {
+            case SimpleTypeExpr s -> s.name();
+            case GenericTypeExpr g -> g.name();
+            default -> null;
+        };
+        if (targetName == null || targetName.isEmpty()) return null;
+        ProtocolDecl q = typedProgram.qualifiedProtocolDecls().get(targetName);
+        return q != null ? q : protocolDecls.get(targetName);
     }
 
     private ProtocolDecl resolveParentProtocol(ProtocolDecl proto) {

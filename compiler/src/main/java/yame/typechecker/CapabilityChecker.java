@@ -2696,6 +2696,10 @@ public final class CapabilityChecker {
         if (q != null) return q;
         q = typedProgram.qualifiedProtocolDecls().get(name);
         if (q != null) return q;
+        TypeAliasDecl qAlias = typedProgram.qualifiedTypeAliases().get(name);
+        if (qAlias != null) {
+            return resolveProtocolFromAlias(qAlias, new HashSet<>(List.of(name)));
+        }
         if (name.contains(".")) {
             return null;
         }
@@ -2704,6 +2708,9 @@ public final class CapabilityChecker {
             ProtocolDecl sameMod = qualifiedProtocols.get(qualify(mod, name));
             if (sameMod != null) return sameMod;
             for (TopLevelDecl decl : unit.declarations()) {
+                if (decl instanceof TypeAliasDecl ta && ta.name().equals(name)) {
+                    return resolveProtocolFromAlias(ta, new HashSet<>(List.of(qualify(mod, name), name)));
+                }
                 if ((decl instanceof RecordDecl r && r.name().equals(name))
                     || (decl instanceof DataDecl d && d.name().equals(name))
                     || (decl instanceof EnumDecl e && e.name().equals(name))) {
@@ -2715,6 +2722,10 @@ public final class CapabilityChecker {
                     String impKey = qualify(imp.modulePath(), name);
                     ProtocolDecl impProto = qualifiedProtocols.get(impKey);
                     if (impProto != null) return impProto;
+                    TypeAliasDecl impAlias = typedProgram.qualifiedTypeAliases().get(impKey);
+                    if (impAlias != null) {
+                        return resolveProtocolFromAlias(impAlias, new HashSet<>(List.of(impKey, name)));
+                    }
                     if (typedProgram.qualifiedRecordDecls().containsKey(impKey)
                         || typedProgram.qualifiedDataDecls().containsKey(impKey)
                         || typedProgram.qualifiedEnumDecls().containsKey(impKey)) {
@@ -2723,7 +2734,35 @@ public final class CapabilityChecker {
                 }
             }
         }
-        return protocols.get(name);
+        ProtocolDecl fallback = protocols.get(name);
+        if (fallback != null) return fallback;
+        TypeAliasDecl fallbackAlias = typedProgram.typeAliases().get(name);
+        if (fallbackAlias != null) {
+            return resolveProtocolFromAlias(fallbackAlias, new HashSet<>(List.of(name)));
+        }
+        return null;
+    }
+
+    private ProtocolDecl resolveProtocolFromAlias(TypeAliasDecl alias, Set<String> visited) {
+        if (alias == null || alias.targetType() == null) return null;
+        TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(alias.targetType());
+        if (carrier == null) return null;
+        TopLevelDecl target = typedProgram.resolveTypeTarget(carrier);
+        if (target instanceof ProtocolDecl tp) {
+            return tp;
+        }
+        if (target != null) {
+            return null;
+        }
+        String targetName = typeName(carrier);
+        if (targetName == null || targetName.isEmpty() || !visited.add(targetName)) {
+            return null;
+        }
+        ProtocolDecl q = qualifiedProtocols.get(targetName);
+        if (q != null) return q;
+        q = typedProgram.qualifiedProtocolDecls().get(targetName);
+        if (q != null) return q;
+        return protocols.get(targetName);
     }
 
     private ProtocolDecl resolveParentProtocol(ProtocolDecl proto) {

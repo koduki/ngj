@@ -739,4 +739,58 @@ public class ProtocolCodegenRegressionTest {
         Object result = invokeCompiledFn(outDir, "p5_state_alias.runPipeline$Fn", new Class<?>[]{});
         assertEquals("Done", result);
     }
+
+    @Test
+    @DisplayName("[P1-6] Alias-qualified static protocol calls enforce effects and lower to ProtocolToken bytecode")
+    void protocolAliasStaticCallEnforcesEffectsAndLowersToProtocolToken() throws Exception {
+        Path badEffSrc = writeYame("p6_alias_eff.yame", """
+            package p6_alias_eff;
+
+            public protocol Conn {
+                initial Open;
+                final Closed;
+                transition close(Open) -> Closed effects(Net);
+            }
+
+            public type Alias = Conn<Open>;
+
+            public fn badPure() -> String effects() {
+                val c = Alias.open();
+                val d = Alias.close(consume c);
+                return d.state();
+            }
+            """);
+
+        CliResult badEffRes = runCli("check", "--format=json", badEffSrc.toString());
+        assertEquals(1, badEffRes.exitCode(),
+            "Alias-qualified static protocol transition with Net effect must fail in pure function: " + badEffRes.stdout());
+        assertTrue(badEffRes.stdout().contains("YAME-EFFECT-001"),
+            "Expected YAME-EFFECT-001 for Alias.close(consume c) in pure function, got: " + badEffRes.stdout());
+
+        Path goodBuildSrc = writeYame("p6_alias_build.yame", """
+            package p6_alias_build;
+
+            public protocol Conn {
+                initial Open;
+                final Closed;
+                transition close(Open) -> Closed effects(Net);
+            }
+
+            public type Alias = Conn<Open>;
+
+            public fn runAlias() -> String effects(Net) {
+                val c = Alias.open();
+                val d = Alias.close(consume c);
+                return d.state();
+            }
+            """);
+
+        Path outDir = tempDir.resolve("out-p6");
+        CliResult buildRes = runCli("build", "--target=java25", "--out=" + outDir, goodBuildSrc.toString());
+        assertEquals(0, buildRes.exitCode(),
+            "Alias-qualified protocol factory & static transition must compile cleanly: " + buildRes.stdout() + buildRes.stderr());
+
+        Object result = invokeCompiledFn(outDir, "p6_alias_build.runAlias$Fn", new Class<?>[]{});
+        assertEquals("Closed", result);
+    }
 }

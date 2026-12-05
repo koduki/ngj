@@ -458,13 +458,21 @@ public final class Java25CodeGenerator {
         if (name.contains(".")) {
             ProtocolDecl p = qualifiedProtocols.get(name);
             if (p != null) return p;
-            return typedProgram.qualifiedProtocolDecls().get(name);
+            p = typedProgram.qualifiedProtocolDecls().get(name);
+            if (p != null) return p;
+            TypeAliasDecl qa = qualifiedTypeAliases.get(name);
+            if (qa == null) qa = typedProgram.qualifiedTypeAliases().get(name);
+            if (qa != null) return resolveProtocolFromAlias(qa);
+            return null;
         }
         String unitMod = unit != null && unit.modulePath() != null ? unit.modulePath() : currentModule;
         if (unit != null) {
             for (TopLevelDecl decl : unit.declarations()) {
                 if (decl instanceof ProtocolDecl p && p.name().equals(name)) {
                     return p;
+                }
+                if (decl instanceof TypeAliasDecl ta && ta.name().equals(name)) {
+                    return resolveProtocolFromAlias(ta);
                 }
                 if ((decl instanceof RecordDecl r && r.name().equals(name))
                     || (decl instanceof DataDecl d && d.name().equals(name))
@@ -480,6 +488,9 @@ public final class Java25CodeGenerator {
                     if (p != null) return p;
                     p = typedProgram.qualifiedProtocolDecls().get(qName);
                     if (p != null) return p;
+                    TypeAliasDecl impAlias = qualifiedTypeAliases.get(qName);
+                    if (impAlias == null) impAlias = typedProgram.qualifiedTypeAliases().get(qName);
+                    if (impAlias != null) return resolveProtocolFromAlias(impAlias);
                     if (typedProgram.qualifiedRecordDecls().containsKey(qName)
                         || typedProgram.qualifiedDataDecls().containsKey(qName)
                         || typedProgram.qualifiedEnumDecls().containsKey(qName)) {
@@ -493,6 +504,9 @@ public final class Java25CodeGenerator {
         if (p != null) return p;
         p = typedProgram.qualifiedProtocolDecls().get(qCur);
         if (p != null) return p;
+        TypeAliasDecl curAlias = qualifiedTypeAliases.get(qCur);
+        if (curAlias == null) curAlias = typedProgram.qualifiedTypeAliases().get(qCur);
+        if (curAlias != null) return resolveProtocolFromAlias(curAlias);
         if (unit != null && findUserTypeInCurrentScope(name) != null) {
             return null;
         }
@@ -502,7 +516,34 @@ public final class Java25CodeGenerator {
         if (p != null) return p;
         p = protocols.get(name);
         if (p != null) return p;
-        return typedProgram.protocolDecls().get(name);
+        p = typedProgram.protocolDecls().get(name);
+        if (p != null) return p;
+        TypeAliasDecl fallbackAlias = typedProgram.typeAliases().get(name);
+        return fallbackAlias != null ? resolveProtocolFromAlias(fallbackAlias) : null;
+    }
+
+    private ProtocolDecl resolveProtocolFromAlias(TypeAliasDecl alias) {
+        if (alias == null || alias.targetType() == null) return null;
+        TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(alias.targetType());
+        if (carrier == null) return null;
+        TopLevelDecl target = typedProgram.resolveTypeTarget(carrier);
+        if (target instanceof ProtocolDecl tp) {
+            return tp;
+        }
+        if (target != null) {
+            return null;
+        }
+        String targetName = switch (carrier) {
+            case SimpleTypeExpr s -> s.name();
+            case GenericTypeExpr g -> g.name();
+            default -> null;
+        };
+        if (targetName == null || targetName.isEmpty()) return null;
+        ProtocolDecl p = qualifiedProtocols.get(targetName);
+        if (p != null) return p;
+        p = typedProgram.qualifiedProtocolDecls().get(targetName);
+        if (p != null) return p;
+        return protocols.get(targetName);
     }
 
     private static boolean isShadowedByLocal(CodeGenContext ctx, Expr expr) {
