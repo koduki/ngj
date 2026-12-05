@@ -174,7 +174,7 @@ their implementation status, and explicit exclusions.
 | Phase 2 | `REF-01` | First-class refinement types (`{v: T where expr}`, `Int[lo..hi]`) | ✅ | Implemented in compiler |
 | Phase 2 | `DIAG-01` | Structured diagnostics & agent protocol (`--format=json`, UTF-8 byte spans) | ✅ | Implemented in compiler & CLI |
 | Phase 2 | `GATE-01` | Compiler gate enforcement (`check`, `build` release gates) | ✅ | Implemented in compiler & CLI |
-| Phase 3 | `PROTO-01` | Finite-state `protocol` types & `refines` checks | ✅ | Implemented in compiler |
+| Phase 3 | `PROTO-01` | Finite-state `protocol` types & `refines` checks | ✅ | Full Java 25/Valhalla bytecode execution via `yame.runtime.ProtocolToken` (factories, static/instance transitions, `.state()`, cross-module imports, `refines`) |
 | Phase 3 | `BUDGET-01` | `resource` declarations & `Budget<K>` tracking | ✅ | Implemented in compiler |
 | Phase 3 | `IFC-03` | Information flow control (`Secret`, `Untrusted`, `Validated`, `ValidationError`, `Declassify`, PC-guard) | ✅ | Full Java 25/Valhalla bytecode execution for `Untrusted<T>`, `Validated<T>`, `ValidationError`, `if (verified)`, and nested pattern matching (`YAME-IFC-PC-001`) |
 | Phase 4 | `PROOF-01` | Contracts & proofs (`spec fn`, `spec predicate`, `requires`/`ensures`, `proof`/`invariant`/`lemma`) | ✅ | Implemented in compiler |

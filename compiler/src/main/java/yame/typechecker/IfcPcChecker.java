@@ -44,7 +44,9 @@ public final class IfcPcChecker {
     private final Map<String, TypeAliasDecl> unitAliasDecls = new LinkedHashMap<>();
     private final Map<String, List<TopLevelDecl>> packageDecls = new LinkedHashMap<>();
     private final Map<String, TopLevelDecl> qualifiedAllDecls = new LinkedHashMap<>();
+    private final IdentityHashMap<ProtocolDecl, CompilationUnit> protocolUnits = new IdentityHashMap<>();
     private TypedProgram typedProgram = TypedProgram.empty();
+    private CompilationUnit currentUnit = null;
 
     private static String qualify(String modulePath, String name) {
         return (modulePath == null || modulePath.isEmpty()) ? name : modulePath + "." + name;
@@ -109,16 +111,22 @@ public final class IfcPcChecker {
         unitAliasDecls.clear();
         packageDecls.clear();
         qualifiedAllDecls.clear();
+        protocolUnits.clear();
+        currentUnit = null;
 
         for (var unit : units) {
             String mod = unit.modulePath() != null ? unit.modulePath() : "";
             for (var decl : unit.declarations()) {
                 packageDecls.computeIfAbsent(mod, _ -> new ArrayList<>()).add(decl);
                 qualifiedAllDecls.put(qualify(mod, declName(decl)), decl);
+                if (decl instanceof ProtocolDecl proto) {
+                    protocolUnits.put(proto, unit);
+                }
             }
         }
 
         for (var unit : units) {
+            currentUnit = unit;
             setupUnitScope(unit);
             for (var decl : unit.declarations()) {
                 switch (decl) {
@@ -157,6 +165,7 @@ public final class IfcPcChecker {
                 }
             }
         }
+        currentUnit = null;
     }
 
     private void setupUnitScope(CompilationUnit unit) {
@@ -2003,10 +2012,26 @@ public final class IfcPcChecker {
                 } else if (call.callee() instanceof FieldAccessExpr fa) {
                     if (fa.object() instanceof IdentExpr objId) {
                         if (isPrivilegedEffect(objId.name())) out.add(objId.name());
-                        collectProtocolTransitionEffects(protocolDecls.get(objId.name()), fa.fieldName(), out);
                     }
-                    ProtocolDecl instProto = protocolForExpr(fa.object(), varTypes);
-                    collectProtocolTransitionEffects(instProto, fa.fieldName(), out);
+                    String qObjPath = extractQualifiedPath(fa.object());
+                    String rootIdent = rootIdentName(fa.object());
+                    ProtocolDecl staticProto = (qObjPath != null && (rootIdent == null || !varTypes.containsKey(rootIdent)))
+                        ? resolveProtocolByName(qObjPath, currentUnit)
+                        : null;
+                    if (staticProto != null) {
+                        boolean isFactory = fa.fieldName().equals("start") || fa.fieldName().equals("init")
+                            || fa.fieldName().equals("open") || fa.fieldName().equals("new");
+                        if (!(isFactory && call.args().isEmpty())) {
+                            String knownFromState = extractArgProtocolState(call.args(), varTypes);
+                            collectProtocolTransitionEffects(staticProto, fa.fieldName(), knownFromState, out);
+                        }
+                    } else {
+                        ProtocolDecl instProto = protocolForExpr(fa.object(), varTypes);
+                        if (instProto != null) {
+                            TypeExpr recType = typedProgram.normalizer().unwrapToCarrier(inferExprType(fa.object(), varTypes));
+                            collectProtocolTransitionEffects(instProto, fa.fieldName(), extractKnownFromState(recType), out);
+                        }
+                    }
                 }
                 TypeExpr calleeType = typedProgram.normalizer().unwrapToCarrier(inferExprType(call.callee(), varTypes));
                 if (calleeType instanceof FunctionTypeExpr fnType) {
@@ -2050,20 +2075,190 @@ public final class IfcPcChecker {
         }
     }
 
-    private void collectProtocolTransitionEffects(ProtocolDecl proto, String action, Set<String> out) {
-        if (proto == null || action == null) return;
-        for (var tr : proto.transitions()) {
-            if (tr.name().equals(action)) {
-                out.addAll(tr.effects());
+    private static String extractQualifiedPath(Expr expr) {
+        if (expr instanceof IdentExpr id) {
+            return id.name();
+        }
+        if (expr instanceof FieldAccessExpr fa) {
+            String prefix = extractQualifiedPath(fa.object());
+            return prefix != null ? prefix + "." + fa.fieldName() : null;
+        }
+        return null;
+    }
+
+    private static String rootIdentName(Expr expr) {
+        Expr cur = expr;
+        while (cur instanceof FieldAccessExpr fa) {
+            cur = fa.object();
+        }
+        return cur instanceof IdentExpr id ? id.name() : null;
+    }
+
+    private ProtocolDecl resolveProtocolByName(String name, CompilationUnit unit) {
+        if (name == null || name.isEmpty()) return null;
+        ProtocolDecl q = typedProgram.qualifiedProtocolDecls().get(name);
+        if (q != null) return q;
+        TopLevelDecl qAll = qualifiedAllDecls.get(name);
+        if (qAll != null) {
+            if (qAll instanceof ProtocolDecl qp) return qp;
+            if (qAll instanceof TypeAliasDecl ta) return resolveProtocolFromAlias(ta);
+            return null;
+        }
+        if (name.contains(".")) {
+            return null;
+        }
+        if (unit != null) {
+            String mod = unit.modulePath() != null ? unit.modulePath() : "";
+            TopLevelDecl sameMod = qualifiedAllDecls.get(qualify(mod, name));
+            if (sameMod != null) {
+                if (sameMod instanceof ProtocolDecl p) return p;
+                if (sameMod instanceof TypeAliasDecl ta) return resolveProtocolFromAlias(ta);
+                return null;
             }
+            for (ImportDecl imp : unit.imports()) {
+                if (imp.isWildcard() || imp.names().contains(name)) {
+                    TopLevelDecl impDecl = qualifiedAllDecls.get(qualify(imp.modulePath(), name));
+                    if (impDecl != null) {
+                        if (impDecl instanceof ProtocolDecl impProto) return impProto;
+                        if (impDecl instanceof TypeAliasDecl ta) return resolveProtocolFromAlias(ta);
+                        return null;
+                    }
+                }
+            }
+        }
+        ProtocolDecl fallback = protocolDecls.get(name);
+        if (fallback != null) return fallback;
+        TypeAliasDecl fallbackAlias = typedProgram.typeAliases().get(name);
+        return fallbackAlias != null ? resolveProtocolFromAlias(fallbackAlias) : null;
+    }
+
+    private ProtocolDecl resolveProtocolFromAlias(TypeAliasDecl alias) {
+        if (alias == null || alias.targetType() == null) return null;
+        TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(alias.targetType());
+        if (carrier == null) return null;
+        TopLevelDecl target = typedProgram.resolveTypeTarget(carrier);
+        if (target instanceof ProtocolDecl tp) {
+            return tp;
+        }
+        if (target != null) {
+            return null;
+        }
+        String targetName = switch (carrier) {
+            case SimpleTypeExpr s -> s.name();
+            case GenericTypeExpr g -> g.name();
+            default -> null;
+        };
+        if (targetName == null || targetName.isEmpty()) return null;
+        ProtocolDecl q = typedProgram.qualifiedProtocolDecls().get(targetName);
+        return q != null ? q : protocolDecls.get(targetName);
+    }
+
+    private ProtocolDecl resolveParentProtocol(ProtocolDecl proto) {
+        if (proto == null || proto.parentProtocol() == null || proto.parentProtocol().isEmpty()) {
+            return null;
+        }
+        return resolveProtocolByName(proto.parentProtocol(), protocolUnits.get(proto));
+    }
+
+    private List<ProtocolDecl.Transition> collectProtocolTransitions(ProtocolDecl proto, String action) {
+        if (proto == null || action == null) return List.of();
+        Set<String> allowedStates = new LinkedHashSet<>(proto.states());
+        Set<String> finalStates = new LinkedHashSet<>(proto.finalStates());
+        List<ProtocolDecl.Transition> result = new ArrayList<>();
+        Set<String> seenPairs = new HashSet<>();
+        for (var tr : proto.transitions()) {
+            if (tr.name().equals(action) && seenPairs.add(tr.fromState() + "\0" + tr.name())) {
+                result.add(tr);
+            }
+        }
+        Set<ProtocolDecl> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        visited.add(proto);
+        ProtocolDecl cur = resolveParentProtocol(proto);
+        while (cur != null && visited.add(cur)) {
+            for (var tr : cur.transitions()) {
+                if (tr.name().equals(action)
+                    && allowedStates.contains(tr.fromState())
+                    && allowedStates.contains(tr.toState())
+                    && !finalStates.contains(tr.fromState())
+                    && seenPairs.add(tr.fromState() + "\0" + tr.name())) {
+                    result.add(tr);
+                }
+            }
+            cur = resolveParentProtocol(cur);
+        }
+        return result;
+    }
+
+    private static String extractKnownFromState(TypeExpr carrier) {
+        if (carrier instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()
+            && g.typeArgs().get(0) instanceof SimpleTypeExpr st
+            && !"_".equals(st.name())) {
+            return st.name();
+        }
+        return null;
+    }
+
+    private String extractArgProtocolState(List<Expr> args, Map<String, TypeExpr> varTypes) {
+        if (args.isEmpty()) return null;
+        Expr first = args.get(0);
+        while (first instanceof ConsumeExpr || first instanceof ParenExpr) {
+            if (first instanceof ConsumeExpr ce) first = ce.target();
+            else if (first instanceof ParenExpr pe) first = pe.inner();
+        }
+        TypeExpr argType = inferExprType(first, varTypes);
+        return extractKnownFromState(typedProgram.normalizer().unwrapToCarrier(argType));
+    }
+
+    private List<ProtocolDecl.Transition> matchProtocolTransitions(
+        ProtocolDecl proto,
+        String action,
+        String knownFromState
+    ) {
+        List<ProtocolDecl.Transition> candidates = collectProtocolTransitions(proto, action);
+        if (knownFromState != null) {
+            List<ProtocolDecl.Transition> exact = new ArrayList<>();
+            for (var tr : candidates) {
+                if (tr.fromState().equals(knownFromState)) {
+                    exact.add(tr);
+                }
+            }
+            if (!exact.isEmpty()) {
+                return exact;
+            }
+        }
+        return candidates;
+    }
+
+    private void collectProtocolTransitionEffects(
+        ProtocolDecl proto,
+        String action,
+        String knownFromState,
+        Set<String> out
+    ) {
+        if (proto == null || action == null) return;
+        for (var tr : matchProtocolTransitions(proto, action, knownFromState)) {
+            out.addAll(tr.effects());
         }
     }
 
     private ProtocolDecl protocolForExpr(Expr expr, Map<String, TypeExpr> varTypes) {
-        TypeExpr t = typedProgram.normalizer().unwrapToCarrier(inferExprType(expr, varTypes));
-        if (t == null) return null;
-        if (typedProgram.resolveTypeTarget(t) instanceof ProtocolDecl tp) {
+        TypeExpr raw = inferExprType(expr, varTypes);
+        if (raw == null) return null;
+        TopLevelDecl rawTarget = typedProgram.resolveTypeTarget(raw);
+        if (rawTarget instanceof ProtocolDecl tp) {
             return tp;
+        }
+        if (rawTarget != null && !(rawTarget instanceof TypeAliasDecl)) {
+            return null;
+        }
+        TypeExpr t = typedProgram.normalizer().unwrapToCarrier(raw);
+        if (t == null) return null;
+        TopLevelDecl target = typedProgram.resolveTypeTarget(t);
+        if (target instanceof ProtocolDecl tp) {
+            return tp;
+        }
+        if (target != null) {
+            return null;
         }
         String name = switch (t) {
             case SimpleTypeExpr s -> s.name();
@@ -2072,7 +2267,7 @@ public final class IfcPcChecker {
                  RefinedTypeExpr _, RangeTypeExpr _, FunctionTypeExpr _, TupleTypeExpr _ -> null;
         };
         if (name == null) return null;
-        return typedProgram.qualifiedProtocolDecls().getOrDefault(name, protocolDecls.get(name));
+        return resolveProtocolByName(name, currentUnit);
     }
 
     private TypeExpr inferBlockType(BlockExpr block, Map<String, TypeExpr> varTypes) {
@@ -2195,14 +2390,25 @@ public final class IfcPcChecker {
                         call.span()
                     ));
                 }
-                ProtocolDecl proto = protocolDecls.get(objId.name());
-                if (proto != null) {
-                    reportProtocolTransitionIfPrivileged(proto, fa.fieldName(), call.span());
-                }
             }
-            ProtocolDecl instProto = protocolForExpr(fa.object(), varTypes);
-            if (instProto != null) {
-                reportProtocolTransitionIfPrivileged(instProto, fa.fieldName(), call.span());
+            String qObjPath = extractQualifiedPath(fa.object());
+            String rootIdent = rootIdentName(fa.object());
+            ProtocolDecl staticProto = (qObjPath != null && (rootIdent == null || !varTypes.containsKey(rootIdent)))
+                ? resolveProtocolByName(qObjPath, currentUnit)
+                : null;
+            if (staticProto != null) {
+                boolean isFactory = fa.fieldName().equals("start") || fa.fieldName().equals("init")
+                    || fa.fieldName().equals("open") || fa.fieldName().equals("new");
+                if (!(isFactory && call.args().isEmpty())) {
+                    String knownFromState = extractArgProtocolState(call.args(), varTypes);
+                    reportProtocolTransitionIfPrivileged(staticProto, fa.fieldName(), knownFromState, call.span());
+                }
+            } else {
+                ProtocolDecl instProto = protocolForExpr(fa.object(), varTypes);
+                if (instProto != null) {
+                    TypeExpr recType = typedProgram.normalizer().unwrapToCarrier(inferExprType(fa.object(), varTypes));
+                    reportProtocolTransitionIfPrivileged(instProto, fa.fieldName(), extractKnownFromState(recType), call.span());
+                }
             }
         }
         if (!reportedDirectFn) {
@@ -2221,19 +2427,22 @@ public final class IfcPcChecker {
         }
     }
 
-    private void reportProtocolTransitionIfPrivileged(ProtocolDecl proto, String action, SourceSpan span) {
-        for (var tr : proto.transitions()) {
-            if (tr.name().equals(action)) {
-                for (var eff : tr.effects()) {
-                    if (isPrivilegedEffect(eff)) {
-                        diagnostics.add(Diagnostic.error(
-                            "YAME-IFC-PC-001",
-                            "Privileged effect '" + eff + "' in protocol transition '"
-                                + proto.name() + "." + tr.name()
-                                + "' cannot be executed under an Untrusted control-flow guard",
-                            span
-                        ));
-                    }
+    private void reportProtocolTransitionIfPrivileged(
+        ProtocolDecl proto,
+        String action,
+        String knownFromState,
+        SourceSpan span
+    ) {
+        for (var tr : matchProtocolTransitions(proto, action, knownFromState)) {
+            for (var eff : tr.effects()) {
+                if (isPrivilegedEffect(eff)) {
+                    diagnostics.add(Diagnostic.error(
+                        "YAME-IFC-PC-001",
+                        "Privileged effect '" + eff + "' in protocol transition '"
+                            + proto.name() + "." + tr.name()
+                            + "' cannot be executed under an Untrusted control-flow guard",
+                        span
+                    ));
                 }
             }
         }

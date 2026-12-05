@@ -66,6 +66,7 @@ public final class TypeChecker {
     private final Map<String, TopLevelDecl> qualifiedAllDecls = new LinkedHashMap<>();
     private final Map<String, List<TopLevelDecl>> packageDecls = new LinkedHashMap<>();
     private final IdentityHashMap<TopLevelDecl, String> declModules = new IdentityHashMap<>();
+    private final IdentityHashMap<ProtocolDecl, CompilationUnit> protocolUnits = new IdentityHashMap<>();
     private final IdentityHashMap<CallExpr, FnDecl> callTargets = new IdentityHashMap<>();
     private final IdentityHashMap<CallExpr, TopLevelDecl> callConstructorTargets = new IdentityHashMap<>();
     private final IdentityHashMap<ConstructorExpr, TopLevelDecl> constructorTargets = new IdentityHashMap<>();
@@ -127,6 +128,7 @@ public final class TypeChecker {
         qualifiedAllDecls.clear();
         packageDecls.clear();
         declModules.clear();
+        protocolUnits.clear();
         callTargets.clear();
         callConstructorTargets.clear();
         constructorTargets.clear();
@@ -145,6 +147,9 @@ public final class TypeChecker {
         for (var unit : units) {
             String mod = unit.modulePath() != null ? unit.modulePath() : "";
             for (var decl : unit.declarations()) {
+                if (decl instanceof ProtocolDecl proto) {
+                    protocolUnits.put(proto, unit);
+                }
                 registerDeclWithModule(mod, decl);
             }
         }
@@ -671,13 +676,14 @@ public final class TypeChecker {
                 }
             }
             case GenericTypeExpr generic -> {
+                TopLevelDecl decl = null;
                 if (typeEnv.containsKey(generic.name()) && !inScopeTypeParams.contains(generic.name())) {
-                    TopLevelDecl decl = resolveDeclByTypePath(generic.name());
+                    decl = resolveDeclByTypePath(generic.name());
                     if (decl != null) {
                         typeTargets.put(generic, decl);
                     }
                 }
-                if (!generic.name().equals("Budget")) {
+                if (!generic.name().equals("Budget") && !(decl instanceof ProtocolDecl)) {
                     for (var arg : generic.typeArgs()) {
                         resolveTypeTargetsInType(arg, inScopeTypeParams);
                     }
@@ -1674,7 +1680,8 @@ public final class TypeChecker {
                         yield null;
                     }
                     TopLevelDecl resolvedTarget = resolveTypeTargetForCompare(carrier);
-                    if (resolvedTarget instanceof RecordDecl || resolvedTarget instanceof DataDecl || resolvedTarget instanceof EnumDecl) {
+                    if (resolvedTarget instanceof RecordDecl || resolvedTarget instanceof DataDecl
+                        || resolvedTarget instanceof EnumDecl || resolvedTarget instanceof ProtocolDecl) {
                         diagnostics.add(Diagnostic.error(
                             "YAME-TYPE-025",
                             "Unknown field '" + access.fieldName() + "' on type " + declName(resolvedTarget),
@@ -2788,7 +2795,24 @@ public final class TypeChecker {
                         typeTargets.put(generic, decl);
                     }
                 }
-                if (!generic.name().equals("Budget")) {
+                if (decl instanceof ProtocolDecl proto) {
+                    if (generic.typeArgs().size() != 1) {
+                        diagnostics.add(Diagnostic.error(
+                            "YAME-TYPE-014",
+                            "Protocol '" + proto.name() + "' requires exactly 1 state type argument, got " + generic.typeArgs().size(),
+                            generic.span()
+                        ));
+                    } else if (generic.typeArgs().get(0) instanceof SimpleTypeExpr st
+                        && !"_".equals(st.name())
+                        && !inScopeTypeParams.contains(st.name())
+                        && !protocolHasState(proto, st.name())) {
+                        diagnostics.add(Diagnostic.error(
+                            "YAME-TYPE-004",
+                            "Unknown state '" + st.name() + "' for protocol '" + proto.name() + "'",
+                            st.span() != null ? st.span() : generic.span()
+                        ));
+                    }
+                } else if (!generic.name().equals("Budget")) {
                     if (generic.name().equals("Map") && generic.typeArgs().size() != 2) {
                         diagnostics.add(Diagnostic.error(
                             "YAME-TYPE-014",
@@ -2945,52 +2969,134 @@ public final class TypeChecker {
                 return null;
             }
         }
-        if (protocolEnv.containsKey(staticTarget)) {
-            var proto = protocolEnv.get(staticTarget);
-            String knownFromState = null;
-            if (!argTypes.isEmpty() && argTypes.get(0) != null) {
-                TypeExpr argType = normalizer.unwrapToCarrier(argTypes.get(0));
-                if (argType instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()
-                    && g.typeArgs().get(0) instanceof SimpleTypeExpr st) {
-                    knownFromState = st.name();
+        ProtocolDecl staticProto = null;
+        if (!staticTarget.isEmpty()) {
+            staticProto = protocolEnv.get(staticTarget);
+            if (staticProto == null) {
+                staticProto = qualifiedProtocolEnv.get(staticTarget);
+            }
+            if (staticProto == null) {
+                TopLevelDecl resolvedStatic = resolveDeclByTypePath(staticTarget);
+                if (resolvedStatic instanceof TypeAliasDecl ta) {
+                    TypeExpr target = normalizer.unwrapToCarrier(ta.targetType());
+                    resolvedStatic = target != null ? resolveTypeTargetForCompare(target) : null;
+                    if (resolvedStatic == null && target != null) {
+                        resolvedStatic = resolveDeclByTypePath(getTypeName(target));
+                    }
+                }
+                if (resolvedStatic instanceof ProtocolDecl p) {
+                    staticProto = p;
                 }
             }
-            ProtocolDecl.Transition matched = null;
-            for (var t : proto.transitions()) {
-                if (!t.name().equals(method)) continue;
-                if (knownFromState != null && t.fromState().equals(knownFromState)) {
-                    matched = t;
-                    break;
-                }
-                if (matched == null) {
-                    matched = t;
-                }
-            }
-            if (matched != null) {
-                GenericTypeExpr retType = new GenericTypeExpr(staticTarget,
-                    List.of(new SimpleTypeExpr(matched.toState(), call.span())),
-                    call.span());
-                typeTargets.put(retType, proto);
-                return retType;
-            }
-            SimpleTypeExpr retType = new SimpleTypeExpr(staticTarget, call.span());
-            typeTargets.put(retType, proto);
-            return retType;
         }
-        if (protocolEnv.containsKey(objTypeName)) {
-            var proto = protocolEnv.get(objTypeName);
-            for (var t : proto.transitions()) {
-                if (t.name().equals(method)) {
-                    GenericTypeExpr retType = new GenericTypeExpr(objTypeName,
-                        List.of(new SimpleTypeExpr(t.toState(), call.span())),
+        if (staticProto != null) {
+            List<ProtocolDecl.Transition> candidates = collectProtocolTransitions(staticProto, method);
+            boolean isFactory = method.equals("start") || method.equals("init")
+                || method.equals("open") || method.equals("new");
+            if (isFactory && (call.args().isEmpty() || candidates.isEmpty())) {
+                if (!call.args().isEmpty()) {
+                    diagnostics.add(Diagnostic.error(
+                        "YAME-TYPE-014",
+                        "Protocol factory '" + staticTarget + "." + method + "' takes 0 arguments, got " + call.args().size(),
+                        call.span()
+                    ));
+                    return null;
+                }
+                if (staticProto.initialState() != null && !staticProto.initialState().isEmpty()) {
+                    GenericTypeExpr retType = new GenericTypeExpr(staticTarget,
+                        List.of(new SimpleTypeExpr(staticProto.initialState(), call.span())),
                         call.span());
-                    typeTargets.put(retType, proto);
+                    typeTargets.put(retType, staticProto);
                     return retType;
                 }
+                SimpleTypeExpr retType = new SimpleTypeExpr(staticTarget, call.span());
+                typeTargets.put(retType, staticProto);
+                return retType;
             }
-            SimpleTypeExpr retType = new SimpleTypeExpr(objTypeName, call.span());
-            typeTargets.put(retType, proto);
-            return retType;
+            if (candidates.isEmpty()) {
+                diagnostics.add(Diagnostic.error(
+                    "YAME-TYPE-025",
+                    "Unknown static method '" + method + "' on protocol '" + staticProto.name() + "'",
+                    call.span()
+                ));
+                return null;
+            }
+            if (call.args().size() != 1) {
+                diagnostics.add(Diagnostic.error(
+                    "YAME-TYPE-014",
+                    "Protocol transition '" + staticTarget + "." + method + "' requires exactly 1 argument, got " + call.args().size(),
+                    call.span()
+                ));
+                return null;
+            }
+            TypeExpr rawArg0 = argTypes.get(0);
+            TypeExpr unwrappedArg0 = rawArg0 != null ? normalizer.unwrapToCarrier(rawArg0) : null;
+            if (unwrappedArg0 != null) {
+                String argTypeName = getTypeName(unwrappedArg0);
+                if (!argTypeName.equals("_")) {
+                    TopLevelDecl argTarget = resolveTypeTargetForCompare(unwrappedArg0);
+                    if (argTarget == null) {
+                        argTarget = resolveDeclByTypePath(argTypeName);
+                    }
+                    boolean matchesProto = argTarget instanceof ProtocolDecl argProto
+                        && sameQualifiedDecl(staticProto, argProto);
+                    if (!matchesProto) {
+                        diagnostics.add(Diagnostic.error(
+                            "YAME-TYPE-002",
+                            "Protocol transition '" + staticTarget + "." + method + "' expects protocol '"
+                                + staticProto.name() + "', got " + unwrappedArg0,
+                            call.args().get(0).span() != null ? call.args().get(0).span() : call.span()
+                        ));
+                        return null;
+                    }
+                }
+            }
+            String knownFromState = extractProtocolState(unwrappedArg0);
+            return resolveProtocolTransitionReturnType(staticTarget, staticProto, candidates, knownFromState, call.span());
+        }
+        ProtocolDecl instProto = null;
+        if (resolvedObjType != null) {
+            TopLevelDecl objTarget = resolveTypeTargetForCompare(resolvedObjType);
+            if (objTarget instanceof ProtocolDecl p) {
+                instProto = p;
+            } else if (objTarget == null && !objTypeName.isEmpty()) {
+                instProto = protocolEnv.get(objTypeName);
+                if (instProto == null && objTypeName.contains(".")) {
+                    instProto = qualifiedProtocolEnv.get(objTypeName);
+                }
+            }
+        }
+        if (instProto != null) {
+            List<ProtocolDecl.Transition> candidates = collectProtocolTransitions(instProto, method);
+            if (method.equals("state") && candidates.isEmpty()) {
+                if (!call.args().isEmpty()) {
+                    diagnostics.add(Diagnostic.error(
+                        "YAME-TYPE-014",
+                        "Protocol method '" + instProto.name() + ".state' takes 0 arguments, got " + call.args().size(),
+                        call.span()
+                    ));
+                    return null;
+                }
+                return new SimpleTypeExpr("String", call.span());
+            }
+            if (candidates.isEmpty()) {
+                diagnostics.add(Diagnostic.error(
+                    "YAME-TYPE-025",
+                    "Unknown method '" + method + "' on protocol '" + instProto.name() + "'",
+                    call.span()
+                ));
+                return null;
+            }
+            if (!call.args().isEmpty()) {
+                diagnostics.add(Diagnostic.error(
+                    "YAME-TYPE-014",
+                    "Protocol transition '" + instProto.name() + "." + method + "' takes 0 arguments, got " + call.args().size(),
+                    call.span()
+                ));
+                return null;
+            }
+            String knownFromState = extractProtocolState(resolvedObjType);
+            return resolveProtocolTransitionReturnType(instProto.name(), instProto, candidates, knownFromState, call.span());
         }
         if (objType != null && resolvedObjType instanceof TupleTypeExpr) {
             TypeExpr tupField = new TypeNormalizer(aliasEnv, recordEnv, dataEnv, enumEnv)
@@ -3952,6 +4058,17 @@ public final class TypeChecker {
             if (!sameQualifiedDecl(targetDecl, sourceDecl)) {
                 return false;
             }
+            if (targetDecl instanceof ProtocolDecl
+                && expTarget instanceof GenericTypeExpr targetGen
+                && expSource instanceof SimpleTypeExpr) {
+                if (targetGen.typeArgs().size() != 1) {
+                    return false;
+                }
+                TypeExpr targetState = targetGen.typeArgs().get(0);
+                if (!(targetState instanceof SimpleTypeExpr st && "_".equals(st.name()))) {
+                    return false;
+                }
+            }
             if (expTarget instanceof GenericTypeExpr targetGen && expSource instanceof GenericTypeExpr sourceGen) {
                 if (targetGen.typeArgs().size() != sourceGen.typeArgs().size()) return false;
                 for (int i = 0; i < targetGen.typeArgs().size(); i++) {
@@ -4053,6 +4170,10 @@ public final class TypeChecker {
         if (ta != null) return ta;
         ProtocolDecl p = protocolEnv.get(typePath);
         if (p != null) return p;
+        if (typePath.contains(".")) {
+            p = qualifiedProtocolEnv.get(typePath);
+            if (p != null) return p;
+        }
         int lastDot = typePath.lastIndexOf('.');
         if (lastDot > 0) {
             String qual = typePath.substring(0, lastDot);
@@ -4060,6 +4181,118 @@ public final class TypeChecker {
             if (qe != null) return qe;
         }
         return null;
+    }
+
+    private ProtocolDecl resolveParentProtocol(ProtocolDecl proto) {
+        if (proto == null || proto.parentProtocol() == null || proto.parentProtocol().isEmpty()) {
+            return null;
+        }
+        String parentName = proto.parentProtocol();
+        ProtocolDecl q = qualifiedProtocolEnv.get(parentName);
+        if (q != null) return q;
+        String mod = declModules.getOrDefault(proto, "");
+        if (!parentName.contains(".")) {
+            ProtocolDecl sameMod = qualifiedProtocolEnv.get(qualify(mod, parentName));
+            if (sameMod != null) return sameMod;
+            CompilationUnit unit = protocolUnits.get(proto);
+            if (unit != null) {
+                for (ImportDecl imp : unit.imports()) {
+                    if (imp.isWildcard() || imp.names().contains(parentName)) {
+                        ProtocolDecl impProto = qualifiedProtocolEnv.get(qualify(imp.modulePath(), parentName));
+                        if (impProto != null) return impProto;
+                    }
+                }
+            }
+        }
+        return protocolEnv.get(parentName);
+    }
+
+    private List<ProtocolDecl.Transition> collectProtocolTransitions(ProtocolDecl proto, String method) {
+        if (proto == null || method == null) return List.of();
+        Set<String> allowedStates = new LinkedHashSet<>(proto.states());
+        Set<String> finalStates = new LinkedHashSet<>(proto.finalStates());
+        List<ProtocolDecl.Transition> result = new ArrayList<>();
+        Set<String> seenPairs = new HashSet<>();
+        for (var t : proto.transitions()) {
+            if (t.name().equals(method) && seenPairs.add(t.fromState() + "\0" + t.name())) {
+                result.add(t);
+            }
+        }
+        Set<ProtocolDecl> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        visited.add(proto);
+        ProtocolDecl cur = resolveParentProtocol(proto);
+        while (cur != null && visited.add(cur)) {
+            for (var t : cur.transitions()) {
+                if (t.name().equals(method)
+                    && allowedStates.contains(t.fromState())
+                    && allowedStates.contains(t.toState())
+                    && !finalStates.contains(t.fromState())
+                    && seenPairs.add(t.fromState() + "\0" + t.name())) {
+                    result.add(t);
+                }
+            }
+            cur = resolveParentProtocol(cur);
+        }
+        return result;
+    }
+
+    private boolean protocolHasState(ProtocolDecl proto, String stateName) {
+        if (proto == null || stateName == null) return false;
+        return stateName.equals(proto.initialState())
+            || proto.states().contains(stateName)
+            || proto.finalStates().contains(stateName);
+    }
+
+    private static String extractProtocolState(TypeExpr unwrappedType) {
+        if (unwrappedType instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()
+            && g.typeArgs().get(0) instanceof SimpleTypeExpr st
+            && !"_".equals(st.name())) {
+            return st.name();
+        }
+        return null;
+    }
+
+    private TypeExpr resolveProtocolTransitionReturnType(
+        String typeLabel,
+        ProtocolDecl proto,
+        List<ProtocolDecl.Transition> candidates,
+        String knownFromState,
+        SourceSpan span
+    ) {
+        if (knownFromState != null) {
+            for (var t : candidates) {
+                if (t.fromState().equals(knownFromState)) {
+                    GenericTypeExpr retType = new GenericTypeExpr(typeLabel,
+                        List.of(new SimpleTypeExpr(t.toState(), span)),
+                        span);
+                    typeTargets.put(retType, proto);
+                    return retType;
+                }
+            }
+            SimpleTypeExpr retType = new SimpleTypeExpr(typeLabel, span);
+            typeTargets.put(retType, proto);
+            return retType;
+        }
+        String agreedToState = null;
+        boolean allAgree = !candidates.isEmpty();
+        for (var t : candidates) {
+            if (agreedToState == null) {
+                agreedToState = t.toState();
+            } else if (!agreedToState.equals(t.toState())) {
+                allAgree = false;
+                break;
+            }
+        }
+        if (allAgree && agreedToState != null) {
+            GenericTypeExpr retType = new GenericTypeExpr(typeLabel,
+                List.of(new SimpleTypeExpr(agreedToState, span)),
+                span);
+            typeTargets.put(retType, proto);
+            return retType;
+        }
+        SimpleTypeExpr retType = new SimpleTypeExpr(typeLabel, span);
+        typeTargets.put(retType, proto);
+        return retType;
     }
 
     private static String extractQualifiedPath(Expr expr) {

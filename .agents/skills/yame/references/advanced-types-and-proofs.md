@@ -143,8 +143,8 @@ public fn completeOrder(consume flow: OrderFlow<Created>, ok: Bool) -> Result<In
 
 ### Protocol Guarantees & Diagnostics
 - **Graph well-formedness (`YAME-PROTO-001`)**: Every state must be reachable from `initial`, no non-`final` dead-end traps, and at least one `final` state must exist.
-- **`@must_resolve` (`YAME-PROTO-002`)**: Every exit path — including early `return`, `Err`, and `?` propagation — must drive `@must_resolve` protocol handles to a `final` state before exiting.
-- **Instance identity (`YAME-PROTO-004`)**: Mixing two distinct protocol instances across branches (`if (...) { p1 } else { p2 }`) or double-transitioning a consumed handle is rejected.
+- **`@must_resolve` (`YAME-PROTO-002`)**: Every exit path — including early `return`, `Err`, and `?` propagation — must drive `@must_resolve` protocol handles to a `final` state before exiting. Discarding an anonymous `@must_resolve` handle (e.g., `OrderFlow.start().state()`) also emits `YAME-PROTO-002`.
+- **Instance identity (`YAME-PROTO-004`)**: Mixing two distinct protocol instances across branches (`if (...) { p1 } else { p2 }`), double-transitioning a consumed handle, or calling `.state()` on an already-consumed handle is rejected.
 - **Protocol refinement (`refines`, `YAME-PROTO-003`)**:
   ```scala
   public protocol AuditedFlow refines BaseFlow {
@@ -158,8 +158,27 @@ public fn completeOrder(consume flow: OrderFlow<Created>, ok: Bool) -> Result<In
       transition abort(Init) -> Aborted effects();
   }
   ```
-  Adding intermediate audit steps is allowed; bypassing required steps of `BaseFlow` (trace-inclusion violation) emits `YAME-PROTO-003`.
+  Adding intermediate audit steps is allowed and child protocols inherit parent transitions; bypassing required steps of `BaseFlow` (trace-inclusion violation) emits `YAME-PROTO-003`.
+- **Type, schema & effect diagnostics**:
+  - `YAME-TYPE-025`: Unknown static/instance method or field access on a protocol type/token (including field access `flow.state`).
+  - `YAME-TYPE-014`: Invalid type-argument count (`Proto<A, B>`) or method argument count on factories, transitions, or `.state(...)`.
+  - `YAME-TYPE-002`: Protocol or state type mismatch (including colliding simple names in distinct packages).
+  - `YAME-TYPE-004`: Undeclared protocol state argument (`Proto<NoSuchState>`).
+  - `YAME-SCHEMA-001`: Protocol tokens are forbidden in `@derive(JsonCodec)` and `@boundary_schema` schemas.
+  - `YAME-EFFECT-001` / `YAME-CAP-003` / `YAME-IFC-PC-001`: Transition effect subtyping, closure purity, and Selective PC-Guard apply uniformly across qualified calls and `refines` inherited transitions.
 - **Mermaid visualization**: `yamec inspect --protocol=AuditedFlow --format=mermaid <files>` outputs deterministic `stateDiagram-v2`.
+
+### Protocol Runtime Carrier (`yame.runtime.ProtocolToken`) & Operations
+- **Static factories**: `Proto.start()`, `Proto.init()`, `Proto.open()`, and `Proto.new()` take 0 args and return `Proto<InitialState>`.
+- **Static & instance transitions**: Both static (`Proto.action(consume flow)` / `pkg.Proto.action(consume flow)`) and instance (`flow.action()`) forms are supported, including inherited transitions from `refines` parents and state-aware resolution for overloaded transition names.
+- **Read-only state inspection**: `flow.state() -> String` is a 0-arg, pure, non-consuming call (shadowed if the protocol declares a user `transition state(...)`).
+- **Cross-module imports**: `import pkg.Proto;` also imports `Proto`'s declared state names (`initial`, `states`, `final`) so `Proto<State>` annotations compile across modules.
+- **JVM runtime carrier & Java interop**:
+  - Both `Proto<State>` and `Proto` lower to immutable Java `record yame.runtime.ProtocolToken(String protocolName, String state, long instanceId)` (no `.class` is emitted for `protocol` declarations; tokens nest cleanly in `record`, `enum`, `Option`, `Result`, tuples, `List`, lambdas, and `scope`/`fork` on `--target=java25`, `--target=valhalla-compat`, and `--target=valhalla`).
+  - `ProtocolToken.start(proto, init)` allocates a thread-safe monotonic `instanceId` starting at `1L`; `ProtocolToken.of(proto, state, id)` constructs an explicit token; `token.transition(expectedProto, expectedFrom, to)` validates `expectedProto`/`expectedFrom` (`IllegalStateException` on mismatch) and returns a new token preserving `protocolName` and `instanceId`.
+  - Compact constructor and `transition` reject `null`/blank protocol or state names and `instanceId < 0L` with `IllegalArgumentException`.
+  - Java callers pass `yame.runtime.ProtocolToken` directly into compiled `$Fn.invoke(ProtocolToken, ...)` entrypoints.
+
 
 ---
 

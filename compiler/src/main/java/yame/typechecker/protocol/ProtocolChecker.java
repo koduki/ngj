@@ -19,11 +19,17 @@ public final class ProtocolChecker {
     private final List<Diagnostic> diagnostics = new ArrayList<>();
     private final Map<String, ProtocolDecl> protocolDecls = new LinkedHashMap<>();
     private final Map<String, ProtocolAutomaton> automata = new LinkedHashMap<>();
+    private final Map<String, ProtocolDecl> qualifiedProtocolDecls = new LinkedHashMap<>();
+    private final Map<String, ProtocolAutomaton> qualifiedAutomata = new LinkedHashMap<>();
+    private final IdentityHashMap<ProtocolDecl, String> protocolKeys = new IdentityHashMap<>();
+    private final IdentityHashMap<ProtocolDecl, CompilationUnit> protocolUnits = new IdentityHashMap<>();
+    private final Map<String, CompilationUnit> unitsByModule = new LinkedHashMap<>();
     private final Set<String> mustResolveProtocols = new LinkedHashSet<>();
     private final Map<String, FnDecl> fnDecls = new HashMap<>();
     private final Map<String, RecordDecl> recordDecls = new HashMap<>();
     private final Map<String, DataDecl> dataDecls = new HashMap<>();
     private TypedProgram typedProgram = TypedProgram.empty();
+    private CompilationUnit currentUnit = null;
 
     public List<Diagnostic> getDiagnostics() {
         return diagnostics;
@@ -31,6 +37,24 @@ public final class ProtocolChecker {
 
     public Map<String, ProtocolAutomaton> getAutomata() {
         return Collections.unmodifiableMap(automata);
+    }
+
+    private static String qualify(String modulePath, String name) {
+        return (modulePath == null || modulePath.isEmpty()) ? name : modulePath + "." + name;
+    }
+
+    private String protocolKeyOf(ProtocolDecl proto) {
+        if (proto == null) return null;
+        String key = protocolKeys.get(proto);
+        if (key != null) return key;
+        String q = typedProgram.qualifiedName(proto);
+        if (q != null && qualifiedAutomata.containsKey(q)) return q;
+        return proto.name();
+    }
+
+    private CompilationUnit unitForModule(String modulePath) {
+        if (modulePath == null) return null;
+        return unitsByModule.get(modulePath);
     }
 
     public static ProtocolAutomaton toAutomaton(ProtocolDecl decl) {
@@ -46,6 +70,47 @@ public final class ProtocolChecker {
         );
     }
 
+    private ProtocolAutomaton buildEffectiveAutomaton(ProtocolDecl decl) {
+        if (decl.parentProtocol() == null) {
+            return toAutomaton(decl);
+        }
+        Set<String> states = new LinkedHashSet<>(decl.states());
+        Set<String> finalStates = new LinkedHashSet<>(decl.finalStates());
+        List<ProtocolAutomaton.Transition> merged = new ArrayList<>();
+        Set<String> seenPairs = new HashSet<>();
+        for (var t : decl.transitions()) {
+            merged.add(new ProtocolAutomaton.Transition(
+                t.fromState(), t.name(), t.toState(), Set.copyOf(t.effects())));
+            seenPairs.add(t.fromState() + "\0" + t.name());
+        }
+        Set<String> visited = new HashSet<>();
+        String selfKey = protocolKeyOf(decl);
+        if (selfKey != null) {
+            visited.add(selfKey);
+        }
+        String parentKey = resolveProtocolKeyInUnit(decl.parentProtocol(), protocolUnits.get(decl));
+        while (parentKey != null && visited.add(parentKey)) {
+            ProtocolDecl parentDecl = qualifiedProtocolDecls.get(parentKey);
+            if (parentDecl == null) {
+                break;
+            }
+            for (var t : parentDecl.transitions()) {
+                if (states.contains(t.fromState())
+                    && states.contains(t.toState())
+                    && !finalStates.contains(t.fromState())
+                    && seenPairs.add(t.fromState() + "\0" + t.name())) {
+                    merged.add(new ProtocolAutomaton.Transition(
+                        t.fromState(), t.name(), t.toState(), Set.copyOf(t.effects())));
+                }
+            }
+            if (parentDecl.parentProtocol() == null) {
+                break;
+            }
+            parentKey = resolveProtocolKeyInUnit(parentDecl.parentProtocol(), protocolUnits.get(parentDecl));
+        }
+        return new ProtocolAutomaton(decl.initialState(), states, finalStates, merged);
+    }
+
     public void checkAll(List<CompilationUnit> units) {
         checkAll(units, TypedProgram.fromUnits(units));
     }
@@ -54,44 +119,69 @@ public final class ProtocolChecker {
         this.typedProgram = typedProgram != null ? typedProgram : TypedProgram.fromUnits(units);
         protocolDecls.clear();
         automata.clear();
+        qualifiedProtocolDecls.clear();
+        qualifiedAutomata.clear();
+        protocolKeys.clear();
+        protocolUnits.clear();
+        unitsByModule.clear();
         mustResolveProtocols.clear();
         fnDecls.clear();
         recordDecls.clear();
         dataDecls.clear();
+        currentUnit = null;
 
         for (var unit : units) {
+            String mod = unit.modulePath() != null ? unit.modulePath() : "";
+            unitsByModule.putIfAbsent(mod, unit);
             for (var decl : unit.declarations()) {
                 if (decl instanceof ProtocolDecl proto) {
-                    protocolDecls.put(proto.name(), proto);
-                    ProtocolAutomaton aut = toAutomaton(proto);
-                    automata.put(proto.name(), aut);
+                    String key = qualify(mod, proto.name());
+                    protocolDecls.putIfAbsent(proto.name(), proto);
+                    qualifiedProtocolDecls.put(key, proto);
+                    protocolKeys.put(proto, key);
+                    protocolUnits.put(proto, unit);
+                    ProtocolAutomaton rawAut = toAutomaton(proto);
+                    automata.putIfAbsent(proto.name(), rawAut);
+                    qualifiedAutomata.put(key, rawAut);
                     for (var ann : proto.annotations()) {
                         if (ann.name().equals("must_resolve")) {
-                            mustResolveProtocols.add(proto.name());
+                            mustResolveProtocols.add(key);
                         }
                     }
-                    for (String err : aut.validate()) {
-                        diagnostics.add(Diagnostic.error(
-                            "YAME-PROTO-001",
-                            "Protocol '" + proto.name() + "' invalid: " + err,
-                            proto.span()
-                        ));
-                    }
                 } else if (decl instanceof FnDecl fn) {
-                    fnDecls.put(fn.name(), fn);
+                    fnDecls.putIfAbsent(fn.name(), fn);
                 } else if (decl instanceof RecordDecl rec) {
-                    recordDecls.put(rec.name(), rec);
+                    recordDecls.putIfAbsent(rec.name(), rec);
                 } else if (decl instanceof DataDecl data) {
-                    dataDecls.put(data.name(), data);
+                    dataDecls.putIfAbsent(data.name(), data);
                 }
             }
         }
 
-        // Check refines trace inclusion
-        for (var proto : protocolDecls.values()) {
+        // Build effective automata (merging inherited refines transitions) and validate structural invariants (YAME-PROTO-001)
+        for (var proto : qualifiedProtocolDecls.values()) {
+            String key = protocolKeyOf(proto);
+            ProtocolAutomaton effectiveAut = buildEffectiveAutomaton(proto);
+            qualifiedAutomata.put(key, effectiveAut);
+            if (protocolDecls.get(proto.name()) == proto) {
+                automata.put(proto.name(), effectiveAut);
+            }
+            for (String err : effectiveAut.validate()) {
+                diagnostics.add(Diagnostic.error(
+                    "YAME-PROTO-001",
+                    "Protocol '" + proto.name() + "' invalid: " + err,
+                    proto.span()
+                ));
+            }
+        }
+
+        // Check refines trace inclusion across all declared protocols (including colliding names in disjoint modules)
+        for (var proto : qualifiedProtocolDecls.values()) {
             if (proto.parentProtocol() != null) {
-                ProtocolAutomaton sub = automata.get(proto.name());
-                ProtocolAutomaton sup = automata.get(proto.parentProtocol());
+                String subKey = protocolKeyOf(proto);
+                ProtocolAutomaton sub = qualifiedAutomata.get(subKey);
+                String supKey = resolveProtocolKeyInUnit(proto.parentProtocol(), protocolUnits.get(proto));
+                ProtocolAutomaton sup = supKey != null ? qualifiedAutomata.get(supKey) : null;
                 if (sup == null) {
                     diagnostics.add(Diagnostic.error(
                         "YAME-PROTO-001",
@@ -115,12 +205,14 @@ public final class ProtocolChecker {
 
         // Flow-sensitive instance-ID & token-state tracking in functions
         for (var unit : units) {
+            currentUnit = unit;
             for (var decl : unit.declarations()) {
                 if (decl instanceof FnDecl fn) {
                     checkFn(fn);
                 }
             }
         }
+        currentUnit = null;
     }
 
     private void checkFn(FnDecl fn) {
@@ -290,11 +382,15 @@ public final class ProtocolChecker {
             }
             case ReturnStmt ret -> {
                 Set<Integer> returnedIds = new LinkedHashSet<>();
+                ValueTree<TokenResult> retVal = null;
                 if (ret.value() != null) {
-                    ValueTree<TokenResult> retVal = checkExpr(ret.value(), env);
+                    retVal = checkExpr(ret.value(), env);
                     collectInstanceIds(retVal, returnedIds);
                 }
                 checkMustResolveOnExit(env, returnedIds, ret.span(), "return");
+                if (env.forkReturns != null) {
+                    env.forkReturns.add(new ForkReturn(retVal, env.copy()));
+                }
             }
             case ExprStmt es -> {
                 ValueTree<TokenResult> discarded = checkExpr(es.expr(), env);
@@ -464,11 +560,15 @@ public final class ProtocolChecker {
                     if (fieldType instanceof FunctionTypeExpr fnType) {
                         yield typedProgram.resolveAlias(fnType.returnType());
                     }
-                    if (fa.object() instanceof IdentExpr objId) {
-                        String protoName = resolveProtocolName(objId.name());
-                        if (protoName != null) {
-                            yield new SimpleTypeExpr(protoName, c.span());
+                    String qObjPath = extractQualifiedPath(fa.object());
+                    String rootIdent = rootIdentName(fa.object());
+                    if (qObjPath != null && (rootIdent == null || !isLocalVar(rootIdent, env))) {
+                        String protoKey = resolveProtocolKey(qObjPath);
+                        if (protoKey != null) {
+                            yield new SimpleTypeExpr(protoKey, c.span());
                         }
+                    }
+                    if (fa.object() instanceof IdentExpr objId) {
                         EnumVariantMatch enumMatch = resolveEnumVariant(objId.name() + "." + fa.fieldName(), null);
                         if (enumMatch != null) {
                             yield inferEnumVariantCallType(enumMatch, c.args(), env, c.span());
@@ -571,7 +671,7 @@ public final class ProtocolChecker {
         InstanceState inst = env.instances.get(instanceId);
         if (inst == null || !mustResolveProtocols.contains(inst.protoName)) return;
         if (env.hasActiveHandle(instanceId, varName)) return;
-        ProtocolAutomaton aut = automata.get(inst.protoName);
+        ProtocolAutomaton aut = qualifiedAutomata.get(inst.protoName);
         if (aut != null && !aut.finalStates().contains(inst.state)) {
             diagnostics.add(Diagnostic.error(
                 "YAME-PROTO-002",
@@ -596,7 +696,7 @@ public final class ProtocolChecker {
     private void checkDiscardedToken(TokenResult tok, ProtoEnv env, SourceSpan span) {
         if (tok == null || !mustResolveProtocols.contains(tok.protoName)) return;
         String curState = env.stateOfInstance(tok.instanceId, tok.state);
-        ProtocolAutomaton aut = automata.get(tok.protoName);
+        ProtocolAutomaton aut = qualifiedAutomata.get(tok.protoName);
         if (aut == null || aut.finalStates().contains(curState)) return;
         if (env.hasActiveHandle(tok.instanceId, null)) {
             return;
@@ -644,7 +744,7 @@ public final class ProtocolChecker {
             if (outerInstances.contains(instanceId) || returnedInstanceIds.contains(instanceId)) continue;
             InstanceState inst = innerEnv.instances.get(instanceId);
             if (inst == null || !mustResolveProtocols.contains(inst.protoName)) continue;
-            ProtocolAutomaton aut = automata.get(inst.protoName);
+            ProtocolAutomaton aut = qualifiedAutomata.get(inst.protoName);
             if (aut != null && !aut.finalStates().contains(inst.state)) {
                 diagnostics.add(Diagnostic.error(
                     "YAME-PROTO-002",
@@ -896,13 +996,13 @@ public final class ProtocolChecker {
                 yield null;
             }
             case MatchExpr matchExpr -> {
+                Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 TypeExpr scrutineeType = typedProgram.resolveAlias(inferVarType(matchExpr.scrutinee(), env));
                 ValueTree<TokenResult> scrutineeVal = checkExpr(matchExpr.scrutinee(), env);
                 Expr rawScrutinee = unwrapParens(matchExpr.scrutinee());
                 String scrutineeVar = rawScrutinee instanceof IdentExpr id ? id.name() : null;
                 Set<Integer> scrutineeIds = instanceIdsOf(scrutineeVal);
                 Set<String> outerKeys = env.outerTokenKeys();
-                Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 ProtoEnv merged = null;
                 ValueTree<TokenResult> mergedVal = null;
                 ProtoEnv mergedValSource = null;
@@ -1017,17 +1117,92 @@ public final class ProtocolChecker {
                 yield null;
             }
             case ForExpr forExpr -> {
-                checkExpr(forExpr.iterable(), env);
+                ValueTree<TokenResult> iterVal = checkExpr(forExpr.iterable(), env);
                 Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 ProtoEnv bodyEnv = env.copy();
+                String loopVar = forExpr.varName();
+                TokenState savedOuterTok = bodyEnv.tokens.get(loopVar) != null ? bodyEnv.tokens.get(loopVar).copy() : null;
+                ValueTree<TokenResult> savedOuterComp = bodyEnv.compositeTokens.get(loopVar);
+                TypeExpr savedOuterType = bodyEnv.varTypes.get(loopVar);
+                TypeExpr iterType = inferVarType(forExpr.iterable(), env);
+                if (iterType == null) {
+                    iterType = typedProgram.typeOf(forExpr.iterable());
+                }
+                TypeExpr iterCarrier = typedProgram.normalizer().unwrapToCarrier(iterType);
+                ValueTree<TokenResult> trackedListElem =
+                    (iterVal != null && iterVal.asFieldMap() != null) ? iterVal.asFieldMap().get("$list") : null;
+                if (trackedListElem != null
+                    && trackedListElem.collectLeaves().stream().noneMatch(t -> t != null && mustResolveProtocols.contains(t.protoName))) {
+                    trackedListElem = null;
+                }
+                if (trackedListElem != null) {
+                    bodyEnv.unbind(loopVar);
+                    if (iterCarrier instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()) {
+                        TypeExpr elemType = typedProgram.resolveAlias(g.typeArgs().get(0));
+                        if (elemType != null) {
+                            bodyEnv.varTypes.put(loopVar, elemType);
+                        }
+                    }
+                    bindProtoValue(loopVar, trackedListElem, bodyEnv);
+                } else if (iterCarrier instanceof GenericTypeExpr g
+                    && (g.name().equals("List") || g.name().equals("Set") || g.name().equals("Iterable"))
+                    && !g.typeArgs().isEmpty()) {
+                    TypeExpr elemType = typedProgram.resolveAlias(g.typeArgs().get(0));
+                    bodyEnv.unbind(loopVar);
+                    if (elemType != null) {
+                        bodyEnv.varTypes.put(loopVar, elemType);
+                        ValueTree<TokenResult> elemVal = instantiateProtoValueFromType(elemType, bodyEnv, new LinkedHashSet<>());
+                        if (elemVal != null) {
+                            bindProtoValue(loopVar, elemVal, bodyEnv);
+                        }
+                    }
+                }
                 ValueTree<TokenResult> bodyVal = checkBlockWithResult(forExpr.body(), bodyEnv);
                 env.nextId = Math.max(env.nextId, bodyEnv.nextId);
                 if (!blockAlwaysReturns(forExpr.body())) {
-                    checkScopedLocalTokensOnExit(bodyEnv, outerInstances, Set.of(), forExpr.body().span(), "loop iteration exit");
-                    if (bodyVal != null) {
+                    Set<Integer> exemptIds = forExpr.hasYield() ? instanceIdsOf(bodyVal) : Set.of();
+                    checkScopedLocalTokensOnExit(bodyEnv, outerInstances, exemptIds, forExpr.body().span(), "loop iteration exit");
+                    if (!forExpr.hasYield() && bodyVal != null) {
                         checkDiscardedValue(bodyVal, bodyEnv, forExpr.body().span());
                     }
+                    // Restore outer shadowed binding for loopVar before merging back to outer env
+                    bodyEnv.unbind(loopVar);
+                    if (savedOuterTok != null) {
+                        bodyEnv.tokens.put(loopVar, savedOuterTok);
+                    } else if (savedOuterComp != null) {
+                        bodyEnv.compositeTokens.put(loopVar, savedOuterComp);
+                    }
+                    if (savedOuterType != null) {
+                        bodyEnv.varTypes.put(loopVar, savedOuterType);
+                    } else {
+                        bodyEnv.varTypes.remove(loopVar);
+                    }
+                    if (trackedListElem != null) {
+                        Expr rawIter = unwrapParens(forExpr.iterable());
+                        String iterVar = rawIter instanceof IdentExpr id ? id.name() : null;
+                        for (TokenResult tok : trackedListElem.collectLeaves()) {
+                            if (env.hasActiveHandle(tok.instanceId, iterVar)) {
+                                continue;
+                            }
+                            InstanceState after = bodyEnv.instances.get(tok.instanceId);
+                            if (after != null) {
+                                ProtocolAutomaton aut = qualifiedAutomata.get(after.protoName);
+                                if (aut != null && aut.finalStates().contains(after.state)) {
+                                    env.instances.put(tok.instanceId, after.copy());
+                                }
+                            }
+                        }
+                    }
                     env.mergeFrom(env.copy(), bodyEnv, diagnostics, forExpr.span());
+                    if (forExpr.hasYield() && bodyVal != null) {
+                        for (Integer id : exemptIds) {
+                            if (bodyEnv.instances.containsKey(id) && !env.instances.containsKey(id)) {
+                                env.instances.put(id, bodyEnv.instances.get(id).copy());
+                            }
+                        }
+                        ValueTree<TokenResult> refreshed = refreshProtoValue(bodyVal, env, bodyEnv);
+                        yield refreshed != null ? ValueTree.ofFields(Map.of("$list", refreshed)) : null;
+                    }
                 }
                 yield null;
             }
@@ -1063,25 +1238,68 @@ public final class ProtocolChecker {
                 Set<String> outerKeys = env.outerTokenKeys();
                 Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 ProtoEnv forkEnv = env.copy();
+                Set<Integer> excluded = new LinkedHashSet<>(env.outerExcludedOnReturn);
+                excluded.addAll(outerInstances);
+                forkEnv.outerExcludedOnReturn = excluded;
+                List<ForkReturn> forkReturns = new ArrayList<>();
+                forkEnv.forkReturns = forkReturns;
                 ValueTree<TokenResult> val = checkBlockWithResult(f.body(), forkEnv);
-                if (!blockAlwaysReturns(f.body())) {
-                    checkScopedLocalTokensOnExit(forkEnv, outerInstances, Set.of(), f.span(), "fork exit");
-                    if (val != null) {
-                        checkDiscardedValue(val, forkEnv, f.span());
+                boolean alwaysRet = blockAlwaysReturns(f.body());
+                ValueTree<TokenResult> taskResultVal = alwaysRet ? null : val;
+                ProtoEnv taskResultSource = forkEnv;
+                Set<Integer> retIds = new LinkedHashSet<>(instanceIdsOf(taskResultVal));
+                ProtoEnv mergedExitEnv = alwaysRet ? null : forkEnv.copy();
+                for (ForkReturn fr : forkReturns) {
+                    if (fr.value() != null) {
+                        Set<Integer> frIds = instanceIdsOf(fr.value());
+                        retIds.addAll(frIds);
+                        for (Integer id : frIds) {
+                            if (fr.env().instances.containsKey(id) && !forkEnv.instances.containsKey(id)) {
+                                forkEnv.instances.put(id, fr.env().instances.get(id).copy());
+                            }
+                        }
+                        if (taskResultVal == null) {
+                            taskResultVal = fr.value();
+                            taskResultSource = fr.env();
+                        } else {
+                            taskResultVal = mergeProtoValues(taskResultVal, fr.value(), forkEnv, taskResultSource, fr.env(), f.span());
+                            taskResultSource = forkEnv;
+                        }
                     }
-                    copyOuterStatesFrom(env, forkEnv, outerKeys, outerInstances, Set.of());
-                } else {
-                    env.nextId = Math.max(env.nextId, forkEnv.nextId);
+                    if (mergedExitEnv == null) {
+                        mergedExitEnv = fr.env().copy();
+                    } else {
+                        mergedExitEnv.mergeFrom(mergedExitEnv.copy(), fr.env(), diagnostics, f.span());
+                    }
                 }
-                yield null;
+                if (!alwaysRet) {
+                    checkScopedLocalTokensOnExit(forkEnv, outerInstances, retIds, f.span(), "fork exit");
+                }
+                ProtoEnv finalForkEnv = mergedExitEnv != null ? mergedExitEnv : forkEnv;
+                for (Integer id : retIds) {
+                    if (!finalForkEnv.instances.containsKey(id) && forkEnv.instances.containsKey(id)) {
+                        finalForkEnv.instances.put(id, forkEnv.instances.get(id).copy());
+                    }
+                }
+                finalForkEnv.nextId = Math.max(finalForkEnv.nextId, forkEnv.nextId);
+                copyOuterStatesFrom(env, finalForkEnv, outerKeys, outerInstances, retIds);
+                ValueTree<TokenResult> refreshed = refreshProtoValue(taskResultVal, env, taskResultSource);
+                yield refreshed != null ? ValueTree.ofFields(Map.of("$task", refreshed)) : null;
             }
             case LambdaExpr l -> {
-                ProtoEnv lambdaEnv = new ProtoEnv();
-                lambdaEnv.nextId = env.nextId;
+                Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
+                ProtoEnv lambdaEnv = env.copy();
+                Set<Integer> excluded = new LinkedHashSet<>(env.outerExcludedOnReturn);
+                excluded.addAll(outerInstances);
+                lambdaEnv.outerExcludedOnReturn = excluded;
+                lambdaEnv.forkReturns = null;
                 for (var param : l.params()) {
+                    lambdaEnv.unbind(param.name());
                     TypeExpr resolved = typedProgram.resolveAlias(param.type());
                     if (resolved != null) {
                         lambdaEnv.varTypes.put(param.name(), resolved);
+                    } else {
+                        lambdaEnv.varTypes.remove(param.name());
                     }
                     ValueTree<TokenResult> paramVal = instantiateProtoValueFromType(param.type(), lambdaEnv, new LinkedHashSet<>());
                     if (paramVal != null) {
@@ -1090,8 +1308,21 @@ public final class ProtocolChecker {
                 }
                 if (l.body() != null) {
                     ValueTree<TokenResult> val = checkBlockWithResult(l.body(), lambdaEnv);
+                    for (Integer outerId : outerInstances) {
+                        InstanceState before = env.instances.get(outerId);
+                        InstanceState after = lambdaEnv.instances.get(outerId);
+                        if (before != null && after != null
+                            && (after.generation != before.generation || !Objects.equals(after.state, before.state))) {
+                            diagnostics.add(Diagnostic.error(
+                                "YAME-PROTO-004",
+                                "Cannot consume or transition captured outer protocol token (instance #" + outerId
+                                    + ") inside a lambda",
+                                l.span()
+                            ));
+                        }
+                    }
                     if (!blockAlwaysReturns(l.body())) {
-                        checkMustResolveOnExit(lambdaEnv, instanceIdsOf(val), l.body().span(), "lambda exit");
+                        checkScopedLocalTokensOnExit(lambdaEnv, outerInstances, instanceIdsOf(val), l.body().span(), "lambda exit");
                     }
                 }
                 env.nextId = Math.max(env.nextId, lambdaEnv.nextId);
@@ -1556,33 +1787,208 @@ public final class ProtocolChecker {
         }
     }
 
-    private String resolveProtocolName(String name) {
-        if (automata.containsKey(name)) return name;
-        if (typedProgram.typeAliases().containsKey(name)) {
-            TypeExpr resolved = typedProgram.normalizer().unwrapToCarrier(new SimpleTypeExpr(name, null));
-            if (resolved instanceof SimpleTypeExpr s && automata.containsKey(s.name())) {
-                return s.name();
+    private String extractQualifiedPath(Expr expr) {
+        if (expr == null) return null;
+        Expr unwrapped = unwrapParens(expr);
+        if (unwrapped instanceof IdentExpr id) {
+            return id.name();
+        }
+        if (unwrapped instanceof FieldAccessExpr fa) {
+            String prefix = extractQualifiedPath(fa.object());
+            return prefix != null ? prefix + "." + fa.fieldName() : null;
+        }
+        return null;
+    }
+
+    private String rootIdentName(Expr expr) {
+        Expr cur = unwrapParens(expr);
+        while (cur instanceof FieldAccessExpr fa) {
+            cur = unwrapParens(fa.object());
+        }
+        return cur instanceof IdentExpr id ? id.name() : null;
+    }
+
+    private static boolean isLocalVar(String name, ProtoEnv env) {
+        return name != null
+            && (env.tokens.containsKey(name)
+                || env.compositeTokens.containsKey(name)
+                || env.varTypes.containsKey(name));
+    }
+
+    private static boolean isFactoryMethod(String method) {
+        return method.equals("start") || method.equals("init") || method.equals("open") || method.equals("new");
+    }
+
+    private String resolveProtocolKey(String name) {
+        return resolveProtocolKeyInUnit(name, currentUnit, new HashSet<>());
+    }
+
+    private String resolveProtocolKeyInUnit(String name, CompilationUnit unit) {
+        return resolveProtocolKeyInUnit(name, unit, new HashSet<>());
+    }
+
+    private String resolveProtocolKeyInUnit(String name, CompilationUnit unit, Set<String> visited) {
+        if (name == null || name.isBlank() || !visited.add(name)) {
+            return null;
+        }
+        if (qualifiedAutomata.containsKey(name)) {
+            return name;
+        }
+        ProtocolDecl qDecl = typedProgram.qualifiedProtocolDecls().get(name);
+        if (qDecl != null) {
+            String key = protocolKeyOf(qDecl);
+            if (qualifiedAutomata.containsKey(key)) {
+                return key;
             }
-            if (resolved instanceof GenericTypeExpr g && automata.containsKey(g.name())) {
-                return g.name();
+        }
+        if (unit != null && !name.contains(".")) {
+            String mod = unit.modulePath() != null ? unit.modulePath() : "";
+            String localKey = qualify(mod, name);
+            if (qualifiedAutomata.containsKey(localKey)) {
+                return localKey;
+            }
+            for (TopLevelDecl decl : unit.declarations()) {
+                if ((decl instanceof RecordDecl r && r.name().equals(name))
+                    || (decl instanceof DataDecl d && d.name().equals(name))
+                    || (decl instanceof EnumDecl e && e.name().equals(name))) {
+                    return null;
+                }
+            }
+            for (ImportDecl imp : unit.imports()) {
+                if (imp.isWildcard() || imp.names().contains(name)) {
+                    String impKey = qualify(imp.modulePath(), name);
+                    if (qualifiedAutomata.containsKey(impKey)) {
+                        return impKey;
+                    }
+                    TypeAliasDecl impAlias = typedProgram.qualifiedTypeAliases().get(impKey);
+                    if (impAlias != null) {
+                        String fromAlias = resolveProtocolKeyFromTypeInUnit(
+                            impAlias.targetType(), unitForModule(imp.modulePath()), visited);
+                        if (fromAlias != null) {
+                            return fromAlias;
+                        }
+                    }
+                    if (typedProgram.qualifiedRecordDecls().containsKey(impKey)
+                        || typedProgram.qualifiedDataDecls().containsKey(impKey)
+                        || typedProgram.qualifiedEnumDecls().containsKey(impKey)) {
+                        return null;
+                    }
+                }
+            }
+            TypeAliasDecl localAlias = typedProgram.qualifiedTypeAliases().get(localKey);
+            if (localAlias != null) {
+                String fromAlias = resolveProtocolKeyFromTypeInUnit(localAlias.targetType(), unit, visited);
+                if (fromAlias != null) {
+                    return fromAlias;
+                }
+            }
+        }
+        TypeAliasDecl qAlias = typedProgram.qualifiedTypeAliases().get(name);
+        if (qAlias != null) {
+            String aliasMod = typedProgram.moduleOf(qAlias);
+            String fromAlias = resolveProtocolKeyFromTypeInUnit(qAlias.targetType(), unitForModule(aliasMod), visited);
+            if (fromAlias != null) {
+                return fromAlias;
+            }
+        }
+        if (typedProgram.typeAliases().containsKey(name)) {
+            TypeAliasDecl alias = typedProgram.typeAliases().get(name);
+            String aliasMod = typedProgram.moduleOf(alias);
+            String fromAlias = resolveProtocolKeyFromTypeInUnit(
+                alias.targetType(), aliasMod != null ? unitForModule(aliasMod) : unit, visited);
+            if (fromAlias != null) {
+                return fromAlias;
+            }
+        }
+        if (name.contains(".")) {
+            return null;
+        }
+        ProtocolDecl fallback = protocolDecls.get(name);
+        if (fallback != null) {
+            String key = protocolKeyOf(fallback);
+            if (qualifiedAutomata.containsKey(key)) {
+                return key;
             }
         }
         return null;
+    }
+
+    private String resolveProtocolKeyFromTypeInUnit(TypeExpr type, CompilationUnit unit, Set<String> visited) {
+        if (type == null) return null;
+        TopLevelDecl rawTarget = typedProgram.resolveTypeTarget(type);
+        if (rawTarget instanceof ProtocolDecl tp) {
+            String key = protocolKeyOf(tp);
+            if (qualifiedAutomata.containsKey(key)) {
+                return key;
+            }
+            return null;
+        }
+        if (rawTarget != null && !(rawTarget instanceof TypeAliasDecl)) {
+            return null;
+        }
+        TypeExpr carrier = typedProgram.normalizer().unwrapToCarrier(type);
+        if (carrier == null) return null;
+        TopLevelDecl target = typedProgram.resolveTypeTarget(carrier);
+        if (target instanceof ProtocolDecl tp) {
+            String key = protocolKeyOf(tp);
+            if (qualifiedAutomata.containsKey(key)) {
+                return key;
+            }
+            return null;
+        }
+        if (target != null) {
+            return null;
+        }
+        if (carrier instanceof SimpleTypeExpr s) {
+            return resolveProtocolKeyInUnit(s.name(), unit, visited);
+        }
+        if (carrier instanceof GenericTypeExpr g) {
+            return resolveProtocolKeyInUnit(g.name(), unit, visited);
+        }
+        return null;
+    }
+
+    private ProtocolAutomaton.Transition findTransition(String protoKey, String fromState, String action) {
+        ProtocolAutomaton curAut = qualifiedAutomata.get(protoKey);
+        if (curAut == null) {
+            return null;
+        }
+        for (var t : curAut.transitions()) {
+            if (t.from().equals(fromState) && t.action().equals(action)) {
+                return t;
+            }
+        }
+        return null;
+    }
+
+    private boolean hasUserTransition(String protoKey, String action) {
+        ProtocolAutomaton curAut = qualifiedAutomata.get(protoKey);
+        if (curAut == null) {
+            return false;
+        }
+        for (var t : curAut.transitions()) {
+            if (t.action().equals(action)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private ValueTree<TokenResult> checkCall(CallExpr call, ProtoEnv env) {
         Expr rawCallee = unwrapParens(call.callee());
         if (rawCallee instanceof FieldAccessExpr fa) {
             String method = fa.fieldName();
-            if (fa.object() instanceof IdentExpr objId) {
-                String protoName = resolveProtocolName(objId.name());
-                if (protoName != null) {
-                    ProtocolAutomaton aut = automata.get(protoName);
-                    if (method.equals("start") || method.equals("init") || method.equals("open") || method.equals("new")) {
+            String qObjPath = extractQualifiedPath(fa.object());
+            String rootIdent = rootIdentName(fa.object());
+            if (qObjPath != null && (rootIdent == null || !isLocalVar(rootIdent, env))) {
+                String protoKey = resolveProtocolKey(qObjPath);
+                if (protoKey != null) {
+                    ProtocolAutomaton aut = qualifiedAutomata.get(protoKey);
+                    if (isFactoryMethod(method) && (call.args().isEmpty() || !hasUserTransition(protoKey, method))) {
                         for (var arg : call.args()) checkExpr(arg, env);
                         int id = nextInstanceId(env);
-                        env.registerInstance(id, protoName, aut.initialState());
-                        return ValueTree.ofLeaf(new TokenResult(protoName, aut.initialState(), id, 0));
+                        env.registerInstance(id, protoKey, aut.initialState());
+                        return ValueTree.ofLeaf(new TokenResult(protoKey, aut.initialState(), id, 0));
                     }
                     // Transition with first arg as token
                     if (!call.args().isEmpty()) {
@@ -1601,7 +2007,7 @@ public final class ProtocolChecker {
                             }
                             TokenResult currentTok = new TokenResult(
                                 tok.protoName, env.stateOfInstance(tok.instanceId, tok.state), tok.instanceId, tok.generation);
-                            TokenResult next = applyTransition(aut, protoName, currentTok, method, call.span());
+                            TokenResult next = applyTransition(aut, protoKey, currentTok, method, call.span());
                             if (next != null) {
                                 int newGen = env.transitionInstance(next.instanceId, next.state);
                                 return ValueTree.ofLeaf(new TokenResult(next.protoName, next.state, next.instanceId, newGen));
@@ -1610,21 +2016,20 @@ public final class ProtocolChecker {
                         return null;
                     }
                 }
-                if (!env.tokens.containsKey(objId.name())
-                    && !env.compositeTokens.containsKey(objId.name())
-                    && !env.varTypes.containsKey(objId.name())) {
-                    EnumVariantMatch enumMatch = resolveEnumVariant(objId.name() + "." + method, null);
-                    if (enumMatch != null) {
-                        List<ValueTree<TokenResult>> argVals = new ArrayList<>(call.args().size());
-                        for (var arg : call.args()) argVals.add(checkExpr(arg, env));
-                        return buildEnumVariantValueTree(enumMatch.variant(), argVals, env, call.span());
-                    }
-                    if ((objId.name().equals("Option") && method.equals("Some"))
-                        || (objId.name().equals("Result") && (method.equals("Ok") || method.equals("Err")))) {
-                        List<ValueTree<TokenResult>> argVals = new ArrayList<>(call.args().size());
-                        for (var arg : call.args()) argVals.add(checkExpr(arg, env));
-                        return ValueTree.ofTuple(argVals);
-                    }
+            }
+            if (fa.object() instanceof IdentExpr objId
+                && !isLocalVar(objId.name(), env)) {
+                EnumVariantMatch enumMatch = resolveEnumVariant(objId.name() + "." + method, null);
+                if (enumMatch != null) {
+                    List<ValueTree<TokenResult>> argVals = new ArrayList<>(call.args().size());
+                    for (var arg : call.args()) argVals.add(checkExpr(arg, env));
+                    return buildEnumVariantValueTree(enumMatch.variant(), argVals, env, call.span());
+                }
+                if ((objId.name().equals("Option") && method.equals("Some"))
+                    || (objId.name().equals("Result") && (method.equals("Ok") || method.equals("Err")))) {
+                    List<ValueTree<TokenResult>> argVals = new ArrayList<>(call.args().size());
+                    for (var arg : call.args()) argVals.add(checkExpr(arg, env));
+                    return ValueTree.ofTuple(argVals);
                 }
             }
             // Instance method call: token.action(...) or (token).action(...)
@@ -1641,7 +2046,7 @@ public final class ProtocolChecker {
                         for (var arg : call.args()) checkExpr(arg, env);
                         return null;
                     }
-                    ProtocolAutomaton aut = automata.get(st.protoName);
+                    ProtocolAutomaton aut = qualifiedAutomata.get(st.protoName);
                     for (var arg : call.args()) checkExpr(arg, env);
                     if (env.isConsumed(st)) {
                         diagnostics.add(Diagnostic.error(
@@ -1649,6 +2054,10 @@ public final class ProtocolChecker {
                             "Transition '" + method + "' on consumed protocol token '" + objId.name() + "'",
                             call.span()
                         ));
+                        return null;
+                    }
+                    if (method.equals("state") && call.args().isEmpty() && !hasUserTransition(st.protoName, "state")) {
+                        // Read-only non-consuming state inspection on live bound token
                         return null;
                     }
                     TokenResult next = applyTransition(aut, st.protoName,
@@ -1666,7 +2075,14 @@ public final class ProtocolChecker {
             TokenResult recvTok = recvVal != null ? recvVal.asLeaf() : null;
             List<ValueTree<TokenResult>> argVals = new ArrayList<>(call.args().size());
             for (var arg : call.args()) argVals.add(checkExpr(arg, env));
-            if (recvTok != null && automata.containsKey(recvTok.protoName)) {
+            if (method.equals("join") && call.args().isEmpty()
+                && recvVal != null && recvVal.asFieldMap() != null && recvVal.asFieldMap().containsKey("$task")) {
+                if (unwrappedObj instanceof IdentExpr taskObjId) {
+                    env.unbind(taskObjId.name());
+                }
+                return ValueTree.ofTuple(List.of(recvVal.asFieldMap().get("$task")));
+            }
+            if (recvTok != null && qualifiedAutomata.containsKey(recvTok.protoName)) {
                 if (env.isStaleResult(recvTok)) {
                     diagnostics.add(Diagnostic.error(
                         "YAME-PROTO-004",
@@ -1675,7 +2091,12 @@ public final class ProtocolChecker {
                     ));
                     return null;
                 }
-                ProtocolAutomaton aut = automata.get(recvTok.protoName);
+                if (method.equals("state") && call.args().isEmpty() && !hasUserTransition(recvTok.protoName, "state")) {
+                    // Check for discarded anonymous @must_resolve receiver (e.g., OrderFlow.start().state())
+                    checkDiscardedValue(recvVal, env, call.span());
+                    return null;
+                }
+                ProtocolAutomaton aut = qualifiedAutomata.get(recvTok.protoName);
                 TokenResult next = applyTransition(aut, recvTok.protoName,
                     new TokenResult(recvTok.protoName, env.stateOfInstance(recvTok.instanceId, recvTok.state),
                         recvTok.instanceId, recvTok.generation),
@@ -1779,45 +2200,54 @@ public final class ProtocolChecker {
         ProtoEnv env,
         SourceSpan span
     ) {
-        Set<String> fnTypeParams = inferFnTypeParams(fn);
-        Map<String, ValueTree<TokenResult>> typeParamArgVals = new LinkedHashMap<>();
-        for (int i = 0; i < Math.min(argVals.size(), fn.params().size()); i++) {
-            Param p = fn.params().get(i);
-            ValueTree<TokenResult> av = argVals.get(i);
-            if (av == null) continue;
-            if (p.isConsume() || typeContainsProtocol(p.type(), new LinkedHashSet<>())) {
-                if (hasAnyStaleToken(av, env)) {
-                    diagnostics.add(Diagnostic.error(
-                        "YAME-PROTO-004",
-                        "Cannot pass consumed protocol token to '" + label + "'",
-                        span
-                    ));
-                } else {
-                    consumeProtoValue(av, env);
-                }
-            } else if (!fnTypeParams.isEmpty()) {
-                bindTypeParamArgs(p.type(), av, fnTypeParams, typeParamArgVals, env, span);
-            } else {
-                checkDiscardedValue(av, env, span);
-            }
+        CompilationUnit prevUnit = currentUnit;
+        CompilationUnit fnUnit = unitForModule(typedProgram.moduleOf(fn));
+        if (fnUnit != null) {
+            currentUnit = fnUnit;
         }
-        if (!typeParamArgVals.isEmpty()) {
-            ValueTree<TokenResult> retVal = instantiateProtoValueFromTypeWithTypeParams(
-                fn.returnType(), typeParamArgVals, env, new LinkedHashSet<>());
-            Set<Integer> returnedIds = instanceIdsOf(retVal);
-            for (ValueTree<TokenResult> tpVal : typeParamArgVals.values()) {
-                if (tpVal == null) continue;
-                List<TokenResult> toks = tpVal.collectLeaves();
-                Set<Integer> checked = new HashSet<>();
-                for (TokenResult tok : toks) {
-                    if (tok != null && checked.add(tok.instanceId) && !returnedIds.contains(tok.instanceId)) {
-                        checkDiscardedToken(tok, env, span);
+        try {
+            Set<String> fnTypeParams = inferFnTypeParams(fn);
+            Map<String, ValueTree<TokenResult>> typeParamArgVals = new LinkedHashMap<>();
+            for (int i = 0; i < Math.min(argVals.size(), fn.params().size()); i++) {
+                Param p = fn.params().get(i);
+                ValueTree<TokenResult> av = argVals.get(i);
+                if (av == null) continue;
+                if (p.isConsume() || typeContainsProtocol(p.type(), new LinkedHashSet<>())) {
+                    if (hasAnyStaleToken(av, env)) {
+                        diagnostics.add(Diagnostic.error(
+                            "YAME-PROTO-004",
+                            "Cannot pass consumed protocol token to '" + label + "'",
+                            span
+                        ));
+                    } else {
+                        consumeProtoValue(av, env);
+                    }
+                } else if (!fnTypeParams.isEmpty()) {
+                    bindTypeParamArgs(p.type(), av, fnTypeParams, typeParamArgVals, env, span);
+                } else {
+                    checkDiscardedValue(av, env, span);
+                }
+            }
+            if (!typeParamArgVals.isEmpty()) {
+                ValueTree<TokenResult> retVal = instantiateProtoValueFromTypeWithTypeParams(
+                    fn.returnType(), typeParamArgVals, env, new LinkedHashSet<>());
+                Set<Integer> returnedIds = instanceIdsOf(retVal);
+                for (ValueTree<TokenResult> tpVal : typeParamArgVals.values()) {
+                    if (tpVal == null) continue;
+                    List<TokenResult> toks = tpVal.collectLeaves();
+                    Set<Integer> checked = new HashSet<>();
+                    for (TokenResult tok : toks) {
+                        if (tok != null && checked.add(tok.instanceId) && !returnedIds.contains(tok.instanceId)) {
+                            checkDiscardedToken(tok, env, span);
+                        }
                     }
                 }
+                return retVal;
             }
-            return retVal;
+            return instantiateProtoValueFromType(fn.returnType(), env, new LinkedHashSet<>());
+        } finally {
+            currentUnit = prevUnit;
         }
-        return instantiateProtoValueFromType(fn.returnType(), env, new LinkedHashSet<>());
     }
 
     private static ValueTree<TokenResult> buildRecordValueTree(RecordDecl rec, List<ValueTree<TokenResult>> argVals) {
@@ -1863,7 +2293,7 @@ public final class ProtocolChecker {
                     && !n.equals("Byte") && !n.equals("Float") && !n.equals("Double")
                     && !n.equals("String") && !n.equals("Char") && !n.equals("Unit")
                     && !n.equals("_")
-                    && !automata.containsKey(n)
+                    && resolveProtocolKey(n) == null
                     && !recordDecls.containsKey(n)
                     && !dataDecls.containsKey(n)
                     && !typedProgram.enumDecls().containsKey(n)
@@ -1957,10 +2387,9 @@ public final class ProtocolChecker {
             ));
             return null;
         }
-        for (var t : aut.transitions()) {
-            if (t.from().equals(tok.state) && t.action().equals(action)) {
-                return new TokenResult(protoName, t.to(), tok.instanceId, tok.generation);
-            }
+        ProtocolAutomaton.Transition matched = findTransition(protoName, tok.state, action);
+        if (matched != null) {
+            return new TokenResult(protoName, matched.to(), tok.instanceId, tok.generation);
         }
         diagnostics.add(Diagnostic.error(
             "YAME-PROTO-004",
@@ -1974,10 +2403,10 @@ public final class ProtocolChecker {
         Map<Integer, String> activeHeld = env.collectActiveHeldInstances();
         for (var entry : activeHeld.entrySet()) {
             int instanceId = entry.getKey();
-            if (returnedInstanceIds.contains(instanceId)) continue;
+            if (returnedInstanceIds.contains(instanceId) || env.outerExcludedOnReturn.contains(instanceId)) continue;
             InstanceState inst = env.instances.get(instanceId);
             if (inst == null || !mustResolveProtocols.contains(inst.protoName)) continue;
-            ProtocolAutomaton aut = automata.get(inst.protoName);
+            ProtocolAutomaton aut = qualifiedAutomata.get(inst.protoName);
             if (aut != null && !aut.finalStates().contains(inst.state)) {
                 diagnostics.add(Diagnostic.error(
                     "YAME-PROTO-002",
@@ -2013,19 +2442,30 @@ public final class ProtocolChecker {
                     yield typeParamArgVals.get(s.name());
                 }
                 TopLevelDecl target = typedProgram.resolveTypeTarget(s);
-                if (target instanceof ProtocolDecl tp && automata.containsKey(tp.name())) {
-                    String state = automata.get(tp.name()).initialState();
-                    int id = nextInstanceId(env);
-                    env.registerInstance(id, tp.name(), state);
-                    yield ValueTree.ofLeaf(new TokenResult(tp.name(), state, id, 0));
+                if (target instanceof ProtocolDecl tp) {
+                    String protoKey = protocolKeyOf(tp);
+                    ProtocolAutomaton aut = qualifiedAutomata.get(protoKey);
+                    if (aut != null) {
+                        String state = aut.initialState();
+                        int id = nextInstanceId(env);
+                        env.registerInstance(id, protoKey, state);
+                        yield ValueTree.ofLeaf(new TokenResult(protoKey, state, id, 0));
+                    }
+                    yield null;
                 }
-                if (automata.containsKey(s.name())) {
-                    String state = automata.get(s.name()).initialState();
-                    int id = nextInstanceId(env);
-                    env.registerInstance(id, s.name(), state);
-                    yield ValueTree.ofLeaf(new TokenResult(s.name(), state, id, 0));
+                if (target == null) {
+                    String protoKey = resolveProtocolKey(s.name());
+                    if (protoKey != null) {
+                        ProtocolAutomaton aut = qualifiedAutomata.get(protoKey);
+                        if (aut != null) {
+                            String state = aut.initialState();
+                            int id = nextInstanceId(env);
+                            env.registerInstance(id, protoKey, state);
+                            yield ValueTree.ofLeaf(new TokenResult(protoKey, state, id, 0));
+                        }
+                    }
                 }
-                RecordDecl rec = target instanceof RecordDecl tr ? tr : recordDecls.get(s.name());
+                RecordDecl rec = target instanceof RecordDecl tr ? tr : (target == null ? recordDecls.get(s.name()) : null);
                 if (rec != null && visitingTypes.add(s.name())) {
                     Map<String, ValueTree<TokenResult>> fields = new LinkedHashMap<>();
                     for (var p : rec.params()) {
@@ -2036,7 +2476,7 @@ public final class ProtocolChecker {
                     visitingTypes.remove(s.name());
                     yield ValueTree.ofFields(fields);
                 }
-                DataDecl data = target instanceof DataDecl td ? td : dataDecls.get(s.name());
+                DataDecl data = target instanceof DataDecl td ? td : (target == null ? dataDecls.get(s.name()) : null);
                 if (data != null && visitingTypes.add(s.name())) {
                     Map<String, ValueTree<TokenResult>> fields = new LinkedHashMap<>();
                     for (var f : data.fields()) {
@@ -2047,7 +2487,7 @@ public final class ProtocolChecker {
                     visitingTypes.remove(s.name());
                     yield ValueTree.ofFields(fields);
                 }
-                EnumDecl ed = target instanceof EnumDecl te ? te : typedProgram.enumDecls().get(s.name());
+                EnumDecl ed = target instanceof EnumDecl te ? te : (target == null ? typedProgram.enumDecls().get(s.name()) : null);
                 if (ed != null && visitingTypes.add(s.name())) {
                     Map<String, ValueTree<TokenResult>> fields = new LinkedHashMap<>();
                     for (Variant v : ed.variants()) {
@@ -2064,19 +2504,30 @@ public final class ProtocolChecker {
             }
             case GenericTypeExpr g -> {
                 TopLevelDecl target = typedProgram.resolveTypeTarget(g);
-                if (target instanceof ProtocolDecl tp && automata.containsKey(tp.name())) {
-                    String state = initialStateOf(g, automata.get(tp.name()));
-                    int id = nextInstanceId(env);
-                    env.registerInstance(id, tp.name(), state);
-                    yield ValueTree.ofLeaf(new TokenResult(tp.name(), state, id, 0));
+                if (target instanceof ProtocolDecl tp) {
+                    String protoKey = protocolKeyOf(tp);
+                    ProtocolAutomaton aut = qualifiedAutomata.get(protoKey);
+                    if (aut != null) {
+                        String state = initialStateOf(g, aut);
+                        int id = nextInstanceId(env);
+                        env.registerInstance(id, protoKey, state);
+                        yield ValueTree.ofLeaf(new TokenResult(protoKey, state, id, 0));
+                    }
+                    yield null;
                 }
-                if (automata.containsKey(g.name())) {
-                    String state = initialStateOf(g, automata.get(g.name()));
-                    int id = nextInstanceId(env);
-                    env.registerInstance(id, g.name(), state);
-                    yield ValueTree.ofLeaf(new TokenResult(g.name(), state, id, 0));
+                if (target == null) {
+                    String protoKey = resolveProtocolKey(g.name());
+                    if (protoKey != null) {
+                        ProtocolAutomaton aut = qualifiedAutomata.get(protoKey);
+                        if (aut != null) {
+                            String state = initialStateOf(g, aut);
+                            int id = nextInstanceId(env);
+                            env.registerInstance(id, protoKey, state);
+                            yield ValueTree.ofLeaf(new TokenResult(protoKey, state, id, 0));
+                        }
+                    }
                 }
-                EnumDecl ed = target instanceof EnumDecl te ? te : typedProgram.enumDecls().get(g.name());
+                EnumDecl ed = target instanceof EnumDecl te ? te : (target == null ? typedProgram.enumDecls().get(g.name()) : null);
                 if (ed != null && visitingTypes.add(g.name())) {
                     Map<String, TypeExpr> subst = new LinkedHashMap<>();
                     for (int i = 0; i < Math.min(ed.typeParams().size(), g.typeArgs().size()); i++) {
@@ -2093,6 +2544,18 @@ public final class ProtocolChecker {
                     }
                     visitingTypes.remove(g.name());
                     yield ValueTree.ofFields(fields);
+                }
+                if (target == null
+                    && (g.name().equals("List") || g.name().equals("Set") || g.name().equals("Iterable"))
+                    && !g.typeArgs().isEmpty()) {
+                    ValueTree<TokenResult> elemVal = instantiateProtoValueFromTypeWithTypeParams(
+                        g.typeArgs().get(0), typeParamArgVals, env, visitingTypes);
+                    yield elemVal != null ? ValueTree.ofFields(Map.of("$list", elemVal)) : null;
+                }
+                if (target == null && g.name().equals("Task") && !g.typeArgs().isEmpty()) {
+                    ValueTree<TokenResult> innerVal = instantiateProtoValueFromTypeWithTypeParams(
+                        g.typeArgs().get(0), typeParamArgVals, env, visitingTypes);
+                    yield innerVal != null ? ValueTree.ofFields(Map.of("$task", innerVal)) : null;
                 }
                 yield null;
             }
@@ -2116,23 +2579,23 @@ public final class ProtocolChecker {
             case RangeTypeExpr r -> typeContainsProtocol(r.baseType(), visitingTypes);
             case SimpleTypeExpr s -> {
                 TopLevelDecl target = typedProgram.resolveTypeTarget(s);
-                if (target instanceof ProtocolDecl tp && automata.containsKey(tp.name())) yield true;
-                if (automata.containsKey(s.name())) yield true;
-                RecordDecl rec = target instanceof RecordDecl tr ? tr : recordDecls.get(s.name());
+                if (target instanceof ProtocolDecl tp) yield qualifiedAutomata.containsKey(protocolKeyOf(tp));
+                if (target == null && resolveProtocolKey(s.name()) != null) yield true;
+                RecordDecl rec = target instanceof RecordDecl tr ? tr : (target == null ? recordDecls.get(s.name()) : null);
                 if (rec != null && visitingTypes.add(s.name())) {
                     boolean found = rec.params().stream()
                         .anyMatch(p -> typeContainsProtocol(p.type(), visitingTypes));
                     visitingTypes.remove(s.name());
                     yield found;
                 }
-                DataDecl data = target instanceof DataDecl td ? td : dataDecls.get(s.name());
+                DataDecl data = target instanceof DataDecl td ? td : (target == null ? dataDecls.get(s.name()) : null);
                 if (data != null && visitingTypes.add(s.name())) {
                     boolean found = data.fields().stream()
                         .anyMatch(f -> typeContainsProtocol(f.type(), visitingTypes));
                     visitingTypes.remove(s.name());
                     yield found;
                 }
-                EnumDecl ed = target instanceof EnumDecl te ? te : typedProgram.enumDecls().get(s.name());
+                EnumDecl ed = target instanceof EnumDecl te ? te : (target == null ? typedProgram.enumDecls().get(s.name()) : null);
                 if (ed != null && visitingTypes.add(s.name())) {
                     boolean found = ed.variants().stream()
                         .anyMatch(v -> v.fields().stream().anyMatch(f -> typeContainsProtocol(f.type(), visitingTypes)));
@@ -2142,8 +2605,10 @@ public final class ProtocolChecker {
                 yield false;
             }
             case GenericTypeExpr g -> {
-                if (automata.containsKey(g.name())) yield true;
-                EnumDecl ed = typedProgram.enumDecls().get(g.name());
+                TopLevelDecl target = typedProgram.resolveTypeTarget(g);
+                if (target instanceof ProtocolDecl tp) yield qualifiedAutomata.containsKey(protocolKeyOf(tp));
+                if (target == null && resolveProtocolKey(g.name()) != null) yield true;
+                EnumDecl ed = target instanceof EnumDecl te ? te : (target == null ? typedProgram.enumDecls().get(g.name()) : null);
                 if (ed != null && visitingTypes.add(g.name())) {
                     Map<String, TypeExpr> subst = new LinkedHashMap<>();
                     for (int i = 0; i < Math.min(ed.typeParams().size(), g.typeArgs().size()); i++) {
@@ -2276,11 +2741,15 @@ public final class ProtocolChecker {
         }
     }
 
+    private record ForkReturn(ValueTree<TokenResult> value, ProtoEnv env) {}
+
     private static final class ProtoEnv {
         final Map<Integer, InstanceState> instances = new LinkedHashMap<>();
         final Map<String, TokenState> tokens = new LinkedHashMap<>();
         final Map<String, ValueTree<TokenResult>> compositeTokens = new LinkedHashMap<>();
         final Map<String, TypeExpr> varTypes = new LinkedHashMap<>();
+        Set<Integer> outerExcludedOnReturn = Set.of();
+        List<ForkReturn> forkReturns = null;
         int nextId = 0;
 
         InstanceState registerInstance(int instanceId, String protoName, String state) {
@@ -2415,6 +2884,8 @@ public final class ProtocolChecker {
             for (var e : tokens.entrySet()) c.tokens.put(e.getKey(), e.getValue().copy());
             c.compositeTokens.putAll(this.compositeTokens);
             c.varTypes.putAll(this.varTypes);
+            c.outerExcludedOnReturn = this.outerExcludedOnReturn;
+            c.forkReturns = this.forkReturns;
             return c;
         }
 
