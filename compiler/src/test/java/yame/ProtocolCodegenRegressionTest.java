@@ -477,6 +477,32 @@ public class ProtocolCodegenRegressionTest {
         CliResult callerResolveRes = runCli("check", "--format=json", callerResolveSrc.toString());
         assertEquals(0, callerResolveRes.exitCode(),
             "Caller closing all elements of returned List<Conn<Open>> must succeed: " + callerResolveRes.stdout());
+
+        Path outerAliasLoopSrc = writeYame("p4_for_yield_outer_alias.yame", """
+            package p4_for_yield_outer_alias;
+
+            @must_resolve
+            public protocol Conn {
+                initial Open;
+                final Closed;
+                transition close(Open) -> Closed effects();
+            }
+
+            public fn aliasOuterInZeroIterLoop(xs: List<Int>) -> Int effects() {
+                val c = Conn.open();
+                val cs = for (x <- xs) yield { c };
+                for (d <- cs) {
+                    val done = d.close();
+                };
+                return 0;
+            }
+            """);
+
+        CliResult outerAliasRes = runCli("check", "--format=json", outerAliasLoopSrc.toString());
+        assertEquals(1, outerAliasRes.exitCode(),
+            "Closing outer @must_resolve token only inside a potentially zero-iteration loop must fail: " + outerAliasRes.stdout());
+        assertTrue(outerAliasRes.stdout().contains("YAME-PROTO-004") || outerAliasRes.stdout().contains("YAME-PROTO-002"),
+            "Expected YAME-PROTO-004 or YAME-PROTO-002 for outer token aliased in for-yield loop, got: " + outerAliasRes.stdout());
     }
 
     @Test

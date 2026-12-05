@@ -1178,7 +1178,12 @@ public final class ProtocolChecker {
                         bodyEnv.varTypes.remove(loopVar);
                     }
                     if (trackedListElem != null) {
+                        Expr rawIter = unwrapParens(forExpr.iterable());
+                        String iterVar = rawIter instanceof IdentExpr id ? id.name() : null;
                         for (TokenResult tok : trackedListElem.collectLeaves()) {
+                            if (env.hasActiveHandle(tok.instanceId, iterVar)) {
+                                continue;
+                            }
                             InstanceState after = bodyEnv.instances.get(tok.instanceId);
                             if (after != null) {
                                 ProtocolAutomaton aut = qualifiedAutomata.get(after.protoName);
