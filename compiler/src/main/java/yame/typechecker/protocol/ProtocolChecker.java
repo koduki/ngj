@@ -1131,6 +1131,10 @@ public final class ProtocolChecker {
                 TypeExpr iterCarrier = typedProgram.normalizer().unwrapToCarrier(iterType);
                 ValueTree<TokenResult> trackedListElem =
                     (iterVal != null && iterVal.asFieldMap() != null) ? iterVal.asFieldMap().get("$list") : null;
+                if (trackedListElem != null
+                    && trackedListElem.collectLeaves().stream().noneMatch(t -> t != null && mustResolveProtocols.contains(t.protoName))) {
+                    trackedListElem = null;
+                }
                 if (trackedListElem != null) {
                     bodyEnv.unbind(loopVar);
                     if (iterCarrier instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()) {
@@ -1172,6 +1176,17 @@ public final class ProtocolChecker {
                         bodyEnv.varTypes.put(loopVar, savedOuterType);
                     } else {
                         bodyEnv.varTypes.remove(loopVar);
+                    }
+                    if (trackedListElem != null) {
+                        for (TokenResult tok : trackedListElem.collectLeaves()) {
+                            InstanceState after = bodyEnv.instances.get(tok.instanceId);
+                            if (after != null) {
+                                ProtocolAutomaton aut = qualifiedAutomata.get(after.protoName);
+                                if (aut != null && aut.finalStates().contains(after.state)) {
+                                    env.instances.put(tok.instanceId, after.copy());
+                                }
+                            }
+                        }
                     }
                     env.mergeFrom(env.copy(), bodyEnv, diagnostics, forExpr.span());
                     if (forExpr.hasYield() && bodyVal != null) {
@@ -2508,6 +2523,18 @@ public final class ProtocolChecker {
                     }
                     visitingTypes.remove(g.name());
                     yield ValueTree.ofFields(fields);
+                }
+                if (target == null
+                    && (g.name().equals("List") || g.name().equals("Set") || g.name().equals("Iterable"))
+                    && !g.typeArgs().isEmpty()) {
+                    ValueTree<TokenResult> elemVal = instantiateProtoValueFromTypeWithTypeParams(
+                        g.typeArgs().get(0), typeParamArgVals, env, visitingTypes);
+                    yield elemVal != null ? ValueTree.ofFields(Map.of("$list", elemVal)) : null;
+                }
+                if (target == null && g.name().equals("Task") && !g.typeArgs().isEmpty()) {
+                    ValueTree<TokenResult> innerVal = instantiateProtoValueFromTypeWithTypeParams(
+                        g.typeArgs().get(0), typeParamArgVals, env, visitingTypes);
+                    yield innerVal != null ? ValueTree.ofFields(Map.of("$task", innerVal)) : null;
                 }
                 yield null;
             }

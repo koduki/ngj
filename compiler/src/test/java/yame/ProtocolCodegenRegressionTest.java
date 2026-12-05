@@ -420,6 +420,63 @@ public class ProtocolCodegenRegressionTest {
             "Abandoning for-yield @must_resolve protocol tokens must fail: " + badRes.stdout());
         assertTrue(badRes.stdout().contains("YAME-PROTO-002"),
             "Expected YAME-PROTO-002 for abandoned for-yield @must_resolve tokens, got: " + badRes.stdout());
+
+        Path callerLeakSrc = writeYame("p4_for_yield_caller_leak.yame", """
+            package p4_for_yield_caller_leak;
+
+            @must_resolve
+            public protocol Conn {
+                initial Open;
+                final Closed;
+                transition close(Open) -> Closed effects();
+            }
+
+            public fn openAll(xs: List<Int>) -> List<Conn<Open>> effects() {
+                return for (x <- xs) yield {
+                    Conn.open()
+                };
+            }
+
+            public fn callerAbandons(xs: List<Int>) -> Int effects() {
+                val cs = openAll(xs);
+                return 0;
+            }
+            """);
+
+        CliResult callerLeakRes = runCli("check", "--format=json", callerLeakSrc.toString());
+        assertEquals(1, callerLeakRes.exitCode(),
+            "Caller abandoning List<Conn<Open>> returned by openAll must fail: " + callerLeakRes.stdout());
+        assertTrue(callerLeakRes.stdout().contains("YAME-PROTO-002"),
+            "Expected YAME-PROTO-002 for caller abandoning List<Conn<Open>>, got: " + callerLeakRes.stdout());
+
+        Path callerResolveSrc = writeYame("p4_for_yield_caller_resolve.yame", """
+            package p4_for_yield_caller_resolve;
+
+            @must_resolve
+            public protocol Conn {
+                initial Open;
+                final Closed;
+                transition close(Open) -> Closed effects();
+            }
+
+            public fn openAll(xs: List<Int>) -> List<Conn<Open>> effects() {
+                return for (x <- xs) yield {
+                    Conn.open()
+                };
+            }
+
+            public fn callerClosesAll(xs: List<Int>) -> Int effects() {
+                val cs = openAll(xs);
+                for (c <- cs) {
+                    val done = c.close();
+                };
+                return 0;
+            }
+            """);
+
+        CliResult callerResolveRes = runCli("check", "--format=json", callerResolveSrc.toString());
+        assertEquals(0, callerResolveRes.exitCode(),
+            "Caller closing all elements of returned List<Conn<Open>> must succeed: " + callerResolveRes.stdout());
     }
 
     @Test
