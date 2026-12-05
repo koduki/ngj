@@ -585,6 +585,37 @@ public class ProtocolCodegenRegressionTest {
         assertTrue(badRetRes.stdout().contains("YAME-PROTO-002"),
             "Expected YAME-PROTO-002 for abandoned fork explicit-return token, got: " + badRetRes.stdout());
 
+        Path partialCloseForkSrc = writeYame("p4_fork_partial_close.yame", """
+            package p4_fork_partial_close;
+
+            @must_resolve
+            public protocol Conn {
+                initial Open;
+                final Closed;
+                transition close(Open) -> Closed effects();
+            }
+
+            public fn partialCloseInFork(b: Bool) -> Int effects() {
+                val c = Conn.open();
+                val s = scope {
+                    val t = fork {
+                        if (b) {
+                            return 1;
+                        }
+                        val d = c.close();
+                        return 0;
+                    };
+                };
+                return 0;
+            }
+            """);
+
+        CliResult partialCloseRes = runCli("check", "--format=json", partialCloseForkSrc.toString());
+        assertEquals(1, partialCloseRes.exitCode(),
+            "Fork returning early without resolving captured @must_resolve token on one path must fail: " + partialCloseRes.stdout());
+        assertTrue(partialCloseRes.stdout().contains("YAME-PROTO-004") || partialCloseRes.stdout().contains("YAME-PROTO-002"),
+            "Expected YAME-PROTO-004 or YAME-PROTO-002 for partial close across fork returns, got: " + partialCloseRes.stdout());
+
         Path joinSrc = writeYame("p4_fork_join.yame", """
             package p4_fork_join;
 

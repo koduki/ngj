@@ -388,7 +388,7 @@ public final class ProtocolChecker {
                     collectInstanceIds(retVal, returnedIds);
                 }
                 checkMustResolveOnExit(env, returnedIds, ret.span(), "return");
-                if (env.forkReturns != null && retVal != null) {
+                if (env.forkReturns != null) {
                     env.forkReturns.add(new ForkReturn(retVal, env.copy()));
                 }
             }
@@ -1244,29 +1244,45 @@ public final class ProtocolChecker {
                 List<ForkReturn> forkReturns = new ArrayList<>();
                 forkEnv.forkReturns = forkReturns;
                 ValueTree<TokenResult> val = checkBlockWithResult(f.body(), forkEnv);
-                ValueTree<TokenResult> taskResultVal = blockAlwaysReturns(f.body()) ? null : val;
+                boolean alwaysRet = blockAlwaysReturns(f.body());
+                ValueTree<TokenResult> taskResultVal = alwaysRet ? null : val;
                 ProtoEnv taskResultSource = forkEnv;
                 Set<Integer> retIds = new LinkedHashSet<>(instanceIdsOf(taskResultVal));
+                ProtoEnv mergedExitEnv = alwaysRet ? null : forkEnv.copy();
                 for (ForkReturn fr : forkReturns) {
-                    Set<Integer> frIds = instanceIdsOf(fr.value());
-                    retIds.addAll(frIds);
-                    for (Integer id : frIds) {
-                        if (fr.env().instances.containsKey(id) && !forkEnv.instances.containsKey(id)) {
-                            forkEnv.instances.put(id, fr.env().instances.get(id).copy());
+                    if (fr.value() != null) {
+                        Set<Integer> frIds = instanceIdsOf(fr.value());
+                        retIds.addAll(frIds);
+                        for (Integer id : frIds) {
+                            if (fr.env().instances.containsKey(id) && !forkEnv.instances.containsKey(id)) {
+                                forkEnv.instances.put(id, fr.env().instances.get(id).copy());
+                            }
+                        }
+                        if (taskResultVal == null) {
+                            taskResultVal = fr.value();
+                            taskResultSource = fr.env();
+                        } else {
+                            taskResultVal = mergeProtoValues(taskResultVal, fr.value(), forkEnv, taskResultSource, fr.env(), f.span());
+                            taskResultSource = forkEnv;
                         }
                     }
-                    if (taskResultVal == null) {
-                        taskResultVal = fr.value();
-                        taskResultSource = fr.env();
+                    if (mergedExitEnv == null) {
+                        mergedExitEnv = fr.env().copy();
                     } else {
-                        taskResultVal = mergeProtoValues(taskResultVal, fr.value(), forkEnv, taskResultSource, fr.env(), f.span());
-                        taskResultSource = forkEnv;
+                        mergedExitEnv.mergeFrom(mergedExitEnv.copy(), fr.env(), diagnostics, f.span());
                     }
                 }
-                if (!blockAlwaysReturns(f.body())) {
+                if (!alwaysRet) {
                     checkScopedLocalTokensOnExit(forkEnv, outerInstances, retIds, f.span(), "fork exit");
                 }
-                copyOuterStatesFrom(env, forkEnv, outerKeys, outerInstances, retIds);
+                ProtoEnv finalForkEnv = mergedExitEnv != null ? mergedExitEnv : forkEnv;
+                for (Integer id : retIds) {
+                    if (!finalForkEnv.instances.containsKey(id) && forkEnv.instances.containsKey(id)) {
+                        finalForkEnv.instances.put(id, forkEnv.instances.get(id).copy());
+                    }
+                }
+                finalForkEnv.nextId = Math.max(finalForkEnv.nextId, forkEnv.nextId);
+                copyOuterStatesFrom(env, finalForkEnv, outerKeys, outerInstances, retIds);
                 ValueTree<TokenResult> refreshed = refreshProtoValue(taskResultVal, env, taskResultSource);
                 yield refreshed != null ? ValueTree.ofFields(Map.of("$task", refreshed)) : null;
             }
