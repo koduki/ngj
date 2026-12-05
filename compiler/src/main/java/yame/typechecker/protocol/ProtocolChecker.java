@@ -382,11 +382,15 @@ public final class ProtocolChecker {
             }
             case ReturnStmt ret -> {
                 Set<Integer> returnedIds = new LinkedHashSet<>();
+                ValueTree<TokenResult> retVal = null;
                 if (ret.value() != null) {
-                    ValueTree<TokenResult> retVal = checkExpr(ret.value(), env);
+                    retVal = checkExpr(ret.value(), env);
                     collectInstanceIds(retVal, returnedIds);
                 }
                 checkMustResolveOnExit(env, returnedIds, ret.span(), "return");
+                if (env.forkReturns != null && retVal != null) {
+                    env.forkReturns.add(new ForkReturn(retVal, env.copy()));
+                }
             }
             case ExprStmt es -> {
                 ValueTree<TokenResult> discarded = checkExpr(es.expr(), env);
@@ -992,13 +996,13 @@ public final class ProtocolChecker {
                 yield null;
             }
             case MatchExpr matchExpr -> {
+                Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 TypeExpr scrutineeType = typedProgram.resolveAlias(inferVarType(matchExpr.scrutinee(), env));
                 ValueTree<TokenResult> scrutineeVal = checkExpr(matchExpr.scrutinee(), env);
                 Expr rawScrutinee = unwrapParens(matchExpr.scrutinee());
                 String scrutineeVar = rawScrutinee instanceof IdentExpr id ? id.name() : null;
                 Set<Integer> scrutineeIds = instanceIdsOf(scrutineeVal);
                 Set<String> outerKeys = env.outerTokenKeys();
-                Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 ProtoEnv merged = null;
                 ValueTree<TokenResult> mergedVal = null;
                 ProtoEnv mergedValSource = null;
@@ -1113,24 +1117,39 @@ public final class ProtocolChecker {
                 yield null;
             }
             case ForExpr forExpr -> {
-                checkExpr(forExpr.iterable(), env);
+                ValueTree<TokenResult> iterVal = checkExpr(forExpr.iterable(), env);
                 Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 ProtoEnv bodyEnv = env.copy();
+                String loopVar = forExpr.varName();
+                TokenState savedOuterTok = bodyEnv.tokens.get(loopVar) != null ? bodyEnv.tokens.get(loopVar).copy() : null;
+                ValueTree<TokenResult> savedOuterComp = bodyEnv.compositeTokens.get(loopVar);
+                TypeExpr savedOuterType = bodyEnv.varTypes.get(loopVar);
                 TypeExpr iterType = inferVarType(forExpr.iterable(), env);
                 if (iterType == null) {
                     iterType = typedProgram.typeOf(forExpr.iterable());
                 }
                 TypeExpr iterCarrier = typedProgram.normalizer().unwrapToCarrier(iterType);
-                if (iterCarrier instanceof GenericTypeExpr g
+                ValueTree<TokenResult> trackedListElem =
+                    (iterVal != null && iterVal.asFieldMap() != null) ? iterVal.asFieldMap().get("$list") : null;
+                if (trackedListElem != null) {
+                    bodyEnv.unbind(loopVar);
+                    if (iterCarrier instanceof GenericTypeExpr g && !g.typeArgs().isEmpty()) {
+                        TypeExpr elemType = typedProgram.resolveAlias(g.typeArgs().get(0));
+                        if (elemType != null) {
+                            bodyEnv.varTypes.put(loopVar, elemType);
+                        }
+                    }
+                    bindProtoValue(loopVar, trackedListElem, bodyEnv);
+                } else if (iterCarrier instanceof GenericTypeExpr g
                     && (g.name().equals("List") || g.name().equals("Set") || g.name().equals("Iterable"))
                     && !g.typeArgs().isEmpty()) {
                     TypeExpr elemType = typedProgram.resolveAlias(g.typeArgs().get(0));
-                    bodyEnv.unbind(forExpr.varName());
+                    bodyEnv.unbind(loopVar);
                     if (elemType != null) {
-                        bodyEnv.varTypes.put(forExpr.varName(), elemType);
+                        bodyEnv.varTypes.put(loopVar, elemType);
                         ValueTree<TokenResult> elemVal = instantiateProtoValueFromType(elemType, bodyEnv, new LinkedHashSet<>());
                         if (elemVal != null) {
-                            bindProtoValue(forExpr.varName(), elemVal, bodyEnv);
+                            bindProtoValue(loopVar, elemVal, bodyEnv);
                         }
                     }
                 }
@@ -1142,7 +1161,28 @@ public final class ProtocolChecker {
                     if (!forExpr.hasYield() && bodyVal != null) {
                         checkDiscardedValue(bodyVal, bodyEnv, forExpr.body().span());
                     }
+                    // Restore outer shadowed binding for loopVar before merging back to outer env
+                    bodyEnv.unbind(loopVar);
+                    if (savedOuterTok != null) {
+                        bodyEnv.tokens.put(loopVar, savedOuterTok);
+                    } else if (savedOuterComp != null) {
+                        bodyEnv.compositeTokens.put(loopVar, savedOuterComp);
+                    }
+                    if (savedOuterType != null) {
+                        bodyEnv.varTypes.put(loopVar, savedOuterType);
+                    } else {
+                        bodyEnv.varTypes.remove(loopVar);
+                    }
                     env.mergeFrom(env.copy(), bodyEnv, diagnostics, forExpr.span());
+                    if (forExpr.hasYield() && bodyVal != null) {
+                        for (Integer id : exemptIds) {
+                            if (bodyEnv.instances.containsKey(id) && !env.instances.containsKey(id)) {
+                                env.instances.put(id, bodyEnv.instances.get(id).copy());
+                            }
+                        }
+                        ValueTree<TokenResult> refreshed = refreshProtoValue(bodyVal, env, bodyEnv);
+                        yield refreshed != null ? ValueTree.ofFields(Map.of("$list", refreshed)) : null;
+                    }
                 }
                 yield null;
             }
@@ -1178,14 +1218,37 @@ public final class ProtocolChecker {
                 Set<String> outerKeys = env.outerTokenKeys();
                 Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
                 ProtoEnv forkEnv = env.copy();
+                Set<Integer> excluded = new LinkedHashSet<>(env.outerExcludedOnReturn);
+                excluded.addAll(outerInstances);
+                forkEnv.outerExcludedOnReturn = excluded;
+                List<ForkReturn> forkReturns = new ArrayList<>();
+                forkEnv.forkReturns = forkReturns;
                 ValueTree<TokenResult> val = checkBlockWithResult(f.body(), forkEnv);
-                Set<Integer> retIds = instanceIdsOf(val);
+                ValueTree<TokenResult> taskResultVal = blockAlwaysReturns(f.body()) ? null : val;
+                ProtoEnv taskResultSource = forkEnv;
+                Set<Integer> retIds = new LinkedHashSet<>(instanceIdsOf(taskResultVal));
+                for (ForkReturn fr : forkReturns) {
+                    Set<Integer> frIds = instanceIdsOf(fr.value());
+                    retIds.addAll(frIds);
+                    for (Integer id : frIds) {
+                        if (fr.env().instances.containsKey(id) && !forkEnv.instances.containsKey(id)) {
+                            forkEnv.instances.put(id, fr.env().instances.get(id).copy());
+                        }
+                    }
+                    if (taskResultVal == null) {
+                        taskResultVal = fr.value();
+                        taskResultSource = fr.env();
+                    } else {
+                        taskResultVal = mergeProtoValues(taskResultVal, fr.value(), forkEnv, taskResultSource, fr.env(), f.span());
+                        taskResultSource = forkEnv;
+                    }
+                }
                 if (!blockAlwaysReturns(f.body())) {
                     checkScopedLocalTokensOnExit(forkEnv, outerInstances, retIds, f.span(), "fork exit");
-                    copyOuterStatesFrom(env, forkEnv, outerKeys, outerInstances, Set.of());
                 }
-                env.nextId = Math.max(env.nextId, forkEnv.nextId);
-                yield null;
+                copyOuterStatesFrom(env, forkEnv, outerKeys, outerInstances, retIds);
+                ValueTree<TokenResult> refreshed = refreshProtoValue(taskResultVal, env, taskResultSource);
+                yield refreshed != null ? ValueTree.ofFields(Map.of("$task", refreshed)) : null;
             }
             case LambdaExpr l -> {
                 Set<Integer> outerInstances = new LinkedHashSet<>(env.instances.keySet());
@@ -1193,6 +1256,7 @@ public final class ProtocolChecker {
                 Set<Integer> excluded = new LinkedHashSet<>(env.outerExcludedOnReturn);
                 excluded.addAll(outerInstances);
                 lambdaEnv.outerExcludedOnReturn = excluded;
+                lambdaEnv.forkReturns = null;
                 for (var param : l.params()) {
                     lambdaEnv.unbind(param.name());
                     TypeExpr resolved = typedProgram.resolveAlias(param.type());
@@ -1975,6 +2039,13 @@ public final class ProtocolChecker {
             TokenResult recvTok = recvVal != null ? recvVal.asLeaf() : null;
             List<ValueTree<TokenResult>> argVals = new ArrayList<>(call.args().size());
             for (var arg : call.args()) argVals.add(checkExpr(arg, env));
+            if (method.equals("join") && call.args().isEmpty()
+                && recvVal != null && recvVal.asFieldMap() != null && recvVal.asFieldMap().containsKey("$task")) {
+                if (unwrappedObj instanceof IdentExpr taskObjId) {
+                    env.unbind(taskObjId.name());
+                }
+                return ValueTree.ofTuple(List.of(recvVal.asFieldMap().get("$task")));
+            }
             if (recvTok != null && qualifiedAutomata.containsKey(recvTok.protoName)) {
                 if (env.isStaleResult(recvTok)) {
                     diagnostics.add(Diagnostic.error(
@@ -2622,12 +2693,15 @@ public final class ProtocolChecker {
         }
     }
 
+    private record ForkReturn(ValueTree<TokenResult> value, ProtoEnv env) {}
+
     private static final class ProtoEnv {
         final Map<Integer, InstanceState> instances = new LinkedHashMap<>();
         final Map<String, TokenState> tokens = new LinkedHashMap<>();
         final Map<String, ValueTree<TokenResult>> compositeTokens = new LinkedHashMap<>();
         final Map<String, TypeExpr> varTypes = new LinkedHashMap<>();
         Set<Integer> outerExcludedOnReturn = Set.of();
+        List<ForkReturn> forkReturns = null;
         int nextId = 0;
 
         InstanceState registerInstance(int instanceId, String protoName, String state) {
@@ -2763,6 +2837,7 @@ public final class ProtocolChecker {
             c.compositeTokens.putAll(this.compositeTokens);
             c.varTypes.putAll(this.varTypes);
             c.outerExcludedOnReturn = this.outerExcludedOnReturn;
+            c.forkReturns = this.forkReturns;
             return c;
         }
 

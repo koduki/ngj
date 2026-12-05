@@ -374,10 +374,10 @@ public class ProtocolCodegenRegressionTest {
     // =========================================================================
 
     @Test
-    @DisplayName("[P1-4a] for-yield returning @must_resolve protocol tokens does not falsely emit YAME-PROTO-002")
+    @DisplayName("[P1-4a] for-yield preserves @must_resolve ownership: returning succeeds, abandoning emits YAME-PROTO-002")
     void forYieldCreatingMustResolveProtocolTokensSucceeds() throws Exception {
-        Path src = writeYame("p4_for_yield.yame", """
-            package p4_for_yield;
+        Path goodSrc = writeYame("p4_for_yield_good.yame", """
+            package p4_for_yield_good;
 
             @must_resolve
             public protocol Conn {
@@ -393,16 +393,12 @@ public class ProtocolCodegenRegressionTest {
             }
             """);
 
-        CliResult res = runCli("check", "--format=json", src.toString());
-        assertEquals(0, res.exitCode(),
-            "for-yield creating @must_resolve protocol tokens must not emit false YAME-PROTO-002: " + res.stdout());
-    }
+        CliResult goodRes = runCli("check", "--format=json", goodSrc.toString());
+        assertEquals(0, goodRes.exitCode(),
+            "for-yield returning @must_resolve protocol tokens to caller must succeed: " + goodRes.stdout());
 
-    @Test
-    @DisplayName("[P1-4b] fork returning @must_resolve protocol token as Task<Proto> does not falsely emit YAME-PROTO-002")
-    void forkReturningMustResolveProtocolTokenSucceeds() throws Exception {
-        Path src = writeYame("p4_fork.yame", """
-            package p4_fork;
+        Path badSrc = writeYame("p4_for_yield_bad.yame", """
+            package p4_for_yield_bad;
 
             @must_resolve
             public protocol Conn {
@@ -411,7 +407,60 @@ public class ProtocolCodegenRegressionTest {
                 transition close(Open) -> Closed effects();
             }
 
-            public fn spawnOpen() -> Int effects() {
+            public fn leakAll(xs: List<Int>) -> Int effects() {
+                val opened = for (x <- xs) yield {
+                    Conn.open()
+                };
+                return 0;
+            }
+            """);
+
+        CliResult badRes = runCli("check", "--format=json", badSrc.toString());
+        assertEquals(1, badRes.exitCode(),
+            "Abandoning for-yield @must_resolve protocol tokens must fail: " + badRes.stdout());
+        assertTrue(badRes.stdout().contains("YAME-PROTO-002"),
+            "Expected YAME-PROTO-002 for abandoned for-yield @must_resolve tokens, got: " + badRes.stdout());
+    }
+
+    @Test
+    @DisplayName("[P1-4b] fork preserves @must_resolve ownership: resolved/returned succeeds, abandoning in scope emits YAME-PROTO-002")
+    void forkReturningMustResolveProtocolTokenSucceeds() throws Exception {
+        Path goodSrc = writeYame("p4_fork_good.yame", """
+            package p4_fork_good;
+
+            @must_resolve
+            public protocol Conn {
+                initial Open;
+                final Closed;
+                transition close(Open) -> Closed effects();
+            }
+
+            public fn spawnClosed() -> Int effects() {
+                val r = scope {
+                    val t = fork {
+                        val c = Conn.open();
+                        c.close()
+                    };
+                };
+                return 0;
+            }
+            """);
+
+        CliResult goodRes = runCli("check", "--format=json", goodSrc.toString());
+        assertEquals(0, goodRes.exitCode(),
+            "fork returning final-state @must_resolve protocol token must succeed: " + goodRes.stdout());
+
+        Path badSrc = writeYame("p4_fork_bad.yame", """
+            package p4_fork_bad;
+
+            @must_resolve
+            public protocol Conn {
+                initial Open;
+                final Closed;
+                transition close(Open) -> Closed effects();
+            }
+
+            public fn spawnAbandoned() -> Int effects() {
                 val r = scope {
                     val t = fork {
                         Conn.open()
@@ -421,9 +470,118 @@ public class ProtocolCodegenRegressionTest {
             }
             """);
 
-        CliResult res = runCli("check", "--format=json", src.toString());
-        assertEquals(0, res.exitCode(),
-            "fork returning @must_resolve protocol token must not emit false YAME-PROTO-002: " + res.stdout());
+        CliResult badRes = runCli("check", "--format=json", badSrc.toString());
+        assertEquals(1, badRes.exitCode(),
+            "Abandoning fork @must_resolve protocol token in scope must fail: " + badRes.stdout());
+        assertTrue(badRes.stdout().contains("YAME-PROTO-002"),
+            "Expected YAME-PROTO-002 for abandoned fork @must_resolve token, got: " + badRes.stdout());
+
+        Path badRetSrc = writeYame("p4_fork_bad_return.yame", """
+            package p4_fork_bad_return;
+
+            @must_resolve
+            public protocol Conn {
+                initial Open;
+                final Closed;
+                transition close(Open) -> Closed effects();
+            }
+
+            public fn spawnAbandonedReturn() -> Int effects() {
+                val r = scope {
+                    val t = fork {
+                        return Conn.open();
+                    };
+                };
+                return 0;
+            }
+            """);
+
+        CliResult badRetRes = runCli("check", "--format=json", badRetSrc.toString());
+        assertEquals(1, badRetRes.exitCode(),
+            "Abandoning fork explicit-return @must_resolve token must fail: " + badRetRes.stdout());
+        assertTrue(badRetRes.stdout().contains("YAME-PROTO-002"),
+            "Expected YAME-PROTO-002 for abandoned fork explicit-return token, got: " + badRetRes.stdout());
+
+        Path joinSrc = writeYame("p4_fork_join.yame", """
+            package p4_fork_join;
+
+            @must_resolve
+            public protocol Conn {
+                initial Open;
+                final Closed;
+                transition close(Open) -> Closed effects();
+            }
+
+            public fn spawnAndJoin() -> Int effects() {
+                val r = scope {
+                    val t = fork {
+                        Conn.open()
+                    };
+                    val joined = t.join();
+                    match (joined) {
+                        case Ok(c) => {
+                            val closed = c.close();
+                            0
+                        }
+                        case Err(_) => { 0 }
+                    }
+                };
+                return 0;
+            }
+            """);
+
+        CliResult joinRes = runCli("check", "--format=json", joinSrc.toString());
+        assertEquals(0, joinRes.exitCode(),
+            "Joining forked @must_resolve token and closing it must succeed: " + joinRes.stdout());
+
+        Path matchTempSrc = writeYame("p4_match_temp.yame", """
+            package p4_match_temp;
+
+            @must_resolve
+            public protocol Conn {
+                initial Open;
+                final Closed;
+                transition close(Open) -> Closed effects();
+            }
+
+            public fn leakTempMatch() -> Int effects() {
+                val n = match (Some(Conn.open())) {
+                    case Some(c) => { 0 }
+                    case None() => { 0 }
+                };
+                return n;
+            }
+            """);
+
+        CliResult matchTempRes = runCli("check", "--format=json", matchTempSrc.toString());
+        assertEquals(1, matchTempRes.exitCode(),
+            "Abandoning temporary scrutinee @must_resolve token bound in match arm must fail: " + matchTempRes.stdout());
+        assertTrue(matchTempRes.stdout().contains("YAME-PROTO-002"),
+            "Expected YAME-PROTO-002 for abandoned temporary match scrutinee token, got: " + matchTempRes.stdout());
+
+        Path shadowLoopSrc = writeYame("p4_for_shadow.yame", """
+            package p4_for_shadow;
+
+            @must_resolve
+            public protocol Conn {
+                initial Open;
+                final Closed;
+                transition close(Open) -> Closed effects();
+            }
+
+            public fn shadowLoopVar(xs: List<Conn<Open>>) -> Int effects() {
+                val item = Conn.open();
+                for (item <- xs) {
+                    val d = item.close();
+                };
+                val closed = item.close();
+                return 0;
+            }
+            """);
+
+        CliResult shadowLoopRes = runCli("check", "--format=json", shadowLoopSrc.toString());
+        assertEquals(0, shadowLoopRes.exitCode(),
+            "Loop variable shadowing an outer protocol token must preserve outer binding: " + shadowLoopRes.stdout());
     }
 
     @Test
